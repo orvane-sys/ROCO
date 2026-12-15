@@ -246,7 +246,8 @@ const xmlCases = []
 /**
  * `files` go in a stored zip, or `loose` as separate files; the page must show every string in `want` within `ms`.
  * `browserCsp`: the file is not well-formed, and Chrome's DOMParser puts its error in an element with an inline style, which
- * the CSP blocks and reports. That report, and only that one, is expected from such a case.
+ * the CSP blocks. Chrome 156 reports that block and Chrome 158 does not, so such a case may have that report and no other
+ * page error; the parse error itself is checked by the text the page shows (`want`).
  */
 const addXml = (name, { files, loose, browserCsp = false }, want, ms = 35_000) => xmlCases.push({ name, files, loose, browserCsp, want, ms })
 const BROWSER_CSP = 'Error: CSP blocked inline (style-src-attr)'
@@ -324,6 +325,17 @@ const BROWSER_CSP = 'Error: CSP blocked inline (style-src-attr)'
   addXml('long_chain', { files: { 'robot/long.urdf': chain('long', 5000) } }, [chained(5003)])
   addXml('chain', { files: { 'robot/chain.urdf': chain('chain', LIMITS.chainDepth - 3) } }, ['Imported chain (1 joint)!'])
   addXml('chain_over', { files: { 'robot/over.urdf': chain('over', LIMITS.chainDepth - 2) } }, [chained(LIMITS.chainDepth + 1)])
+  // the 3D view hangs a link under the last joint naming it as child: shortcut joints listed first, from a side link to every
+  // 250th link, are undone by the chain's own joints after them, so the drawn chain is still 2 003 deep and must be refused.
+  // The side link's own joint comes last, so a walk that takes the first path it finds goes through the shortcuts.
+  const fixed = (name, parent, child) => `<joint name="${name}" type="fixed"><parent link="${parent}"/><child link="${child}"/></joint>`
+  const shortcuts = Array.from({ length: 7 }, (_, k) => fixed(`s${k}`, 'side', `c${250 * (k + 1)}`)).join('')
+  addXml('chain_shortcut', { files: { 'robot/shortcut.urdf': Buffer.from(chain('shortcut', 2000).toString()
+    .replace('<robot name="shortcut">', `<robot name="shortcut">${shortcuts}`).replace('</robot>', `<link name="side"/>${fixed('s', 'arm', 'side')}</robot>`)) } }, [chained(2003)])
+  // fixed joints in a loop (c0 → c1 → c2 → c0): the model check must end, and the loop is reported, not drawn
+  addXml('joint_loop', { files: { 'robot/loop.urdf': Buffer.from(`${XML}<robot name="loop">${joint}<link name="c0"/><link name="c1"/><link name="c2"/>` +
+    `${fixed('a', 'arm', 'c0')}${fixed('b', 'c0', 'c1')}${fixed('c', 'c1', 'c2')}${fixed('d', 'c2', 'c0')}</robot>\n`) } },
+    ['Imported loop (1 joint)!', 'Joints form a closed loop, so the links in it, and any below them, are not drawn.', 'A link is the child of two joints; only the last one in the file moves it.'])
   // MuJoCo bodies 4 900 deep (Chrome's XML parser stops at 5 000)
   addXml('mjcf_nested', { files: { 'robot/deep.xml': Buffer.from('<mujoco model="deep"><worldbody><body name="b0"><joint name="j0" type="hinge"/><geom type="sphere" size="0.1"/>' +
     '<body><geom type="sphere" size="0.1"/>'.repeat(4900) + '</body>'.repeat(4900) + '</body></worldbody></mujoco>\n') } }, [why('depth', 'its links or bodies chain thousands deep')])
@@ -483,7 +495,7 @@ try {
       // the CSP guard reports from a timer; an imported robot is drawn, so its errors are charged to its own case
       await page.waitForTimeout(c.want.some((t) => t.startsWith('Imported ')) ? 2000 : 300)
       const mine = pageErrors.slice(errors0)
-      if (c.browserCsp) check(mine.length > 0 && mine.every((e) => e === BROWSER_CSP), `${c.name}: its only page errors are the browser's own parse-error style (${mine.join(' | ') || 'none'})`)
+      if (c.browserCsp) check(mine.every((e) => e === BROWSER_CSP), `${c.name}: its only page errors, if any, are the browser's own parse-error style (${mine.join(' | ') || 'none'})`)
       else unexpected.push(...mine.map((e) => `${c.name}: ${e}`))
       console.log(`  ${c.name}: page ${ms} ms, ${mine.length} page errors`)
     }

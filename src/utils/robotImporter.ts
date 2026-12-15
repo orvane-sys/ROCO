@@ -220,29 +220,53 @@ export async function importRobotFiles(files: FileList | File[], options: Import
   }
 }
 
-/** Links in the URDF's longest parent-to-child chain, counted without recursion (the chain may be thousands long). */
-function longestChain(doc: Document): number {
-  const children = new Map<string, string[]>()
-  const isChild = new Set<string>()
+/**
+ * Links in the URDF's longest parent-to-child chain as the 3D view builds it, counted without recursion (the chain may be
+ * thousands long). The view's loader hangs a link under the last joint that names it as child, so a link named by several
+ * joints is counted there too, and links that end up in a loop are cut off from the robot and not drawn; both are reported.
+ */
+function longestChain(doc: Document, report: ImportReport): number {
+  const parentOf = new Map<string, string>()
+  const named = new Map<string, number>()
   for (const joint of Array.from(doc.documentElement.children)) {
     if (joint.tagName !== 'joint') continue
     const parent = joint.querySelector(':scope > parent')?.getAttribute('link')
     const child = joint.querySelector(':scope > child')?.getAttribute('link')
     if (!parent || !child) continue
+    parentOf.set(child, parent)
+    named.set(child, (named.get(child) ?? 0) + 1)
+  }
+  const children = new Map<string, string[]>()
+  for (const [child, parent] of parentOf) {
     const list = children.get(parent)
     if (list) list.push(child)
     else children.set(parent, [child])
-    isChild.add(child)
   }
-  const stack: [string, number][] = Array.from(children.keys(), (root): [string, number] => [root, 1]).filter(([n]) => !isChild.has(n))
-  const seen = new Set<string>()
+  // each link has one parent here, so the links reached from the roots form a tree, and a loop is never reached
+  const stack: [string, number][] = Array.from(children.keys(), (root): [string, number] => [root, 1]).filter(([n]) => !parentOf.has(n))
+  const reached = new Set<string>()
   let longest = 0
   while (stack.length) {
     const [name, depth] = stack.pop()!
-    if (seen.has(name)) continue
-    seen.add(name)
+    reached.add(name)
     longest = Math.max(longest, depth)
     for (const c of children.get(name) ?? []) stack.push([c, depth + 1])
+  }
+  for (const [child, n] of named) {
+    if (n > 1) {
+      report.add('error', 'A link is the child of two joints; only the last one in the file moves it.', {
+        where: child,
+        hint: 'Give each link one parent joint.',
+      })
+    }
+  }
+  for (const child of parentOf.keys()) {
+    if (!reached.has(child)) {
+      report.add('error', 'Joints form a closed loop, so the links in it, and any below them, are not drawn.', {
+        where: child,
+        hint: 'Give each link one parent joint, so the joints form a tree.',
+      })
+    }
   }
   return longest
 }
@@ -330,7 +354,7 @@ async function importFiles(files: FileList | File[], options: ImportOptions, pro
   // A plain URDF is checked here (entities, well-formed, with the line of any error); a converted one is checked again.
   const urdfDoc = parseXmlSafe(parsedUrdf, mainPath, deadline)
   // the 3D view walks the robot recursively on every frame, outside this import, so a chain too deep for it is refused here
-  const depth = longestChain(urdfDoc)
+  const depth = longestChain(urdfDoc, report)
   if (depth > LIMITS.chainDepth) throw refuse('depth', `its links chain ${depth.toLocaleString('en-US')} deep`)
   const { urdf: processedUrdf, meshes } = rewriteAssetRefs(parsedUrdf, urdfDoc, (ref) => index.resolve(ref, { from: mainPath, report }))
   for (const [ref, hit] of meshes) {

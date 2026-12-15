@@ -414,13 +414,17 @@ function checkMujocoMasses(out: Findings, bodies: Body[], rules: MassRules, form
   // either one, when a static body with mass is kept. Its children then hang off the parent. Not modelled: a static body
   // kept because something names it (a sensor, an exclude), or because of gravcomp or fluid forces; nor a sum of two
   // inertias that fusing leaves exactly on the A + B = C edge, which rounding tips either way (fuzzed: 1 model in 6 400).
-  // Walked with a stack, not recursion: a chain of fixed links can be thousands long.
+  // Walked with a stack, not recursion: a chain of fixed links can be thousands long. Each body is visited once, since a
+  // URDF's fixed joints can form a loop (the importer reports it) and the walk would then never end.
   const has = (b: Body, inferredToo: boolean): boolean => {
     const counts = (c: Body) => valid.get(c) === true && (inferredToo || !c.inferred)
     if (counts(b)) return true
     const stack: [Body, Body][] = b.children.filter((c) => !c.moving).map((c) => [c, b])
+    const seen = new Set<Body>([b])
     for (let item = stack.pop(); item; item = stack.pop()) {
       const [c, parent] = item
+      if (seen.has(c)) continue
+      seen.add(c)
       const merged = fromShapes && rules.fusestatic && !adjusted.has(parent) && !adjusted.has(c)
       if (merged ? inferredToo && c.inferred && valid.get(c) === true : counts(c)) return true
       for (const g of c.children) if (!g.moving) stack.push([g, merged ? parent : c])
