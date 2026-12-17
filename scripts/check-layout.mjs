@@ -469,6 +469,10 @@ try {
 `)
       await page.locator('[data-action="settings"]').first().click()
       await page.getByRole('button', { name: /Import model/ }).click()
+      // the folder input is a folder picker to the browser (the DOM property, not only the attribute); the file input is not
+      await page.locator('[role=dialog] input[type=file][webkitdirectory]').waitFor({ state: 'attached', timeout: PAGE_READY_MS })
+      const pickers = await page.locator('[role=dialog] input[type=file]').evaluateAll((els) => els.map((e) => `${e.hasAttribute('webkitdirectory') ? 'folder' : 'file'}:${e.webkitdirectory}`).sort().join(' '))
+      check(pickers === 'file:false folder:true', `${at}: the folder input picks a folder (webkitdirectory is true) and the file input files (${pickers})`)
       await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles(file)
       const form = page.getByRole('form', { name: 'Xacro arguments' })
       await form.waitFor({ timeout: PAGE_READY_MS })
@@ -934,6 +938,72 @@ try {
       })
       check(!fit.hscroll && fit.panelInside && fit.badgeInside, `${at}: the joint panel and the badge fit the 3D view, no sideways scroll (${JSON.stringify(fit)})`)
       const held = await shot(page)
+      // the number box beside each slider: typed values apply on Enter or on leaving the box (brought inside the range), a draft is
+      // never applied half-typed, Escape drops it; the slider's keys step to whole degrees
+      const sliderOf = (name) => viewOf(page).getByRole('slider', { name, exact: true })
+      const valueOf = async (name) => Number(await sliderOf(name).inputValue())
+      const boxOf = (name) => viewOf(page).getByRole('spinbutton', { name: `${name} value`, exact: true })
+      const typeIn = async (name, text, key) => {
+        await boxOf(name).click()
+        await page.keyboard.press('Control+A')
+        await page.keyboard.type(text)
+        if (key) await page.keyboard.press(key)
+      }
+      const knee = 'left_knee_joint'
+      await boxOf(knee).scrollIntoViewIfNeeded()
+      const boxFit = await boxOf(knee).evaluate((e) => {
+        const r = e.getBoundingClientRect()
+        const p = document.querySelector('section[aria-labelledby=pose-heading]').getBoundingClientRect()
+        const u = e.nextElementSibling?.getBoundingClientRect()
+        return {
+          inPanel: r.width > 0 && r.height > 0 && r.left >= p.left - 0.5 && r.right <= p.right + 0.5 && r.top >= 0 && r.bottom <= innerHeight,
+          unitBeside: !!u && u.left >= r.right - 0.5 && u.right <= p.right + 0.5 && Math.abs(u.top + u.height / 2 - (r.top + r.height / 2)) < r.height / 2,
+          hscroll: document.documentElement.scrollWidth > innerWidth,
+          box: `${Math.round(r.width)}px`,
+        }
+      })
+      check(boxFit.inPanel && boxFit.unitBeside && !boxFit.hscroll, `${at}: the knee's number box is on screen in the panel with its unit beside it, no sideways scroll (${JSON.stringify(boxFit)})`)
+      const kneeBefore = await valueOf(knee)
+      await typeIn(knee, '30', 'Enter')
+      const k30 = await valueOf(knee)
+      const box30 = await boxOf(knee).evaluate((e) => ({ text: e.value, invalid: e.matches(':invalid') }))
+      check(Math.abs(k30 - 30) <= 0.05 && box30.text === '30.0' && !box30.invalid, `${at}: typing 30 and Enter sets the knee to 30° (slider ${k30}, box ${JSON.stringify(box30)}, was ${kneeBefore})`)
+      check(!(await shot(page)).equals(held), `${at}: the typed knee angle moves the knee in the 3D view`)
+      await typeIn(knee, '30.4', 'Enter')
+      await sliderOf(knee).focus()
+      await page.keyboard.press('ArrowRight')
+      const right = await valueOf(knee)
+      await page.keyboard.press('PageUp')
+      const up = await valueOf(knee)
+      await page.keyboard.press('ArrowLeft')
+      await page.keyboard.press('PageDown')
+      const down = await valueOf(knee)
+      const [lo, hi] = await sliderOf(knee).evaluate((e) => [Number(e.min), Number(e.max)])
+      await page.keyboard.press('End')
+      const end = await valueOf(knee)
+      await page.keyboard.press('Home')
+      const home = await valueOf(knee)
+      check(Math.abs(right - 31) < 1e-6 && Math.abs(up - 41) < 1e-6 && Math.abs(down - 30) < 1e-6,
+        `${at}: on the slider an arrow goes to the next whole degree (30.4 -> 31), Page Up adds 10, the left arrow and Page Down take them back (${right}, ${up}, ${down})`)
+      check(Math.abs(end - hi) < 1e-6 && Math.abs(home - lo) < 1e-6, `${at}: End and Home go to the knee's limits (${end}, ${home}; ${lo}..${hi})`)
+      await typeIn(knee, '999', 'Enter')
+      const big = await valueOf(knee)
+      const boxBig = await boxOf(knee).evaluate((e) => ({ text: e.value, invalid: e.matches(':invalid') }))
+      check(Math.abs(big - hi) < 1e-6 && boxBig.text === hi.toFixed(1) && !boxBig.invalid, `negative: ${at}: 999 and Enter stops at the knee's upper limit (${big}, box ${JSON.stringify(boxBig)}, limit ${hi})`)
+      await typeIn(knee, 'abc')
+      await page.keyboard.press('Tab')
+      const afterAbc = await valueOf(knee)
+      check(Math.abs(afterAbc - big) < 1e-9 && (await boxOf(knee).inputValue()) === hi.toFixed(1), `negative: ${at}: letters, then leaving the box, change nothing (${afterAbc})`)
+      const hip = 'left_hip_pitch_joint'
+      await typeIn(hip, '-5', 'Enter')
+      const minus5 = await valueOf(hip)
+      check(Math.abs(minus5 + 5) <= 0.05 && (await boxOf(hip).inputValue()) === '-5.0', `negative: ${at}: "-" then "5" then Enter gives -5, the "-" alone is never applied (${minus5})`)
+      await typeIn(hip, '77', 'Escape')
+      const escText = await boxOf(hip).inputValue()
+      await page.keyboard.press('Tab')
+      const afterEsc = await valueOf(hip)
+      check(escText === '-5.0' && Math.abs(afterEsc - minus5) < 1e-9, `negative: ${at}: Escape drops the typed 77, and leaving the box then applies nothing (box ${escText}, ${afterEsc})`)
+      check((await viewOf(page).getByText(/Not posable/).count()) === 0, `negative: ${at}: every G1 joint has limits, so no not-posable note`)
       await nudge(page, 'left_knee_joint', 4)
       const posed = await shot(page)
       check(!posed.equals(held), `${at}: moving the knee slider changes the 3D view`)
@@ -942,6 +1012,54 @@ try {
       const back = await shot(page)
       check(back.equals(data), `${at}: Stop posing shows the data's picture again, exactly`)
       check((await viewOf(page).getByText('Posed by hand — not live data').count()) === 0, `${at}: the badge goes with the panel`)
+      check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
+    } finally {
+      await page.close()
+    }
+  }
+  // The robot switched while posing and while its model still loads (a slow mesh route stands in for a slow network): posing stops,
+  // the loader shows and there is no Pose joints button until the new model has loaded, then the sliders are the new robot's own.
+  {
+    const page = await open(1366, 768)
+    const at = 'switching the robot during its load'
+    try {
+      const play = page.locator('section[aria-labelledby=replay-heading] button').first()
+      if ((await play.textContent())?.includes('Pause')) await play.click()
+      await startPosing(page)
+      let delay = 1500
+      await page.route(/\/g1_description\/meshes/, async (route) => {
+        if (delay) await new Promise((r) => setTimeout(r, delay))
+        await route.continue().catch(() => {})
+      })
+      const pick = async (id) => {
+        await page.locator('[data-action="settings"]').first().click()
+        await page.locator('[role=dialog] select').selectOption(id)
+        await page.keyboard.press('Escape')
+        await page.locator('[role=dialog]').waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+      }
+      const state = async () => ({
+        loader: await page.getByText('Loading robot model…').isVisible(),
+        button: await viewOf(page).getByRole('button', { name: 'Pose joints' }).count(),
+        panel: await viewOf(page).locator('section[aria-labelledby=pose-heading]').count(),
+      })
+      await pick('g1_23dof')
+      const during = await state()
+      check(during.loader && during.button === 0 && during.panel === 0, `${at}: posing stops, the loader shows, no Pose joints button while the new model loads (${JSON.stringify(during)})`)
+      await page.waitForTimeout(1000)
+      const later = await state()
+      check(later.loader && later.button === 0, `${at}: still no Pose joints button a second later, while the meshes are held back (${JSON.stringify(later)})`)
+      await startPosing(page)
+      const n23 = await viewOf(page).getByRole('slider').count()
+      check(n23 === 23, `${at}: once loaded, the sliders are the 23-DOF robot's own (${n23})`)
+      // negative: with no delay the switch back still loads, and the Pose joints button comes back with the 29-DOF robot's sliders
+      delay = 0
+      await pick('g1_29dof')
+      await page.getByText('Loading robot model…').waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+      const back = await state()
+      check(back.button === 1 && back.panel === 0, `negative: ${at}: with no delay the Pose joints button comes back after the load (${JSON.stringify(back)})`)
+      await startPosing(page)
+      const n29 = await viewOf(page).getByRole('slider').count()
+      check(n29 === 29, `negative: ${at}: switching back gives the 29-DOF robot's sliders (${n29})`)
       check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
     } finally {
       await page.close()
@@ -987,6 +1105,8 @@ try {
       check(ids === 'pose-lift pose-shoulder pose-spin', `${at}: sliders for the revolute, sliding and turning joints only, none for the mimic or no-range joint (${sliders.join(' | ')})`)
       check(sliders.some((s) => /^pose-lift:0\.\.200:0\.0 millimetres$/.test(s)) && sliders.some((s) => /^pose-spin:-180\.\.180:/.test(s)),
         `${at}: a sliding joint in millimetres over its range, a turning joint over one turn (${sliders.join(' | ')})`)
+      const panelNote = await viewOf(page).locator('section[aria-labelledby=pose-heading]').getByText(/^Not posable/).allTextContents()
+      check(panelNote.length === 1 && panelNote[0] === 'Not posable (no limits in file): no_range', `${at}: the panel names the joint with no range (${panelNote.join(' | ')})`)
       const held = await shot(page)
       await nudge(page, 'shoulder', 3)
       check(!(await shot(page)).equals(held), `${at}: moving a slider changes the 3D view`)
@@ -1001,6 +1121,63 @@ try {
       await viewOf(page).getByText('3D view is off').waitFor({ timeout: PAGE_READY_MS })
       check((await viewOf(page).locator('section[aria-labelledby=pose-heading]').count()) === 0, `${at}: switching the 3D view off closes the joint panel`)
       check((await viewOf(page).getByRole('button', { name: 'Pose joints' }).count()) === 0, `${at}: no Pose joints button while the 3D view is off`)
+      // the joint cards: the turning joint and the 0/0 joint have no range to draw, so "no limits" and no bar (a 0 range gave a
+      // NaN% width); the revolute joint keeps its bar
+      const grid = page.locator('section[aria-labelledby=actuators-heading]')
+      for (const tab of await page.getByRole('tab').all()) {
+        if (await grid.count()) break
+        await tab.click()
+      }
+      const detailed = grid.getByRole('button', { name: 'Detailed cards' })
+      if (await detailed.count()) await detailed.click()
+      const cards = await grid.locator('article').evaluateAll((els) => els.map((e) => e.innerText.replace(/\s+/g, ' ')))
+      const card = (re) => cards.find((t) => re.test(t)) ?? ''
+      check(/Range: no limits/.test(card(/spin/i)) && /Range: no limits/.test(card(/no.range/i)), `${at}: the turning joint's and the 0/0 joint's cards say "no limits" (${card(/spin/i)} | ${card(/no.range/i)})`)
+      check(/-85\.9° Range 85\.9°/.test(card(/shoulder/i)) && !/no limits/.test(card(/shoulder/i)), `negative: ${at}: a joint with a range keeps its range bar (${card(/shoulder/i)})`)
+      const nan = await grid.locator('[style]').evaluateAll((els) => els.map((e) => e.getAttribute('style')).filter((v) => /NaN/.test(v ?? '')))
+      check(cards.length > 0 && nan.length === 0, `${at}: no NaN in any style in the joint cards (${cards.length} cards; ${nan.join(' | ')})`)
+      check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
+    } finally {
+      await page.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+  {
+    const page = await open(390, 844)
+    const at = 'a robot with nothing to pose'
+    const dir = mkdtempSync(join(tmpdir(), 'roco-pose-'))
+    try {
+      const file = join(dir, 'stiff_bot.urdf')
+      const box = (x, y, z) => `<visual><geometry><box size="${x} ${y} ${z}"/></geometry></visual>`
+      writeFileSync(file, `<?xml version="1.0"?>
+<robot name="stiff_bot">
+  <link name="base">${box(0.3, 0.3, 0.1)}</link>
+  <link name="arm">${box(0.05, 0.05, 0.5)}</link>
+  <link name="cart">${box(0.1, 0.1, 0.1)}</link>
+  <link name="cap">${box(0.1, 0.1, 0.02)}</link>
+  <joint name="elbow_without_limit" type="revolute"><parent link="base"/><child link="arm"/><origin xyz="0 0 0.3"/><axis xyz="0 1 0"/></joint>
+  <joint name="rail" type="prismatic"><parent link="base"/><child link="cart"/><origin xyz="0.3 0 0"/><axis xyz="1 0 0"/><limit lower="-1000" upper="1000" effort="0" velocity="0"/></joint>
+  <joint name="cap_mount" type="fixed"><parent link="base"/><child link="cap"/><origin xyz="0 0 0.1"/></joint>
+</robot>
+`)
+      await page.locator('[data-action="settings"]').first().click()
+      await page.getByRole('button', { name: /Import model/ }).click()
+      await page.locator('input[type=file]:not([webkitdirectory])').setInputFiles(file)
+      const dialog = page.locator('[role=dialog]')
+      await dialog.getByText(/Imported stiff bot/).waitFor({ timeout: PAGE_READY_MS })
+      await dialog.getByRole('button', { name: 'Done', exact: true }).click()
+      await dialog.waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+      await page.getByText('Loading robot model…').waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+      const note = viewOf(page).getByRole('note')
+      const shown = await note.waitFor({ timeout: PAGE_READY_MS }).then(() => true, () => false)
+      const said = !shown ? { text: null, shown } : await note.evaluate((e) => {
+        const r = e.getBoundingClientRect()
+        const v = document.querySelector('section[aria-label$="digital twin"]').getBoundingClientRect()
+        return { text: e.textContent, title: e.title, inside: r.width > 0 && r.left >= v.left - 0.5 && r.right <= v.right + 0.5, hscroll: document.documentElement.scrollWidth > innerWidth }
+      })
+      check(said.text === 'Not posable (no limits in file): elbow_without_limit, rail' && said.title === said.text, `${at}: the 3D view says which joints have no range (${JSON.stringify(said)})`)
+      check(shown && said.inside && !said.hscroll, `${at}: the note fits the 3D view at 390 px, no sideways scroll (${JSON.stringify(said)})`)
+      check((await viewOf(page).getByRole('button', { name: 'Pose joints' }).count()) === 0, `${at}: no Pose joints button`)
       check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
     } finally {
       await page.close()
@@ -1061,6 +1238,79 @@ try {
         if (greeting.length) check(got.length === 0, `${kind}: the page sent nothing at all (${got.length} sent)`)
         else check(teleop > 0, `${kind}: the drive commands go out once its first robot frame has come (${teleop} sent)`)
         check(errors.length === 0, `${kind}: no page errors (${errors[0] ?? ''})`)
+      } finally {
+        clearInterval(timer)
+        await page.close()
+      }
+    }
+  }
+
+  // 12. A value the bridge does not send is shown as not sent, never invented: a JSON bridge that leaves out the ping, the battery
+  // and every joint temperature gives "Ping —", "Battery: no data" and "—" / "No data" (it used to show 18 ms, 85% and 38 °C).
+  // Negative: the same bridge sending them shows them.
+  {
+    const bridgeUrl = url.replace('?demo=1', '?ws=' + encodeURIComponent('ws://127.0.0.1:18798/'))
+    for (const [kind, frame] of [
+      ['nothing sent', () => ({ timestamp: Date.now(), joints: [] })],
+      ['values sent', () => ({ timestamp: Date.now(), joints: [{ id: 'left_hip_pitch_joint', position: 0, temperature: 41 }], pingLatency: 25, batteryPercentage: 60 })],
+    ]) {
+      const at = `JSON bridge, ${kind}`
+      const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
+      const errors = []
+      page.on('pageerror', (e) => errors.push(String(e)))
+      await guardCsp(page)
+      await page.addInitScript(() => {
+        try {
+          localStorage.setItem('roco.tour.v1', '1')
+        } catch {}
+      })
+      let timer = 0
+      await page.routeWebSocket(/:18798\//, (ws) => {
+        timer = setInterval(() => ws.send(JSON.stringify(frame())), 50)
+      })
+      try {
+        await page.goto(bridgeUrl)
+        await page.locator('[role=group][aria-label^="Ping"]').first().waitFor({ timeout: PAGE_READY_MS })
+        await page.waitForTimeout(1500)
+        const grid = page.locator('section[aria-labelledby=actuators-heading]')
+        for (const t of await page.getByRole('tab').all()) {
+          if (await grid.count()) break
+          await t.click()
+          await page.waitForTimeout(300)
+        }
+        // read both views: the toggle names the other one
+        const toggle = grid.getByRole('button', { name: /^(Detailed cards|Compact list)$/ })
+        const views = [(await toggle.count()) && (await toggle.first().innerText()).includes('Detailed') ? 'list' : 'cards']
+        const texts = [await grid.innerText()]
+        if (await toggle.count()) {
+          await toggle.first().click()
+          await page.waitForTimeout(400)
+          views.push(views[0] === 'list' ? 'cards' : 'list')
+          texts.push(await grid.innerText())
+        }
+        const body = await page.locator('body').innerText()
+        const ping = await page.locator('[role=group][aria-label^="Ping"]').first().getAttribute('aria-label')
+        const battery = await page.locator('[aria-label^="Battery"]').first().getAttribute('aria-label')
+        const nanStyle = await page.evaluate(() => [...document.querySelectorAll('[style]')].filter((e) => /NaN|Infinity/.test(e.getAttribute('style'))).length)
+        check(texts.length === 2, `${at}: the compact list and the detailed cards were both read (${views.join(', ')})`)
+        if (kind === 'nothing sent') {
+          check(ping === 'Ping: no data' && body.includes('Ping —'), `${at}: "Ping —" (${ping})`)
+          check(battery === 'Battery: no data', `${at}: "Battery: no data" (${battery})`)
+          for (const [i, t] of texts.entries()) {
+            const view = views[i]
+            check(t.includes('No data') && /—/.test(t), `${at}, ${view}: the temperatures say "—" and "No data" (${JSON.stringify(t.slice(0, 160))})`)
+            check(!/\d °C/.test(t.replace(/\n/g, ' ')) && !/\d\.\d\s*°C/.test(t), `${at}, ${view}: no temperature in °C is shown (${JSON.stringify(t.match(/[\d.]+\s*°C/)?.[0] ?? '')})`)
+          }
+          const invented = ['NaN', '-Infinity', '38.0 °C', '85%', '18 ms'].filter((s) => body.includes(s))
+          check(invented.length === 0, `${at}: the page shows no invented or broken value (${invented.join(', ')})`)
+        } else {
+          check(ping === 'Ping 25 milliseconds' && body.includes('Ping 25 ms'), `${at}: "Ping 25 ms" (${ping})`)
+          check(battery === 'Battery 60 percent', `${at}: the battery charge is shown (${battery})`)
+          for (const [i, t] of texts.entries()) check(/\b41\.0\b/.test(t), `${at}, ${views[i]}: the sent temperature 41 °C is shown`)
+          check(!body.includes('NaN') && !body.includes('-Infinity'), `${at}: no NaN or -Infinity on the page`)
+        }
+        check(nanStyle === 0, `${at}: no NaN or Infinity in a style (${nanStyle})`)
+        check(errors.length === 0, `${at}: no page errors (${errors[0] ?? ''})`)
       } finally {
         clearInterval(timer)
         await page.close()

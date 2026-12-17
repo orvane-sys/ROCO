@@ -305,11 +305,29 @@ def self_test() -> bool:
         sink.close()
         print(f"     writing one 0.2 s batch (100 lowstate + 100 lowcmd rows) takes {ms:.1f} ms ({ms / 200 * 100:.1f} % of a core)")
         check(ms < 50, "a batch costs under a quarter of its 0.2 s")
+
+    # native Windows: main() refuses before reading its arguments (without the refusal, --help exits 0 through argparse)
+    import contextlib
+    import io
+    err, real_os_name = io.StringIO(), os.name
+    try:
+        os.name = "nt"
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--help"])
+    except SystemExit as e:
+        code = e.code
+    finally:
+        os.name = real_os_name
+    check(code == 2 and "WSL2" in err.getvalue(), f"native Windows is refused with exit 2 and a message (exit {code})")
     print("ALL TESTS PASSED" if ok else "SOME TESTS FAILED")
     return ok
 
 
 def main(argv=None) -> int:
+    refused = rb.unsupported_platform("roco record")
+    if refused:
+        print(refused, file=sys.stderr)
+        return 2
     ap, args = parse(sys.argv[1:] if argv is None else argv)
     if args.self_test:
         return 0 if self_test() else 1

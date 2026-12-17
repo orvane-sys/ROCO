@@ -6,6 +6,7 @@ import { LIMITS, refuse } from './importLimits'
 import type { ReportKind } from './importReport'
 import { parseXmlSafe } from './safeXml'
 import type { ParseContext } from './modelFormatParser'
+import { UNLIMITED_SLIDE_M } from './manualPose'
 import { type Pose, type Quat, type Vec3, IDENTITY, axisAngle, compose, esc, fmt, nums, origin, qmul, qnorm, rotate, vec3 } from './mjcfConverter'
 
 const conj = (q: Quat): Quat => [q[0], -q[1], -q[2], -q[3]]
@@ -343,9 +344,17 @@ export function convertSdfToUrdf(sdfText: string, modelName = 'sdf_robot', ctx: 
     const lower = Number(text(lim, 'lower') ?? -INFINITE)
     const upper = Number(text(lim, 'upper') ?? INFINITE)
     const unlimited = !(Math.abs(lower) < INFINITE && Math.abs(upper) < INFINITE)
-    const [lo, hi] = unlimited ? [-Math.PI, Math.PI] : [lower, upper]
+    // URDF has no unlimited slide, so one gets ±UNLIMITED_SLIDE_M, which posing and the position bar read as no range.
+    const half = prismatic ? UNLIMITED_SLIDE_M : Math.PI
+    const [lo, hi] = unlimited ? [-half, half] : [lower, upper]
+    if (unlimited && prismatic) note('approx', `A sliding joint with no limits in the file is drawn without limits (URDF needs a range, so ±${UNLIMITED_SLIDE_M} m is written).`, j.name)
+    // SDFormat's default -1 means unlimited: only a finite value above 0 is kept, anything else is 0 (unknown).
+    const known = (tag: string) => {
+      const v = Number(text(lim, tag))
+      return Number.isFinite(v) && v > 0 ? v : 0
+    }
     const type = prismatic ? 'prismatic' : unlimited ? 'continuous' : 'revolute'
-    return { type, xml: `\n    <axis xyz="${fmt(axisOf(axisEl, j, jointPose))}"/>\n    <limit lower="${fmt([lo])}" upper="${fmt([hi])}" effort="100" velocity="10"/>` }
+    return { type, xml: `\n    <axis xyz="${fmt(axisOf(axisEl, j, jointPose))}"/>\n    <limit lower="${fmt([lo])}" upper="${fmt([hi])}" effort="${fmt([known('effort')])}" velocity="${fmt([known('velocity')])}"/>` }
   }
 
   for (const { joint: j, parent, child } of parentOf.values()) {

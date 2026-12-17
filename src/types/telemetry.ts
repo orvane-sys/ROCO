@@ -25,7 +25,7 @@ export interface JointState {
   position: number // radians
   velocity: number // rad/s
   torque: number // Nm
-  temperature: number // Celsius
+  temperature: number // Celsius; NaN when the source does not send it
   limitMin?: number
   limitMax?: number
   maxEffort?: number
@@ -79,9 +79,10 @@ export interface BasePose {
 export interface RobotTelemetry {
   timestamp: number
   joints: JointState[]
-  batteryVoltage: number
-  batteryPercentage: number
-  pingLatency: number
+  /** null when the source does not send it (the page shows "no data", never an invented value). */
+  batteryVoltage: number | null
+  batteryPercentage: number | null
+  pingLatency: number | null
   linearVelocity: { x: number; y: number }
   /**
    * False when the source cannot measure body linear velocity (a real LowState_ frame carries only IMU

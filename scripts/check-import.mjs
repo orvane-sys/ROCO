@@ -241,7 +241,7 @@ function urdfInertial(urdf, link) {
 
 // --- posing by hand (src/utils/manualPose.ts) ------------------------------------------------------------------------
 {
-  const { poseAllowed, posableJoints, startPose, setPoseJoint, resetPose, stopPose, getPose } = await load('src/utils/manualPose.ts')
+  const { poseAllowed, posableJoints, unposableJoints, unposableNote, startPose, setPoseJoint, resetPose, stopPose, getPose } = await load('src/utils/manualPose.ts')
   // allowed only while no live robot feed is on
   const cases = [
     [{ status: 'LIVE', source: 'sim', sample: false }, false],
@@ -257,7 +257,7 @@ function urdfInertial(urdf, link) {
   for (const [arg, want] of cases) check(poseAllowed(arg) === want, `poseAllowed ${JSON.stringify(arg)} is ${want}`)
 
   const lim = (lower, upper) => ({ lower, upper })
-  const joints = posableJoints({
+  const loaded = {
     knee: { jointType: 'revolute', limit: lim(-0.1, 2.5) },
     wheel: { jointType: 'continuous', limit: lim(0, 0) },
     lift: { jointType: 'prismatic', limit: lim(0, 0.2) },
@@ -267,12 +267,26 @@ function urdfInertial(urdf, link) {
     open: { jointType: 'revolute', limit: lim(-Infinity, 1) },
     mount: { jointType: 'fixed', limit: lim(0, 0) },
     ball: { jointType: 'floating', limit: lim(0, 0) },
-  })
+    far: { jointType: 'prismatic', limit: lim(-1000, 1000) }, // the converters' slide with no range in the source
+    thin: { jointType: 'prismatic', limit: lim(0, 0.0015) },
+    short: { jointType: 'prismatic', limit: lim(0, 0.002) }, // exactly 2 mm: posable
+    copyFar: { jointType: 'prismatic', limit: lim(-1000, 1000), type: 'URDFMimicJoint' },
+  }
+  const joints = posableJoints(loaded)
   check(JSON.stringify(joints) === JSON.stringify([
     { name: 'knee', kind: 'revolute', lower: -0.1, upper: 2.5 },
     { name: 'wheel', kind: 'continuous', lower: -Math.PI, upper: Math.PI },
     { name: 'lift', kind: 'prismatic', lower: 0, upper: 0.2 },
-  ]), `posableJoints keeps a ranged revolute, a continuous (one turn) and a prismatic; leaves out mimic, no-range, reversed, open-ended, fixed and floating (${JSON.stringify(joints)})`)
+    { name: 'short', kind: 'prismatic', lower: 0, upper: 0.002 },
+  ]), `posableJoints keeps a ranged revolute, a continuous (one turn), a prismatic and a 2 mm one; leaves out mimic, no-range, reversed, open-ended, fixed, floating, the ±1000 m slide and one under 2 mm (${JSON.stringify(joints)})`)
+  const unposable = unposableJoints(loaded)
+  check(JSON.stringify(unposable) === JSON.stringify(['stuck', 'upside', 'open', 'far', 'thin (range under 2 mm)']),
+    `unposableJoints names the revolute and sliding joints left out for their range, a slide under 2 mm said so; not mimic, continuous, fixed or floating (${JSON.stringify(unposable)})`)
+  check(unposableNote(['a', 'b']) === 'Not posable (no limits in file): a, b', `the note names the joints (${unposableNote(['a', 'b'])})`)
+  const seven = unposableNote(['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  check(seven === 'Not posable (no limits in file): a, b, c, d, e, +2 more', `the note names at most 5, then how many more (${seven})`)
+  const allLimited = { knee: loaded.knee, lift: loaded.lift, wheel: loaded.wheel }
+  check(unposableJoints(allLimited).length === 0 && unposableNote(unposableJoints(allLimited)) === '', 'negative: joints that all have a range give no note')
 
   startPose('p', joints, new Map([['knee', 3], ['lift', -1]]))
   const p0 = getPose()
@@ -417,6 +431,25 @@ function urdfInertial(urdf, link) {
     check(!got.ok && /^The description nests too deeply \(include 'd9.xml' is 9 includes deep\)/.test(got.error ?? ''), `includes 9 deep are refused (${got.error ?? 'imported'})`)
     got = await importFixture('ambiguous')
     check(got.ok && got.robotName === 'right', 'the main file the import names is the one used')
+
+    // --- limits the file does not give: no invented range, effort or velocity (v0.2 fixes, step 6) ---
+    const limitTag = (g, n) => {
+      const body = (new RegExp(`<joint name="${n}" [^>]*>([\\s\\S]*?)</joint>`).exec(g.urdf ?? '') ?? [])[1] ?? ''
+      return (/<limit [^>]*\/>/.exec(body) ?? [])[0] ?? ''
+    }
+    const slideNote = (g) => (g.warnings ?? []).find((l) => l.startsWith('approx') && l.includes('A sliding joint with no limits in the file is drawn without limits')) ?? ''
+    got = await importFixture('mjcf_limits', { urdf: true })
+    check(got.ok, `mjcf_limits imports (${got.error ?? ''})`)
+    check(limitTag(got, 'free_slide') === '<limit lower="-1000" upper="1000" effort="0" velocity="0"/>' && got.joints?.free_slide?.type === 'prismatic',
+      `an MJCF slide with no range gets ±1000 m, effort and velocity 0 (${limitTag(got, 'free_slide')})`)
+    check(limitTag(got, 'limited_no_range') === '<limit lower="-1000" upper="1000" effort="0" velocity="0"/>',
+      `an MJCF slide with limited="true" and no range is unlimited too (${limitTag(got, 'limited_no_range')})`)
+    check(/^approx ×2: /.test(slideNote(got)) && slideNote(got).includes('free_slide') && slideNote(got).includes('limited_no_range'),
+      `each unlimited MJCF slide is reported once (${slideNote(got)})`)
+    check(limitTag(got, 'ranged_slide') === '<limit lower="0" upper="0.2" effort="0" velocity="0"/>' && !slideNote(got).includes('ranged_slide'),
+      `negative: an MJCF slide with range="0 0.2" keeps it and is not reported (${limitTag(got, 'ranged_slide')})`)
+    check(got.joints?.free_hinge?.type === 'continuous' && limitTag(got, 'free_hinge') === `<limit lower="${-Math.PI}" upper="${Math.PI}" effort="0" velocity="0"/>` && !slideNote(got).includes('free_hinge'),
+      `an MJCF hinge with no range stays continuous ±π, not reported (${limitTag(got, 'free_hinge')})`)
 
     // --- inertials: mass, centre of mass and the tensor in the body frame, against MuJoCo's body_mass, body_ipos and
     // body_iquat · diag(body_inertia) · body_iquatᵀ ---
@@ -590,6 +623,13 @@ function urdfInertial(urdf, link) {
     got = await importFixture('sdf_frame_chain')
     check(got.ok, `sdf_frame_chain imports (${got.error ?? ''})`)
     posesMatch(got, { arm: at([1, 0.9999, 0], [Math.SQRT1_2, 0, 0, Math.SQRT1_2]) }, 'SDF: a link placed through a chain of 10 000 frames, each in the one before')
+    got = await importFixture('sdf_limits', { urdf: true })
+    check(got.ok, `sdf_limits imports (${got.error ?? ''})`)
+    check(limitTag(got, 'slide_effort') === '<limit lower="0" upper="0.1" effort="40" velocity="2"/>', `an SDF prismatic keeps its effort 40 and velocity 2 (${limitTag(got, 'slide_effort')})`)
+    check(limitTag(got, 'slide_free') === '<limit lower="-1000" upper="1000" effort="0" velocity="0"/>' && slideNote(got).includes('slide_free'),
+      `an SDF prismatic with effort -1 and no limits gets effort 0 and ±1000 m, reported (${limitTag(got, 'slide_free')})`)
+    check(sdfJoint(got, 'spin_free', 'continuous') && limitTag(got, 'spin_free') === `<limit lower="${-Math.PI}" upper="${Math.PI}" effort="0" velocity="0"/>` && !slideNote(got).includes('spin_free'),
+      `an SDF revolute with no limit stays ±π, effort 0, not reported (${limitTag(got, 'spin_free')})`)
 
     // the profile's standing height: base origin above the lowest point, a sole inside a foot mesh below the ankle's origin
     for (const [name, want, what] of [
@@ -704,25 +744,68 @@ function urdfInertial(urdf, link) {
           `model check ${name}: ${want.length ? want.join(', ') : 'no findings'} (got ${JSON.stringify(got.map((f) => [`${f.severity} ${f.code}`, f.where]))})`)
         for (const k of want) codes.add(k.split(' ')[1])
       }
-      const all = ['mass', 'inertia-pd', 'inertia-triangle', 'moving-massless', 'axis', 'limits', 'mesh-scale', 'collision-heavy']
+      const all = ['mass', 'inertia-pd', 'inertia-triangle', 'moving-massless', 'axis', 'limits', 'no-limit', 'mesh-scale', 'collision-heavy']
       check(all.every((c) => codes.has(c)), `every model check code has a failing fixture (missing: ${all.filter((c) => !codes.has(c)).join(', ')})`)
       // negative: the MJCF and SDF fixtures MuJoCo and libsdformat accept give no error (the refused ones are reported by the converter)
       const refusedByMujoco = new Set(['missing_include', 'circular', 'include_depth', 'inertia_refused'])
       const noisy = []
+      const unlimited = []
       for (const [name, fx] of Object.entries({ ...mjcfFixtures(), ...sdfFixtures() })) {
         if (refusedByMujoco.has(name) || !fx.main || !(fx.main in fx.files)) continue
         // a file the converter refuses throws, and the import shows that error instead
         const got = await findingsOf(fx.files[fx.main], fx.main).catch(() => [])
         const bad = got.filter((f) => f.severity === 'error')
         if (bad.length) noisy.push(`${name}: ${bad.map((f) => `${f.code} ${f.where.join(',')}`).join('; ')}`)
+        if (got.some((f) => f.code === 'no-limit')) unlimited.push(name)
       }
       check(noisy.length === 0, `negative: the MJCF and SDF fixtures give no model check error (${noisy.join(' | ')})`)
+      check(unlimited.length === 0, `negative: converter output always has a <limit>, so no no-limit warning (${unlimited.join(', ')})`)
       await page.close()
       got = await importFixture('units_g1')
       check(got.ok && Array.isArray(got.findings) && !got.findings.some((f) => f.severity === 'error'),
         `negative: the G1 sample imports with no model check error (got ${JSON.stringify((got.findings ?? []).map((f) => [f.severity, f.code, f.where.slice(0, 3)]))})`)
       got = await importFixture('tri_formats')
       check(got.ok && Array.isArray(got.findings), `an import returns its model check (${JSON.stringify(got.findings ?? got.error)})`)
+    }
+
+    // --- the view follows the data, not the URDF limits (freeViewJoints in src/utils/manualPose.ts) ---
+    {
+      const page = await browser.newPage()
+      page.on('pageerror', (e) => errors.push(`view joints: ${e.message}`))
+      await page.addInitScript(() => {
+        window.WebSocket = class { constructor() { this.readyState = 3 } send() {} close() {} addEventListener() {} removeEventListener() {} }
+      })
+      await page.goto(`http://127.0.0.1:${server.address().port}/`)
+      await page.waitForFunction(() => !!window.__rocoImport, null, { timeout: 30000 })
+      const urdf = '<robot name="v"><link name="a"/><link name="b"/><link name="c"/><link name="d"/>' +
+        '<joint name="limited" type="revolute"><parent link="a"/><child link="b"/><axis xyz="0 0 1"/><limit lower="-0.5" upper="0.5" effort="1" velocity="1"/></joint>' +
+        '<joint name="nolimit" type="revolute"><parent link="b"/><child link="c"/><axis xyz="0 0 1"/></joint>' +
+        '<joint name="slide" type="prismatic"><parent link="c"/><child link="d"/><axis xyz="1 0 0"/><limit lower="0" upper="0.1" effort="1" velocity="1"/></joint></robot>'
+      const view = (free) => page.evaluate(([u, f]) => window.__rocoImport.viewJoints(u, 1.0, f), [urdf, free])
+      const freed = await view(true)
+      check(freed.limited === 1 && freed.nolimit === 1 && freed.slide === 1,
+        `the view shows the value the data gives, past the URDF limits and on a joint with no <limit> (${JSON.stringify(freed)})`)
+      const clamped = await view(false)
+      check(clamped.limited === 0.5 && clamped.nolimit === 0 && clamped.slide === 0.1,
+        `negative: without freeViewJoints urdf-loader clamps the same values to 0.5, 0 and 0.1 (${JSON.stringify(clamped)})`)
+      // posing: a revolute with no <limit> (urdf-loader reads 0/0) and the MJCF converter's slide with no range (±1000 m) get no slider
+      // and are named in the not-posable note; a slide under 2 mm is named with its reason
+      const poseOf = (u) => page.evaluate((x) => window.__rocoImport.poseJoints(x), u)
+      const tiny = urdf.replace('<limit lower="0" upper="0.1"', '<limit lower="0" upper="0.001"')
+      const fromUrdf = await poseOf(tiny)
+      check(JSON.stringify(fromUrdf) === JSON.stringify({ posable: ['limited'], unposable: ['nolimit', 'slide (range under 2 mm)'] }),
+        `posing a loaded URDF: the joint with no <limit> and the 1 mm slide are listed as not posable (${JSON.stringify(fromUrdf)})`)
+      const mjcf = '<mujoco model="m"><worldbody><body name="base"><geom type="box" size="0.1 0.1 0.1"/>' +
+        '<body name="arm"><joint name="hinge" type="hinge" axis="0 0 1" limited="true" range="-1 1"/><geom type="box" size="0.05 0.05 0.05"/>' +
+        '<body name="cart"><joint name="rail" type="slide" axis="1 0 0"/><geom type="box" size="0.05 0.05 0.05"/></body></body></body></worldbody></mujoco>'
+      const converted = await page.evaluate((t) => window.__rocoImport.convert(t, 'm.xml').urdf, mjcf)
+      const fromMjcf = await poseOf(converted)
+      check(JSON.stringify(fromMjcf) === JSON.stringify({ posable: ['hinge'], unposable: ['rail'] }),
+        `posing a converted MJCF: the slide with no range (±1000 m) is listed as not posable, the ranged hinge is posable (${JSON.stringify(fromMjcf)})`)
+      const allRanged = await poseOf(urdf.replace('<axis xyz="0 0 1"/></joint>', '<axis xyz="0 0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>'))
+      check(JSON.stringify(allRanged) === JSON.stringify({ posable: ['limited', 'nolimit', 'slide'], unposable: [] }),
+        `negative: with a <limit> on every joint, nothing is listed as not posable (${JSON.stringify(allRanged)})`)
+      await page.close()
     }
 
     check(strays.length === 0, `no fixture made a request outside the page and its files (${strays.join('; ')})`)
@@ -1416,6 +1499,19 @@ function mjcfFixtures() {
       'left.xml': `<mujoco model="left"><worldbody><body name="b">${joint}</body></worldbody></mujoco>\n`,
       'right.xml': `<mujoco model="right"><worldbody><body name="b">${joint}</body></worldbody></mujoco>\n`,
     } },
+    // joints the file gives no limits: a slide, a slide limited="true" with no range, a hinge; and a slide with a range
+    mjcf_limits: { main: 'limits.xml', files: { 'limits.xml': `<mujoco model="limits">
+  <worldbody>
+    <body name="base">
+      <geom size="0.1"/>
+      <body name="a"><joint name="free_slide" type="slide" axis="1 0 0"/><geom size="0.05"/></body>
+      <body name="b" pos="0 1 0"><joint name="limited_no_range" type="slide" axis="0 1 0" limited="true"/><geom size="0.05"/></body>
+      <body name="c" pos="0 2 0"><joint name="ranged_slide" type="slide" axis="0 0 1" range="0 0.2"/><geom size="0.05"/></body>
+      <body name="d" pos="0 3 0"><joint name="free_hinge" axis="0 0 1"/><geom size="0.05"/></body>
+    </body>
+  </worldbody>
+</mujoco>
+` } },
   }
 }
 
@@ -1791,6 +1887,12 @@ ${Array.from({ length: 9999 }, (_, i) => `<frame name="f${i + 2}"><pose relative
 ${link('base')}${link('arm', '<pose relative_to="f10000">0 0 0 0 0 0</pose>')}
 <joint name="j" type="revolute"><parent>base</parent><child>arm</child><axis><xyz>0 0 1</xyz>${limit(-1, 1)}</axis></joint></model></sdf>
 ` } },
+    // effort and velocity from the file; SDFormat's -1 (unlimited) and no limits at all
+    sdf_limits: { main: 'limits.sdf', files: { 'limits.sdf': `<sdf version="1.7"><model name="lim">${link('base')}${link('p1')}${link('p2')}${link('r1')}
+<joint name="slide_effort" type="prismatic"><parent>base</parent><child>p1</child><axis><xyz>1 0 0</xyz><limit><lower>0</lower><upper>0.1</upper><effort>40</effort><velocity>2</velocity></limit></axis></joint>
+<joint name="slide_free" type="prismatic"><parent>base</parent><child>p2</child><axis><xyz>0 1 0</xyz><limit><effort>-1</effort><velocity>-1</velocity></limit></axis></joint>
+<joint name="spin_free" type="revolute"><parent>base</parent><child>r1</child><axis><xyz>0 0 1</xyz></axis></joint></model></sdf>
+` } },
   }
 }
 
@@ -1840,6 +1942,9 @@ function checkerFixtures() {
     urdf_axis_junk: u(urdf({ joint: '<axis xyz="0 1"/><limit lower="-1" upper="1" effort="1" velocity="1"/>' }), [['error axis', 'j']]),
     urdf_limits: u(urdf({ joint: '<axis xyz="0 0 1"/><limit lower="1" upper="-1" effort="1" velocity="1"/>' }), [['error limits', 'j']]),
     urdf_limits_junk: u(urdf({ type: 'prismatic', joint: '<axis xyz="0 0 1"/><limit lower="x" upper="1" effort="1" velocity="1"/>' }), [['error limits', 'j']]),
+    // no <limit>: MuJoCo leaves the joint unlimited, urdfdom refuses it, so a warning (urdf_ok is the continuous negative case)
+    urdf_no_limit: u(urdf({ joint: '<axis xyz="0 0 1"/>' }), [['warning no-limit', 'j']]),
+    urdf_no_limit_prismatic: u(urdf({ type: 'prismatic', joint: '<axis xyz="0 0 1"/>' }), [['warning no-limit', 'j']]),
     urdf_mesh_scale: u(urdf({ tip: good + mesh('c.stl', '1 0 1') }), [['error mesh-scale', 'tip']], { 'c.stl': 10 }),
     urdf_mesh_scale_ok: u(urdf({ tip: good + mesh('c.stl', '0.001 0.001 0.001') }), [], { 'c.stl': 10 }),
     urdf_heavy: u(urdf({ tip: good + mesh('c.stl') }), [['warning collision-heavy', 'tip: c.stl (150,000)']], { 'c.stl': 150_000 }),

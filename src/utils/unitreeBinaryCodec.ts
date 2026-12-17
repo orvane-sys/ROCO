@@ -373,10 +373,11 @@ export function createMockLowStateBuffer(
     view.setFloat32(offset + REL_MOTOR_DDQ, 0, true)
     view.setFloat32(offset + REL_MOTOR_TAU_EST, joint.torque, true)
 
-    const temp = Math.round(joint.temperature)
+    const known = Number.isFinite(joint.temperature) // an unknown temperature is written as 0
+    const temp = known ? Math.round(joint.temperature) : 0
     view.setInt16(offset + REL_MOTOR_TEMP_0, temp, true)
-    view.setInt16(offset + REL_MOTOR_TEMP_1, Math.max(25, temp - 3), true)
-    view.setFloat32(offset + REL_MOTOR_VOL, telemetry.batteryVoltage, true)
+    view.setInt16(offset + REL_MOTOR_TEMP_1, known ? Math.max(25, temp - 3) : 0, true)
+    view.setFloat32(offset + REL_MOTOR_VOL, telemetry.batteryVoltage ?? 0, true)
     view.setUint32(offset + REL_MOTOR_SENSOR_0, 1000 + i, true)
     view.setUint32(offset + REL_MOTOR_SENSOR_1, 2000 + i, true)
     view.setUint32(offset + REL_MOTOR_MOTORSTATE, 0, true)
@@ -410,7 +411,7 @@ function ensureJointsArray(snapshot: RobotTelemetry, profile?: RobotProfile): vo
       position: def.defaultPos,
       velocity: 0,
       torque: 0,
-      temperature: 38.0,
+      temperature: NaN, // not known until a frame says (a joint the frame does not carry stays unknown)
       limitMin: def.limitMin,
       limitMax: def.limitMax,
       maxEffort: def.maxEffort,

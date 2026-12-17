@@ -9,7 +9,7 @@ import type { MjcfInertiaContext } from './modelFormatParser'
 import type { TriangleCount } from './meshTriangles'
 
 export type CheckSeverity = 'error' | 'warning'
-export type CheckCode = 'mass' | 'inertia-pd' | 'inertia-triangle' | 'moving-massless' | 'axis' | 'limits' | 'mesh-scale' | 'collision-heavy'
+export type CheckCode = 'mass' | 'inertia-pd' | 'inertia-triangle' | 'moving-massless' | 'axis' | 'limits' | 'no-limit' | 'mesh-scale' | 'collision-heavy'
 
 export interface CheckFinding {
   severity: CheckSeverity
@@ -232,6 +232,10 @@ export function checkModel(doc: Document, opts: CheckOptions): CheckFinding[] {
         } else if (lo > hi) {
           out.add('error', 'limits', name, 'A joint\'s lower limit is above its upper limit.', 'Swap lower and upper.')
         }
+      } else {
+        // a warning, not an error: MuJoCo 3.17.0 (src/xml/xml_urdf.cc) takes <limit> as optional and leaves the joint
+        // unlimited, while urdfdom (joint.cpp) refuses the joint
+        out.add('warning', 'no-limit', name, 'A revolute or prismatic joint has no <limit>: MuJoCo and ROCO take it as unlimited, but ROS tools (urdfdom) refuse it.', 'Add <limit lower="…" upper="…" effort="…" velocity="…"/>, or make the joint continuous.')
       }
     }
   }

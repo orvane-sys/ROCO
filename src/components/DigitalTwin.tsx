@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import * as THREE from 'three'
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js'
 import URDFLoader, { type URDFRobot } from 'urdf-loader'
@@ -28,7 +28,7 @@ import {
 import { collectDroppedFiles } from '../utils/droppedFiles'
 import { configureMultiFormatMeshLoader } from '../utils/meshLoaders'
 import { getImportedAssetResolver } from '../utils/importedAssets'
-import { getPose, posableJoints, startPose, stopPose, subscribePose, type PoseJoint } from '../utils/manualPose'
+import { freeViewJoints, getPose, posableJoints, startPose, stopPose, subscribePose, unposableJoints, unposableNote, type PoseJoint } from '../utils/manualPose'
 import { acceptUnitsFix, acceptedUnitsFix, applyUnitsFix, checkUnits, type UnitsFix, type UnitsOffer } from '../utils/unitsCheck'
 
 const PosePanel = lazy(() => import('./PosePanel').then((m) => ({ default: m.PosePanel })))
@@ -143,8 +143,28 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
   const [hudPose, setHudPose] = useState<{ x: number; y: number; yaw: number }>({ x: 0, y: 0, yaw: 0 })
   // the loaded robot's joints that can be posed by hand, whether it is posed now, and the note said when posing is stopped for it
   const [posable, setPosable] = useState<PoseJoint[]>([])
+  // the revolute and sliding joints left out of posing for their range, named so the page says why they have no slider
+  const [unposable, setUnposable] = useState<string[]>([])
   const posing = useSyncExternalStore(subscribePose, () => getPose() !== null)
   const [poseNote, setPoseNote] = useState('')
+  // A new scene run (another robot, Retry or a restored context, the view switched on or off) starts with no robot: nothing to
+  // pose, the loader shown, no units offer. Reset here during render, not in the scene effect, so no frame shows the old robot's state.
+  const [run, setRun] = useState({ profileId: profile.id, reloadKey, enabled })
+  if (run.profileId !== profile.id || run.reloadKey !== reloadKey || run.enabled !== enabled) {
+    setRun({ profileId: profile.id, reloadKey, enabled })
+    setPosable([])
+    setUnposable([])
+    setIsLoading(true)
+    setLoadProgress({ loaded: 0, total: 0 })
+    setUnitsOffer(null)
+  }
+  // Which scene run is current. Bumped in a layout effect, which runs in the commit before any loader callback can, so a callback of an
+  // older run that fires before that run's cleanup (an update that is not a click, such as a restored context) sees it is stale and
+  // leaves this run's reset alone.
+  const sceneRunRef = useRef(0)
+  useLayoutEffect(() => {
+    sceneRunRef.current += 1
+  }, [reloadKey, profile.id, enabled])
 
   const controlsRef = useRef<OrbitControls | null>(null)
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null)
@@ -159,17 +179,14 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
 
   useEffect(() => {
     const container = mountRef.current
-    // no robot in the view until this run loads one, so nothing to pose (also while the 3D view is off)
-    setPosable((p) => (p.length ? [] : p))
     if (!container || !webglSupported || !enabled) return
-    setIsLoading(true)
-    setLoadProgress({ loaded: 0, total: 0 })
-    setUnitsOffer(null)
     const highlightedMeshes = highlightedMeshesRef.current
 
     // Everything below is owned by this effect run. React StrictMode mounts → unmounts → remounts,
     // so async loader callbacks from a torn-down run must check `disposed` and clean up after themselves.
     let disposed = false
+    const myRun = sceneRunRef.current
+    const stale = () => disposed || sceneRunRef.current !== myRun
     materialsRef.current = new Set()
     robotAnchorRef.current = { position: new THREE.Vector3(), yaw: 0 }
 
@@ -353,7 +370,7 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
 
     const manager = new THREE.LoadingManager()
     manager.onProgress = (_url, loaded, total) => {
-      if (!disposed) setLoadProgress({ loaded, total })
+      if (!stale()) setLoadProgress({ loaded, total })
     }
     manager.onError = (url) => {
       failedMeshes++
@@ -366,8 +383,11 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
         disposeObject(robot)
         return
       }
+      // a newer run has started: leave this robot unattached, and this run's cleanup disposes it
+      if (stale()) return
 
       activeRobotRef.current = robot
+      freeViewJoints(robot)
 
       const materials = materialsRef.current
       robot.traverse((child) => {
@@ -450,6 +470,7 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
       }
       setIsLoading(false)
       setPosable(posableJoints(robot.joints))
+      setUnposable(unposableJoints(robot.joints))
       setRobotLoaded((k) => k + 1)
     }
 
@@ -473,7 +494,7 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
         return res.text()
       })
       .then((rawText) => {
-        if (disposed) return
+        if (stale()) return
         // parse() does not know where the file came from: without a working path "meshes/x.STL"
         // resolves against the page root instead of the URDF's directory.
         loader.workingPath = THREE.LoaderUtils.extractUrlBase(profile.urdfPath)
@@ -488,7 +509,7 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
       })
       .catch((err) => {
         console.error(`Error loading robot model (${profile.id}):`, err)
-        if (disposed) return
+        if (stale()) return
         setLoadError(`Failed to load ${profile.name} robot model description`)
         setIsLoading(false)
       })
@@ -849,21 +870,22 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
   useEffect(() => {
     if (canPose || !getPose()) return
     stopPose()
+    // oxlint-disable-next-line react/set-state-in-effect -- stopPose() above already re-renders this view (useSyncExternalStore); the note is batched into that render
     setPoseNote('Posing stopped: live data')
   }, [canPose])
   // another robot, a rebuilt or switched-off view, or leaving the page ends posing
   useEffect(() => () => stopPose(), [profile.id, reloadKey, enabled])
   useEffect(() => {
-    if (posing) setPoseNote('')
     if (!poseNote) return
     const t = window.setTimeout(() => setPoseNote(''), 8000)
     return () => window.clearTimeout(t)
-  }, [posing, poseNote])
+  }, [poseNote])
 
   const togglePose = () => {
     if (getPose()) return stopPose()
     const robot = activeRobotRef.current
     if (!robot || !canPose || posable.length === 0) return
+    setPoseNote('')
     startPose(profile.id, posable, new Map(posable.map((j) => [j.name, robot.joints[j.name]?.jointValue[0] ?? 0])))
   }
 
@@ -980,6 +1002,16 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
         </div>
 
         <div className="flex items-center gap-1.5 pointer-events-auto shrink-0">
+          {/* a robot with nothing to pose says why there is no Pose joints button */}
+          {canPose && posable.length === 0 && unposable.length > 0 && !showLoading && (
+            <span
+              role="note"
+              title={unposableNote(unposable)}
+              className="block max-w-[11rem] sm:max-w-xs truncate px-2 py-1 rounded-lg border border-line bg-surface/95 text-xs text-ink-soft"
+            >
+              {unposableNote(unposable)}
+            </span>
+          )}
           {canPose && posable.length > 0 && !showLoading && (
             <button
               type="button"
@@ -1062,7 +1094,7 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
         </div>
         {posing && (
           <Suspense fallback={null}>
-            <PosePanel />
+            <PosePanel note={unposableNote(unposable)} />
           </Suspense>
         )}
       </div>

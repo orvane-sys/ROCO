@@ -24,22 +24,75 @@ export interface ManualPose {
 /** A continuous joint has no limits; its slider covers one turn. */
 const TURN = Math.PI
 
+/**
+ * The half-span, in metres, the MJCF and SDF converters write for a slide with no range in the file (a turn gets ±π). Posing
+ * and the position bar treat it as no range. It lives here, not in the converters, because those load only on import and this
+ * module is part of the first load.
+ */
+export const UNLIMITED_SLIDE_M = 1000
+
+/**
+ * Lets the view show what the data says. urdf-loader 0.13.1 clamps setJointValue to the URDF limits unless ignoreLimits is
+ * set (URDFClasses.js 292–295 revolute, 323–326 prismatic; a joint with no <limit> has 0/0, so it never moves). Mimic joints
+ * are in robot.joints too. Posing keeps its own clamp (startPose, setPoseJoint). Call once per load: copy() resets the flag,
+ * and every load goes through the same onLoad.
+ */
+export function freeViewJoints(robot: { joints: Record<string, { ignoreLimits: boolean }> }): void {
+  for (const j of Object.values(robot.joints)) j.ignoreLimits = true
+}
+
 let pose: ManualPose | null = null
 let version = 0
 const listeners = new Set<() => void>()
 const emit = () => listeners.forEach((l) => l())
 const clamp = (j: PoseJoint, v: number) => Math.min(j.upper, Math.max(j.lower, v))
 
+/** A sliding joint shorter than this (2 mm) is not posed: its 1 mm keyboard steps would jump from end to end. */
+const MIN_SLIDE_SPAN_M = 0.002
+
+type LoadedJoint = { jointType: string; limit: { lower: number; upper: number }; type?: string }
+
+/**
+ * Why a revolute or sliding joint cannot be posed: no finite range in the file (urdf-loader gives 0/0 for a missing <limit>), the
+ * converters' ±UNLIMITED_SLIDE_M slide (no range in the source), or a slide under 2 mm. '' when it can.
+ */
+function rangeProblem(j: LoadedJoint): '' | 'no limits' | 'range under 2 mm' {
+  const { lower, upper } = j.limit
+  if (!(Number.isFinite(lower) && Number.isFinite(upper) && upper > lower)) return 'no limits'
+  if (j.jointType === 'prismatic' && upper - lower >= 2 * UNLIMITED_SLIDE_M) return 'no limits'
+  if (j.jointType === 'prismatic' && upper - lower < MIN_SLIDE_SPAN_M) return 'range under 2 mm'
+  return ''
+}
+
 /** The joints of a loaded robot that can be posed: one-axis joints with a range, mimic joints left out (they follow their joint). */
-export function posableJoints(joints: Record<string, { jointType: string; limit: { lower: number; upper: number }; type?: string }>): PoseJoint[] {
+export function posableJoints(joints: Record<string, LoadedJoint>): PoseJoint[] {
   const out: PoseJoint[] = []
   for (const [name, j] of Object.entries(joints)) {
     if (j.type === 'URDFMimicJoint') continue
     if (j.jointType === 'continuous') out.push({ name, kind: 'continuous', lower: -TURN, upper: TURN })
-    else if ((j.jointType === 'revolute' || j.jointType === 'prismatic') && Number.isFinite(j.limit.lower) && Number.isFinite(j.limit.upper) && j.limit.upper > j.limit.lower)
+    else if ((j.jointType === 'revolute' || j.jointType === 'prismatic') && rangeProblem(j) === '')
       out.push({ name, kind: j.jointType, lower: j.limit.lower, upper: j.limit.upper })
   }
   return out
+}
+
+/** The revolute and sliding joints posableJoints leaves out for their range, so the page can say why they have no slider. */
+export function unposableJoints(joints: Record<string, LoadedJoint>): string[] {
+  const out: string[] = []
+  for (const [name, j] of Object.entries(joints)) {
+    if (j.type === 'URDFMimicJoint' || (j.jointType !== 'revolute' && j.jointType !== 'prismatic')) continue
+    const why = rangeProblem(j)
+    if (why === 'range under 2 mm') out.push(`${name} (range under 2 mm)`)
+    else if (why) out.push(name)
+  }
+  return out
+}
+
+/** The note for the joints unposableJoints lists: at most 5 names, then how many more. '' when there are none. */
+export function unposableNote(names: readonly string[]): string {
+  if (names.length === 0) return ''
+  const more = names.length > 5 ? `, +${names.length - 5} more` : ''
+  return `Not posable (no limits in file): ${names.slice(0, 5).join(', ')}${more}`
 }
 
 /** Starts posing from the given values (the view's current angles); a value outside a joint's range is brought inside it. */

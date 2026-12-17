@@ -8,6 +8,7 @@ import { applyUnitsFix, checkUnits } from '../src/utils/unitsCheck'
 import { getRobotProfile } from '../src/config/robotRegistry'
 import { isMuJoCoModel, isSdfModel, parseRobotDescription } from '../src/utils/modelFormatParser'
 import { checkModel } from '../src/utils/modelChecker'
+import { freeViewJoints, posableJoints, unposableJoints } from '../src/utils/manualPose'
 
 export interface HarnessFile {
   /** Path as a folder drop gives it (webkitRelativePath), e.g. `unitree_h1/h1.xml`. */
@@ -150,4 +151,29 @@ function convert(text: string, fileName: string, triangles?: Record<string, numb
   return { urdf, warnings: ctx.warnings, mjcfInertia: ctx.mjcfInertia, sdfAutoInertia: ctx.sdfAutoInertia, sdfHelperLinks: ctx.sdfHelperLinks, findings }
 }
 
-;(window as unknown as { __rocoImport: unknown }).__rocoImport = { run, convert }
+/**
+ * Each joint's value after setJointValue(value), as the 3D view shows it: with `free`, after freeViewJoints (what DigitalTwin
+ * does on load); without it, urdf-loader's own clamp to the URDF limits.
+ */
+function viewJoints(urdf: string, value: number, free: boolean): Record<string, number> {
+  const loader = new URDFLoader(new THREE.LoadingManager())
+  loader.loadMeshCb = (_p, _m, _material, done) => done(new THREE.Group())
+  const robot = loader.parse(urdf)
+  if (free) freeViewJoints(robot)
+  const out: Record<string, number> = {}
+  for (const [name, j] of Object.entries(robot.joints)) {
+    j.setJointValue(value)
+    out[name] = j.jointValue[0]
+  }
+  return out
+}
+
+/** The joints the 3D view offers to pose, and the ones it names as not posable, for a URDF as urdf-loader loads it there. */
+function poseJoints(urdf: string): { posable: string[]; unposable: string[] } {
+  const loader = new URDFLoader(new THREE.LoadingManager())
+  loader.loadMeshCb = (_p, _m, _material, done) => done(new THREE.Group())
+  const robot = loader.parse(urdf)
+  return { posable: posableJoints(robot.joints).map((j) => j.name), unposable: unposableJoints(robot.joints) }
+}
+
+;(window as unknown as { __rocoImport: unknown }).__rocoImport = { run, convert, viewJoints, poseJoints }

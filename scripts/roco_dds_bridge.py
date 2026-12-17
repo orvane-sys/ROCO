@@ -59,6 +59,7 @@ from roco_common import (  # noqa: E402
     AccessPolicy,
     BuiltinWebSocketServer,
     calc_crc32,
+    unsupported_platform,
 )
 
 try:
@@ -2971,6 +2972,22 @@ def run_self_test() -> bool:
     else:
         print("  [-] without the handler: not shown on Python 3.11+, whose asyncio.run handles Ctrl-C itself")
 
+    print("\n--- Native Windows is refused ---")
+    msg = unsupported_platform("roco-dds-bridge", "nt")
+    check(msg is not None and "WSL2" in msg and "https://orvane-sys.github.io/ROCO/" in msg, "the message names WSL2 and the live demo")
+    check(unsupported_platform("roco-dds-bridge", "posix") is None, "Linux is not refused")
+    # main() itself, with os.name patched after the import (patching it first would break the standard library's own imports)
+    # --help: without the refusal argparse prints the usage and exits 0
+    nt_script = ("import os, sys\nsys.path.insert(0, sys.argv[1])\nimport roco_dds_bridge\nos.name = 'nt'\n"
+                 "sys.argv = ['roco_dds_bridge.py', '--help']\nroco_dds_bridge.main()\n")
+    try:
+        p = subprocess.run([sys.executable, "-I", "-B", "-c", nt_script, here], capture_output=True, text=True, timeout=30)
+        nt_run = (p.returncode, p.stdout, p.stderr)
+    except subprocess.TimeoutExpired:
+        nt_run = (None, "", "timed out")
+    check(nt_run[0] == 2 and "WSL2" in nt_run[2] and "usage" not in nt_run[1],
+          f"main() exits 2 before reading its arguments (exit {nt_run[0]}, stderr {nt_run[2].strip()[:120]!r})")
+
     print("\n" + "=" * 72)
     print("ALL TESTS PASSED" if ok else "SOME TESTS FAILED")
     print("=" * 72)
@@ -2994,6 +3011,10 @@ def _exit_when_stdin_closes() -> None:
 
 
 def main():
+    refused = unsupported_platform("roco-dds-bridge")
+    if refused:
+        print(refused, file=sys.stderr)
+        sys.exit(2)   # `if __name__ == "__main__": main()` ignores a return value
     ap = argparse.ArgumentParser(description="ROCO read-only DDS monitor bridge (Unitree G1)")
     ap.add_argument("--iface", default="lo", help="DDS network interface (lo = unitree_mujoco on this PC)")
     ap.add_argument("--domain", type=int, default=0, help="DDS domain id (default 0, as g1_ctrl)")

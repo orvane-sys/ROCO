@@ -224,18 +224,24 @@ try {
         check(sliders.length === 29, `${at}: one slider for each of the G1's 29 joints (${sliders.length})`)
         const bad = sliders.filter((s) => !s.name || !/^-?\d+\.\d (degrees|millimetres)$/.test(s.text))
         check(bad.length === 0, `${at}: every slider has a name and its value in words (${JSON.stringify(bad[0] ?? '')})`)
+        // each slider has a number box beside it, named after its joint
+        const boxes = await panel.getByRole('spinbutton').evaluateAll((els) => els.map((e) => e.getAttribute('aria-label') ?? ''))
+        const want = sliders.map((x) => `${x.name} value`)
+        check(boxes.length === 29 && JSON.stringify(boxes) === JSON.stringify(want), `${at}: every slider has a number box named "<joint> value" (${boxes.length}: ${boxes.slice(0, 2).join(' | ')})`)
         if (theme === 'dark' && w === 1600) {
           await view.getByRole('button', { name: 'Pose joints' }).focus()
           const stops = []
-          for (let i = 0; i < 40; i++) {
+          for (let i = 0; i < 80; i++) {
             await page.keyboard.press('Tab')
             const s = await page.evaluate(stopOf)
             if (s === null) break
             stops.push(s)
-            if (s.what.includes('right_wrist_yaw_joint')) break
+            if (s.what.includes('#pose-right_wrist_yaw_joint')) break
           }
           const names = stops.map((s) => s.what).join(' | ')
-          check(['Back to zero', 'Stop posing', 'left_hip_pitch_joint', 'right_wrist_yaw_joint'].every((n) => names.includes(n)), `${at}: Tab reaches Back to zero, Stop posing and every slider (${names.slice(0, 300)})`)
+          check(['Back to zero', 'Stop posing', '#pose-left_hip_pitch_joint', '#pose-right_wrist_yaw_joint', '"left_hip_pitch_joint value"', '"right_wrist_yaw_joint value"'].every((n) => names.includes(n)), `${at}: Tab reaches Back to zero, Stop posing, every slider and every number box (${names.slice(0, 300)})`)
+          const walked = { boxes: stops.filter((s) => / value"$/.test(s.what)).length, sliders: stops.filter((s) => s.what.startsWith('input#pose-')).length }
+          check(walked.boxes === 29 && walked.sliders === 29, `${at}: the keyboard walk stops at all 29 number boxes and all 29 sliders (${JSON.stringify(walked)})`)
           for (const s of stops) {
             check(s.named, `${at}: ${s.what} has a name`)
             check(s.sized && s.inView && !s.covered, `${at}: ${s.what} is on screen and not covered when focused`)

@@ -22,6 +22,18 @@ from urllib.parse import parse_qs, urlparse
 # The repository root, so the profiles' model paths work from any working directory
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+PAGES_URL = "https://orvane-sys.github.io/ROCO/"
+
+
+def unsupported_platform(prog: str, os_name: Optional[str] = None) -> Optional[str]:
+    """The message for a platform the programs refuse (native Windows), else None. os_name defaults to os.name read at call
+    time, so a test can patch it. The bridge and the recorder use POSIX signals, pass_fds and os.nice, which native Windows
+    lacks; macOS is neither refused nor claimed as supported."""
+    if (os.name if os_name is None else os_name) != "nt":
+        return None
+    return (f"[{prog}] native Windows is not supported (the bridge and the recorder use Linux signals and processes). "
+            f"Run it inside WSL2 with Ubuntu 22.04: see Install in the README. The live demo needs no install: {PAGES_URL}")
+
 # ==============================================================================
 # Protocol Constants matching src/utils/unitreeBinaryCodec.ts
 # ==============================================================================

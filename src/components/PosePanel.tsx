@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from 'react'
+import { useState, useSyncExternalStore, type KeyboardEvent } from 'react'
 import { RotateCcw, X } from 'lucide-react'
 import { getPose, resetPose, setPoseJoint, stopPose, subscribePose, type PoseJoint } from '../utils/manualPose'
 
@@ -10,11 +10,67 @@ const fromShown = (j: PoseJoint, s: number) => (j.kind === 'prismatic' ? s / 100
 const unit = (j: PoseJoint) => (j.kind === 'prismatic' ? 'mm' : '°')
 const spoken = (j: PoseJoint, s: number) => `${s.toFixed(1)} ${j.kind === 'prismatic' ? 'millimetres' : 'degrees'}`
 
+/** Slider keys: 1 (° or mm) for an arrow, 10 for Page Up/Down, to a whole unit. The slider keeps step="any": HTML steps count from min,
+ * and the limits are not whole degrees (the G1 hip pitch runs from −2.5307 rad, about −145.0003°), so a step would snap off whole values. */
+const KEY_STEPS = new Map([
+  ['ArrowRight', 1],
+  ['ArrowUp', 1],
+  ['ArrowLeft', -1],
+  ['ArrowDown', -1],
+  ['PageUp', 10],
+  ['PageDown', -10],
+])
+
+function onSliderKey(e: KeyboardEvent<HTMLInputElement>, j: PoseJoint, shown: number) {
+  if (e.altKey || e.ctrlKey || e.metaKey) return
+  const step = KEY_STEPS.get(e.key)
+  let next: number
+  if (step !== undefined) next = Math.round(shown + step)
+  else if (e.key === 'Home') next = toShown(j, j.lower)
+  else if (e.key === 'End') next = toShown(j, j.upper)
+  else return
+  e.preventDefault()
+  setPoseJoint(j.name, fromShown(j, next)) // brought inside the range there
+}
+
+/**
+ * The joint's value as a number to type. What is typed is a draft until Enter or leaving the box, so the "−" of "−5" or the "1" on
+ * the way to "15" is never clamped or put back; then a number is brought inside the range and applied, anything else is dropped.
+ * Escape drops the draft.
+ */
+function PoseNumber({ j, shown }: { j: PoseJoint; shown: number }) {
+  const [draft, setDraft] = useState<string | null>(null)
+  const text = shown.toFixed(1)
+  const commit = () => {
+    const v = draft === null || draft === text || draft.trim() === '' ? Number.NaN : Number(draft)
+    if (Number.isFinite(v)) setPoseJoint(j.name, fromShown(j, v))
+    setDraft(null)
+  }
+  return (
+    <input
+      type="number"
+      step="any"
+      inputMode="decimal"
+      aria-label={`${j.name} value`}
+      value={draft ?? text}
+      onFocus={() => setDraft(text)}
+      onChange={(e) => setDraft(e.target.value)}
+      onBlur={commit}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') commit()
+        else if (e.key === 'Escape') setDraft(null)
+      }}
+      className="shrink-0 w-[9ch] min-h-6 px-1 py-0.5 rounded border border-line-strong bg-surface font-mono text-xs text-ink text-right tabular-nums [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+    />
+  )
+}
+
 /**
  * One slider per movable joint of the robot in the 3D view, while it is posed by hand. Only the view moves: nothing is sent.
- * Shown by the 3D view beside its canvas (under it on a narrow screen) while posing; Stop posing closes it.
+ * Shown by the 3D view beside its canvas (under it on a narrow screen) while posing; Stop posing closes it. `note` names the
+ * joints that have no slider because the file gives them no range ('' for none).
  */
-export function PosePanel() {
+export function PosePanel({ note }: { note: string }) {
   const pose = useSyncExternalStore(subscribePose, getPose)
   if (!pose) return null
   return (
@@ -50,12 +106,13 @@ export function PosePanel() {
           const id = `pose-${j.name}`
           return (
             <li key={j.name} className="flex flex-col">
-              <div className="flex items-baseline gap-2">
+              <div className="flex items-center gap-1.5 min-w-0">
                 <label htmlFor={id} className="min-w-0 flex-1 truncate text-ink" title={j.name}>
                   {j.name}
                 </label>
-                <span className="shrink-0 font-mono text-xs text-ink-soft tabular-nums" aria-hidden="true">
-                  {shown.toFixed(1)} {unit(j)}
+                <PoseNumber j={j} shown={shown} />
+                <span className="shrink-0 w-[2ch] font-mono text-xs text-ink-soft" aria-hidden="true">
+                  {unit(j)}
                 </span>
               </div>
               <input
@@ -66,6 +123,7 @@ export function PosePanel() {
                 step="any"
                 value={shown}
                 onChange={(e) => setPoseJoint(j.name, fromShown(j, Number(e.target.value)))}
+                onKeyDown={(e) => onSliderKey(e, j, shown)}
                 aria-valuetext={spoken(j, shown)}
                 className="h-6 w-full accent-accent"
               />
@@ -73,6 +131,7 @@ export function PosePanel() {
           )
         })}
       </ul>
+      {note && <p className="shrink-0 px-3 py-2 border-t border-line text-xs text-ink-soft">{note}</p>}
     </section>
   )
 }

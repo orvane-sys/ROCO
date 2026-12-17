@@ -8,6 +8,10 @@ import type { GithubPlan } from '../utils/githubSource'
 import { downloadText, fileStamp } from '../utils/download'
 import type { RobotProfile } from '../config/robotRegistry'
 
+// webkitdirectory picks a folder (Chrome, Edge, Firefox, Safari). @types/react types it only from 19.3.3; a spread attribute is not
+// checked for unknown names, so this compiles with both. Keep the value a string: React drops a boolean on an attribute it does not know.
+const FOLDER_PICKER = { webkitdirectory: '' }
+
 interface ImportRobotDialogProps {
   isOpen: boolean
   onClose: () => void
@@ -470,9 +474,7 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
           <input
             ref={folderInputRef}
             type="file"
-            // @ts-expect-error webkitdirectory is standard across modern Chromium/Firefox/Safari
-            webkitdirectory="true"
-            directory="true"
+            {...FOLDER_PICKER}
             multiple
             className="hidden"
             onChange={(e) => {

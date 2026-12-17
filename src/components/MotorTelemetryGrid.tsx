@@ -7,6 +7,7 @@ import { ringIndex } from '../services/plotRing'
 import { useCursorSample, type CursorSample } from '../services/viewStore'
 import { formatDataTime } from '../utils/monitorFormat'
 import { motorOrderNote } from '../utils/motorMatch'
+import { UNLIMITED_SLIDE_M } from '../utils/manualPose'
 import { Activity, AlertOctagon, Gauge, Flame, Compass, Layers, Rows3, LayoutGrid, Search, X } from 'lucide-react'
 import { cn } from '../utils/cn'
 
@@ -28,7 +29,15 @@ const SORT_LABELS: Record<SortOption, string> = {
   demand: 'Highest PD demand first',
 }
 
+/** False when the source did not send the temperature (NaN): the page shows "—" and "No data", never a guess. */
+const tempKnown = (t: number) => Number.isFinite(t)
+/** Hottest first; unknown temperatures go last. */
+const tempSortKey = (t: number) => (tempKnown(t) ? t : -Infinity)
+
 const getTempThreshold = (temp: number, warn = 50, stop = 65) => {
+  if (!tempKnown(temp)) {
+    return { color: 'text-ink-muted', bg: 'bg-sunken/60 border-line', bar: 'bg-line', status: 'No data' }
+  }
   if (temp >= stop) {
     return { color: 'text-crit-ink', bg: 'bg-crit/10 border-crit-line/40', bar: 'bg-crit', status: 'Critical' }
   }
@@ -161,7 +170,7 @@ export function MotorTelemetryGrid({
     if (q) {
       list = list.filter((j) => j.name.toLowerCase().includes(q) || j.id.toLowerCase().includes(q))
     }
-    if (sortBy === 'temperature') list.sort((a, b) => b.temperature - a.temperature)
+    if (sortBy === 'temperature') list.sort((a, b) => tempSortKey(b.temperature) - tempSortKey(a.temperature) || 0)
     else if (sortBy === 'torque') list.sort((a, b) => Math.abs(b.torque) - Math.abs(a.torque))
     else if (sortBy === 'demand') list.sort((a, b) => demandRatio(b) - demandRatio(a))
     else if (sortBy === 'index') {
@@ -172,9 +181,10 @@ export function MotorTelemetryGrid({
 
   const stats = useMemo(() => {
     if (filteredJoints.length === 0) {
-      return { maxTemp: 0, maxTorque: 0 }
+      return { maxTemp: null, maxTorque: 0 }
     }
-    const maxTemp = Math.max(...filteredJoints.map((j) => j.temperature))
+    const known = filteredJoints.map((j) => j.temperature).filter(tempKnown)
+    const maxTemp = known.length > 0 ? Math.max(...known) : null
     const maxTorque = Math.max(...filteredJoints.map((j) => Math.abs(j.torque)))
     return { maxTemp, maxTorque }
   }, [filteredJoints])
@@ -306,7 +316,7 @@ export function MotorTelemetryGrid({
         <div className="flex items-center gap-1.5">
           <Flame className="w-4 h-4 text-warn" aria-hidden="true" />
           <span>Temperature</span>
-          <strong className="text-ink font-mono">{sim ? 'n/a (sim)' : `${stats.maxTemp.toFixed(1)} °C`}</strong>
+          <strong className="text-ink font-mono">{sim ? 'n/a (sim)' : stats.maxTemp === null ? '—' : `${stats.maxTemp.toFixed(1)} °C`}</strong>
         </div>
         <div className="flex items-center gap-1.5">
           <Gauge className="w-4 h-4 text-info" aria-hidden="true" />
@@ -437,7 +447,7 @@ export function MotorTelemetryGrid({
                         'n/a (sim)'
                       ) : (
                         <>
-                          {joint.temperature.toFixed(0)} °C
+                          {tempKnown(joint.temperature) ? `${joint.temperature.toFixed(0)} °C` : '—'}
                           {temp.status !== 'Normal' && <span className="ml-1 font-sans">({temp.status})</span>}
                         </>
                       )}
@@ -511,7 +521,7 @@ export function MotorTelemetryGrid({
                       {torque.status !== 'Low' && <span className="ml-1 text-xs">({torque.status})</span>}
                     </td>
                     <td className={cn('px-3 py-1.5 text-right font-mono', temp.color)}>
-                      {joint.temperature.toFixed(1)} °C
+                      {tempKnown(joint.temperature) ? `${joint.temperature.toFixed(1)} °C` : '—'}
                       {temp.status !== 'Normal' && <span className="ml-1 text-xs">({temp.status})</span>}
                     </td>
                   </tr>
@@ -532,7 +542,9 @@ export function MotorTelemetryGrid({
             const minLimit = joint.limitMin ?? -3.14
             const maxLimit = joint.limitMax ?? 3.14
             const range = maxLimit - minLimit
-            const positionPercent = Math.min(100, Math.max(0, ((joint.position - minLimit) / range) * 100))
+            // A continuous joint (0/0) or a slide the file gives no limits (±UNLIMITED_SLIDE_M) has no range to draw.
+            const hasRange = range > 0 && range < 2 * UNLIMITED_SLIDE_M
+            const positionPercent = hasRange ? Math.min(100, Math.max(0, ((joint.position - minLimit) / range) * 100)) : 0
             const isSelected = selectedJointId === joint.id
 
             return (
@@ -674,16 +686,16 @@ export function MotorTelemetryGrid({
                     ) : (
                       <div className="flex items-baseline gap-1">
                         <span className={`font-mono text-base font-bold ${tempConfig.color}`}>
-                          {joint.temperature.toFixed(1)}
+                          {tempKnown(joint.temperature) ? joint.temperature.toFixed(1) : '—'}
                         </span>
-                        <span className="text-xs text-ink-muted">°C</span>
+                        {tempKnown(joint.temperature) && <span className="text-xs text-ink-muted">°C</span>}
                       </div>
                     )}
                     <div className="w-full bg-raised h-1.5 rounded-full mt-1 overflow-hidden" aria-hidden="true">
                       <div
                         className={`h-full ${tempConfig.bar} transition-all duration-150`}
                         style={{
-                          width: `${Math.min(100, Math.max(0, ((joint.temperature - 25) / 55) * 100))}%`,
+                          width: tempKnown(joint.temperature) ? `${Math.min(100, Math.max(0, ((joint.temperature - 25) / 55) * 100))}%` : '0%',
                         }}
                       />
                     </div>
@@ -692,20 +704,28 @@ export function MotorTelemetryGrid({
 
                 {/* Physical limit range bar */}
                 <div className="pt-1 border-t border-line/50 flex flex-col gap-0.5">
-                  <div className="flex justify-between text-xs font-mono text-ink-muted tabular-nums">
-                    <span>{radToDeg(minLimit)}°</span>
-                    <span className="text-ink-soft">Range</span>
-                    <span>{radToDeg(maxLimit)}°</span>
-                  </div>
-                  <div
-                    className="w-full bg-sunken h-2 rounded-full relative overflow-hidden border border-line"
-                    aria-hidden="true"
-                  >
-                    <div
-                      className="absolute top-0 bottom-0 bg-accent-solid transition-all duration-100 rounded-full"
-                      style={{ left: `${Math.max(0, positionPercent - 4)}%`, width: '8%' }}
-                    />
-                  </div>
+                  {hasRange ? (
+                    <>
+                      <div className="flex justify-between text-xs font-mono text-ink-muted tabular-nums">
+                        <span>{radToDeg(minLimit)}°</span>
+                        <span className="text-ink-soft">Range</span>
+                        <span>{radToDeg(maxLimit)}°</span>
+                      </div>
+                      <div
+                        className="w-full bg-sunken h-2 rounded-full relative overflow-hidden border border-line"
+                        aria-hidden="true"
+                      >
+                        <div
+                          className="absolute top-0 bottom-0 bg-accent-solid transition-all duration-100 rounded-full"
+                          style={{ left: `${Math.max(0, positionPercent - 4)}%`, width: '8%' }}
+                        />
+                      </div>
+                    </>
+                  ) : (
+                    <div className="text-xs text-ink-muted">
+                      <span className="text-ink-soft">Range:</span> no limits
+                    </div>
+                  )}
                 </div>
               </article>
             )

@@ -25,6 +25,8 @@ import time
 from urllib.parse import quote, urlsplit
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)            # as roco_record: python -I leaves the script's folder off sys.path
+import roco_common  # noqa: E402
 ROOT = os.path.dirname(HERE)
 BRIDGE = os.path.join(HERE, "roco_dds_bridge.py")
 LOOPBACK = "127.0.0.1"
@@ -68,6 +70,8 @@ def bridge_command(args) -> list:
         cmd += ["--deploy-dir", args.deploy_dir]
     if getattr(args, "ctrl_log", None):
         cmd += ["--ctrl-log", args.ctrl_log]
+    if getattr(args, "domain", None) is not None:
+        cmd += ["--domain", str(args.domain)]
     return cmd
 
 
@@ -179,6 +183,7 @@ def parse(argv):
     for p in (sim, robot):
         p.add_argument("--ctrl-log", default=None, metavar="FILE",
                        help="g1_ctrl's log, for the controller state (default: robots/g1/log/log.txt in the deploy folder)")
+        p.add_argument("--domain", type=int, default=None, help="DDS domain id (default 0)")
     ap.add_argument("--self-test", action="store_true")
     return ap, ap.parse_args(argv)
 
@@ -262,6 +267,22 @@ def self_test() -> bool:
         ok = ok and bool(cond)
 
     print("roco launcher self-test")
+    msg = roco_common.unsupported_platform("roco", "nt")
+    check(msg is not None and "WSL2" in msg and roco_common.PAGES_URL in msg and msg.startswith("[roco]"),
+          "native Windows is refused with a message naming WSL2 and the live demo")
+    check(roco_common.unsupported_platform("roco", "posix") is None, "Linux is not refused")
+    import contextlib
+    import io
+    err, real = io.StringIO(), (os.name, sys.argv)
+    try:   # main() refuses before reading its arguments; without the refusal, --help exits 0 through argparse
+        os.name, sys.argv = "nt", ["roco", "--help"]
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = main()
+    except SystemExit as e:
+        code = e.code
+    finally:
+        os.name, sys.argv = real
+    check(code == 2 and "WSL2" in err.getvalue(), f"main() exits 2 on native Windows (exit {code})")
     _, a = parse(["sim"])
     check(bridge_command(a)[1:] == [BRIDGE, "--port", "8765", "--page-port", "8780", "--exit-with-stdin", "--iface", "lo"], "sim: bridge on the loopback interface")
     _, a = parse(["robot", "enp2s0", "--port", "9000"])
@@ -274,6 +295,20 @@ def self_test() -> bool:
     check(bridge_command(a)[-2:] == ["--ctrl-log", "/x/g1_ctrl.log"], "the g1_ctrl log is passed on when given")
     _, a = parse(["sim"])
     check("--ctrl-log" not in bridge_command(a), "and not otherwise")
+    _, a = parse(["sim", "--domain", "42"])
+    check(bridge_command(a)[-2:] == ["--domain", "42"], "sim: the DDS domain is passed on when given")
+    _, a = parse(["robot", "enp2s0", "--domain", "3"])
+    check(bridge_command(a)[-2:] == ["--domain", "3"], "robot: the DDS domain is passed on when given")
+    _, a = parse(["robot", "enp2s0"])
+    check("--domain" not in bridge_command(a) and "--domain" not in bridge_command(parse(["sim"])[1]),
+          "and not otherwise (the bridge's default, 0)")
+    code = None
+    try:   # replay reads a file, not DDS, so it has no --domain
+        with contextlib.redirect_stderr(io.StringIO()):
+            parse(["replay", "x", "--domain", "1"])
+    except SystemExit as e:
+        code = e.code
+    check(code == 2, f"replay refuses --domain (exit {code})")
     _, a = parse(["record", "enp2s0", "/data/runs", "--duration", "60"])
     check(a.mode == "record" and record_argv(a) == ["enp2s0", "/data/runs", "--duration", "60.0"], "record: interface, folder and only the options given")
     _, a = parse(["demo", "--web-port", "9200"])
@@ -366,6 +401,10 @@ def self_test() -> bool:
 
 
 def main() -> int:
+    refused = roco_common.unsupported_platform("roco")
+    if refused:
+        print(refused, file=sys.stderr)
+        return 2
     ap, args = parse(sys.argv[1:])
     if args.self_test:
         return 0 if self_test() else 1

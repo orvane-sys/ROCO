@@ -7,6 +7,7 @@ import { LIMITS, refuse } from './importLimits'
 import type { ReportKind } from './importReport'
 import { parseXmlSafe } from './safeXml'
 import type { MjcfInertiaContext, ParseContext } from './modelFormatParser'
+import { UNLIMITED_SLIDE_M } from './manualPose'
 
 export type Vec3 = [number, number, number]
 /** w, x, y, z, as MuJoCo writes it. */
@@ -492,13 +493,21 @@ export function convertMjcfToUrdf(mjcfText: string, modelName = 'mujoco_robot', 
           let type: string
           let lower = -Math.PI
           let upper = Math.PI
+          // limited="true" with no range is unlimited too. URDF has no unlimited slide, so one gets ±UNLIMITED_SLIDE_M, which
+          // posing and the position bar read as no range. Effort and velocity are 0 (unknown): actuatorfrcrange and forcerange
+          // are not read.
+          const unlimited = !(isLimited && range.length >= 2)
           if (j.type === 'slide') type = 'prismatic'
-          else type = isLimited ? 'revolute' : 'continuous'
-          if (isLimited && range.length >= 2) {
+          else type = unlimited ? 'continuous' : 'revolute'
+          if (!unlimited) {
             lower = range[0] * unit
             upper = range[1] * unit
+          } else if (j.type === 'slide') {
+            lower = -UNLIMITED_SLIDE_M
+            upper = UNLIMITED_SLIDE_M
+            note('approx', `A sliding joint with no limits in the file is drawn without limits (URDF needs a range, so ±${UNLIMITED_SLIDE_M} m is written).`, j.name)
           }
-          const extra = `\n    <axis xyz="${fmt(axis)}"/>\n    <limit lower="${fmt([lower])}" upper="${fmt([upper])}" effort="100" velocity="10"/>`
+          const extra = `\n    <axis xyz="${fmt(axis)}"/>\n    <limit lower="${fmt([lower])}" upper="${fmt([upper])}" effort="0" velocity="0"/>`
           joints.push(jointXml(j.name, type, prev, child, at, extra))
         }
         prev = child
