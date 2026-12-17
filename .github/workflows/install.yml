@@ -42,12 +42,12 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/b"
           "$RUNNER_TEMP/b/bin/pip" install --quiet build
           "$RUNNER_TEMP/b/bin/python" scripts/check_wheel.py --out dist-py
-          ls dist-py/roco-*.whl
+          ls dist-py/roco_telemetry-*.whl
 
       - name: pipx install and the launcher self-test
         run: |
           pipx --version
-          pipx install dist-py/roco-*.whl
+          pipx install dist-py/roco_telemetry-*.whl
           roco --self-test
 
       - name: The demo serves the page with its Content-Security-Policy
@@ -105,5 +105,5 @@ jobs:
         continue-on-error: true
         run: |
           spec=$(grep -oE 'cyclonedds==[0-9.]+' pyproject.toml)
-          pipx inject roco "$spec"
-          pipx runpip roco show cyclonedds
+          pipx inject roco-telemetry "$spec"
+          pipx runpip roco-telemetry show cyclonedds

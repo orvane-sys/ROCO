@@ -98,7 +98,9 @@ The sample (`public/demo/g1-sample.rocodemo.gz`) is 60 s of the simulated G1 (Mu
 
 `.github/workflows/release.yml` then checks the tag, the date and that no placeholder is left in the project's contact address
 (`node scripts/check-release.mjs --release vx.y.z` runs the same check on your PC), and publishes the GitHub release with the
-page as a zip and the wheel.
+page as a zip and the wheel. Its job `pypi` then waits for a reviewer of the GitHub environment `pypi` (the run's page, Review
+deployments) and uploads the same wheel to PyPI as `roco-telemetry`, through trusted publishing (no token). A version cannot be
+uploaded to PyPI twice: if only that job fails, re-run that job, not the whole release.
 
 ## Reporting a bug
 

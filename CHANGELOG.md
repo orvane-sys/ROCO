@@ -3,12 +3,26 @@
 All notable changes to ROCO. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-17
 
-Robot import takes SDFormat and zips, reads xacro and MuJoCo files the way their own tools do, and reports what it changed.
+Robot import takes SDFormat and zips, reads xacro and MuJoCo files the way their own tools do, and reports what it changed. A
+model check, joint sliders, import from a GitHub link, and ROCO on PyPI as `roco-telemetry`.
 [docs/import-formats.md](docs/import-formats.md) lists the formats, features and limits.
 
 ### Added
+- A model check after each import: masses, inertias, joint axes and limits, mesh scales and heavy collision meshes, each
+  finding with what to change. A revolute or prismatic joint with no `<limit>` is a warning (`no-limit`): MuJoCo and ROCO
+  take it as unlimited, ROS tools refuse it. Masses and inertias are judged as MuJoCo 3.17.0 (URDF, xacro, MJCF) or Gazebo (SDFormat) does,
+  and the corpus check holds it to MuJoCo's verdict on 12 robots and 36 broken copies.
+- **Pose joints** in the 3D view: a slider for each movable joint, only when no live robot data is coming in (no bridge, the
+  sample or a replay). Only the view changes, with a "Posed by hand — not live data" badge, and live data stops it. Each
+  slider has a box to type a value in; the arrow keys move 1° (or 1 mm) and Page Up and Page Down 10. Joints with no range
+  are named under "Not posable (no limits in file)".
+- `roco sim` and `roco robot` take `--domain N`, for a DDS domain other than 0.
+- Import from a link to a public GitHub repository (a file or folder, at a branch, tag or commit), with a confirm card before
+  any mesh is downloaded, and **Copy link** for a page link fixed to that commit, which only fills the field when opened.
+- ROCO on PyPI as `roco-telemetry` (`pipx install roco-telemetry`), uploaded by the release workflow through trusted
+  publishing.
 - SDFormat (`.sdf`, 1.4–1.11) import: nested models, includes from the import, poses `relative_to` frames, and universal joints
   as two revolute joints.
 - Zip import. Zips are unpacked in a worker, one file at a time, and a zip bomb, a path out of the folder, a symbolic link,
@@ -33,9 +47,29 @@ Robot import takes SDFormat and zips, reads xacro and MuJoCo files the way their
   imported files only, and each guess is reported.
 - Robots with more than 35 movable joints import: the joints past the 35 motor slots show no data unless the bridge names
   them. Robots with no movable joints, such as drones, import as one rigid body.
+- Dropping files on the 3D view opens the import dialog, so the report and the model check show.
+- The wheel and the pipx environment are named `roco-telemetry` (the wheel file `roco_telemetry-…whl`); the commands `roco`
+  and `roco-dds-bridge` are unchanged. From 0.1.x, run `pipx uninstall roco` first.
+- The importer is loaded only when it is used, so the first visit downloads less.
+- An imported robot whose links chain more than 500 deep is refused, because the 3D view could not draw it.
+- On native Windows, `roco`, `roco record` and `roco-dds-bridge` stop at once with a message that points to WSL2 and the live
+  demo.
 
 ### Fixed
 - An imported biped's or quadruped's standing height is measured from its meshes, so it stands on the floor.
+- A robot whose joints form a loop no longer hangs the tab; the import report names the loop and any link with two parent
+  joints.
+- The 3D view shows each joint where the data puts it, even outside the model's limits. It used to stop at the limits, and at
+  0 for a joint with no `<limit>`.
+- A value the source does not send is shown as "—" or "No data", not invented: a joint's temperature (it was 38 °C), the
+  battery and the ping.
+- MJCF and SDFormat joints with no limits are written as unlimited: a slide gets ±1000 m instead of ±π m, `limited="true"`
+  with no range counts as unlimited, and effort and velocity are 0 (unknown) instead of 100 and 10.
+- A joint card with no range to draw says "Range: no limits" instead of a broken position bar.
+
+### Security
+- The page's Content Security Policy lets it connect to `api.github.com` and `raw.githubusercontent.com`, for GitHub links
+  only, and to no other new host.
 
 ## [0.1.3] - 2026-11-13
 

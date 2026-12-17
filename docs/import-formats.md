@@ -1,14 +1,16 @@
 # Importing a robot model
 
 ROCO's page can show a robot other than the built-in G1. Open **Settings › Import model…** and pick a folder, some files or a
-zip, or drop them on the 3D view. Everything happens in the browser tab:
+zip, drop them on the 3D view, or paste a link to the model on GitHub. Everything happens in the browser tab:
 
-- nothing is uploaded and nothing is fetched from the network;
+- nothing is uploaded;
+- the network is used only for a GitHub link, and only after you press **Look up** (see [From GitHub](#from-github));
 - the files are only read;
 - the imported robot lasts until the page is reloaded, and the page keeps the last 3 imports.
 
 ROCO stays read-only with an imported robot, as with the G1. The 3D view moves the robot from the joint angles a ROCO bridge
-sends; see [Joints and motors](#joints-and-motors).
+sends (see [Joints and motors](#joints-and-motors)), or from sliders you move yourself (see
+[Posing by hand](#posing-by-hand)).
 
 ## What you can import
 
@@ -17,6 +19,7 @@ sends; see [Joints and motors](#joints-and-motors).
 | A ROS package or a robot folder | **Select Robot Folder**, choosing the whole folder |
 | A description and its meshes | **Select Model Files**, choosing all of them |
 | A zip of either | **Select Model Files**; the zip is unpacked in the tab |
+| A model in a public GitHub repository | **Import from GitHub**, with a link to its description file or its folder |
 
 **Description files:**
 
@@ -181,6 +184,18 @@ The imported robot's movable joints (revolute, continuous and prismatic) are tie
   cursor.
 - A robot with no movable joints, such as a drone whose rotors are fixed joints, is shown as one rigid body. The report and
   the joint table say so.
+- The joints should form a tree. When a link is the child of two joints, only the last one in the file moves it, and links
+  in a loop of joints, with any below them, are not drawn. The report names both.
+
+**Joint ranges.** URDF needs a range on every revolute and prismatic joint, so the MJCF and SDFormat converters write one:
+- a turning joint with no limits in the file becomes a continuous joint, written as ±π;
+- a sliding joint with no limits in the file gets ±1000 m, and the report notes that it is drawn without limits;
+- effort and velocity are written as 0, meaning unknown, unless an SDFormat file gives a value above 0. The joint cards then
+  scale the torque bar to 80 N·m.
+
+The 3D view shows each joint where the data puts it, even outside the file's limits; only posing by hand keeps to them. A
+joint card shows "Range: no limits", with no range bar, when the file gives the joint no range: no `<limit>`, a lower limit
+equal to the upper, or a ±1000 m slide.
 
 ## Limits
 
@@ -199,6 +214,7 @@ The files are untrusted, so each limit ends the import with a named reason. None
 | Elements a xacro expands to | 2 000 000 |
 | xacro macro nesting | 16 deep |
 | Include nesting (xacro and MJCF) | 8 deep |
+| Links in one parent-to-child chain (the 3D view walks it on every frame) | 500 |
 | One `${}` expression, or the value it gives | 10 000 characters |
 | The whole import after unzipping | 30 s |
 
@@ -224,6 +240,89 @@ the report up to that point.
 used.
 
 Dropping files on the 3D view opens the import dialog with them, so the report shows there too.
+
+## Model check
+
+After each import, the dialog's **Model check** lists what is wrong in the robot's masses, inertias, joints and mesh scales,
+above the import report. Errors come first, then warnings. Each finding names its links or joints and says what to change in
+the file. **Download report** includes it. The check runs once, on the URDF the import made, never while data streams.
+
+| Code | What it finds |
+|---|---|
+| `mass` | a mass that is missing, below 0 or not a number |
+| `inertia-pd` | an inertia that is missing a value, is not a number, or has a principal moment of zero or below |
+| `inertia-triangle` | an inertia whose principal moments break A + B ≥ C, which no real body has |
+| `moving-massless` | a link moved by a joint with no mass or inertia, nor any link fixed to it |
+| `axis` | a joint axis that is zero or not three numbers |
+| `limits` | a joint limit that is not a finite number, or a lower limit above the upper |
+| `no-limit` | a revolute or prismatic joint with no `<limit>`: MuJoCo and ROCO take it as unlimited, ROS tools (urdfdom) refuse it |
+| `mesh-scale` | a mesh scale with a zero or unreadable part |
+| `collision-heavy` | a collision mesh over 100 000 triangles, or over 1 000 000 in all (ROCO's own threshold, not a simulator's) |
+
+Masses and inertias are judged the way the program that reads each format does: MuJoCo 3.17.0 for URDF, xacro and MJCF,
+and Gazebo (libsdformat 14) for SDFormat. A finding is an error when that program refuses the robot, and a warning when it
+carries on with a value of its own. For example, MuJoCo reads a negative mass as 0, guesses a URDF link's mass from its
+collision shapes when the link has no `<inertial>`, and takes every mass from the shapes when an MJCF sets
+`inertiafromgeom="true"`; Gazebo gives a link with no `<inertial>` 1 kg. With `<compiler balanceinertia="true"/>`, MuJoCo
+evens out an inertia that breaks A + B ≥ C instead of refusing it. `collision-heavy` and `no-limit` are always warnings;
+`axis`, `limits` and `mesh-scale` are always errors.
+
+The check does not repeat the report's missing meshes, nor size and up axis, which the 3D view offers to fix.
+[How the importers are checked](#how-the-importers-are-checked) says how the check is held to MuJoCo's own verdict.
+
+## From GitHub
+
+Paste a link in **Import from GitHub** and press **Look up**. These links work, for a public repository:
+
+| Link | Points to |
+|---|---|
+| `https://github.com/<owner>/<repo>/blob/<ref>/<path>` | a file (the page's link) |
+| `https://github.com/<owner>/<repo>/raw/<ref>/<path>` | a file |
+| `https://raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>` | a file (the **Raw** button's link) |
+| `https://github.com/<owner>/<repo>/tree/<ref>/<path>` | a folder; without `<path>`, the top of the repository |
+
+`<ref>` is a branch, a tag or a commit, written as it is or as `refs/heads/<branch>` or `refs/tags/<tag>`.
+
+**Look up** finds the commit, lists the repository's files at that commit, and picks the folder to read: the nearest one above
+the link holding a `package.xml` or `model.config`, or else the link's own folder. It downloads that folder's description
+files, and also takes any other package in the same repository that they name by `package://`, `$(find)` or `model://`. A
+card then shows the repository, the commit and how many files and MB the import needs. **Fetch and import** downloads the
+rest and imports it as a folder would be. Only the file types the importer reads are downloaded.
+
+- **Hosts:** only `api.github.com` (the commit and the file list) and `raw.githubusercontent.com` (the files). The page's
+  Content Security Policy allows no other.
+- **No sign-in:** no token is sent, so a private repository answers "not found", like a missing one.
+- **Rate limit:** GitHub allows 60 requests an hour to its API from one network without signing in. A look-up uses up to 4
+  (up to 3 tries at a branch or tag whose name may hold a slash, then the file list); the file downloads are not API
+  requests. When the 60 are used up, the dialog says when to try again.
+- **Limits:** 2 000 files and 512 MiB in all, 6 downloads at once, and 120 s for the look-up and again for the download. Each
+  file has the same limits as a local import. A repository too large for GitHub to list in one answer is refused.
+- **Git LFS:** files stored in Git LFS are not downloaded; the card lists them. A link to one is refused.
+- **Symbolic links** in the repository are not followed: the card lists them, and the report shows them under Not supported.
+  A link to one is refused.
+
+For any of these, download the repository as a zip and import the robot's folder from it.
+
+**Copy link**, on the card, gives a link to this page with `?model=gh:<owner>/<repo>@<commit>/<path>`, fixed to the commit
+looked up. Opening it only fills in the field: nothing is downloaded until **Look up** is pressed.
+
+## Posing by hand
+
+**Pose joints**, in the 3D view, shows one slider for each movable joint with a range, for the G1 or an imported robot. A turning joint
+shows degrees within its limits (a continuous joint covers −180° to 180°), and a sliding joint shows millimetres. **Back to
+zero** sets every slider to 0 (or the nearest end of its range), and **Stop posing** shows the data again.
+
+- Beside each slider, a box takes a typed value. It applies on Enter or on leaving the box, brought inside the joint's range;
+  anything that is not a number is dropped, and Escape drops what was typed.
+- On a slider, the arrow keys move 1° (or 1 mm) and Page Up and Page Down move 10, rounded to a whole value; Home and End go
+  to the limits.
+- A joint with no range in the file (no `<limit>`, equal limits or a ±1000 m slide) gets no slider, and nor does a slide
+  shorter than 2 mm, which is marked "range under 2 mm". The panel names them under "Not posable (no limits in file)", up to
+  five and then "+N more". A robot with nothing to pose shows that note in the 3D view instead of the **Pose joints** button.
+- Only the 3D view changes. Nothing is sent to the bridge or the robot.
+- The view shows "Posed by hand — not live data" while posing.
+- It is offered only when no live robot data is coming in: with no bridge connected, with the sample, or during a replay.
+- Posing stops by itself when live data starts ("Posing stopped: live data"), and when the robot model changes.
 
 ## How the importers are checked
 

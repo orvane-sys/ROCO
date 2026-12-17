@@ -4,9 +4,11 @@ name: Release
 # It refuses a tag that does not match package.json, a CHANGELOG entry without a date, and a repo whose contact address is still a
 # placeholder (scripts/check-release.mjs). It then builds the page, packs it into a wheel with the bridge and the launcher, writes
 # SHA256SUMS for the wheel and the page zip, signs a build provenance attestation for both, and publishes a GitHub release with the
-# CHANGELOG entry as its text, the wheel, the zip and SHA256SUMS.
-# Run it by hand (Actions > Release > Run workflow) for a dry run: it builds, checksums and attests, and publishes nothing. A
-# pushed v* tag cannot be moved or deleted, so a dry run first shows the release would go through.
+# CHANGELOG entry as its text, the wheel, the zip and SHA256SUMS. The job pypi then uploads the same wheel to PyPI as roco-telemetry,
+# through PyPI's trusted publishing (no token: PyPI accepts this workflow in the GitHub environment pypi, which waits for a reviewer).
+# Run it by hand (Actions > Release > Run workflow) for a dry run: it builds, checksums and attests, and publishes nothing (the job
+# pypi is skipped). A pushed v* tag cannot be moved or deleted, and a version on PyPI cannot be uploaded twice, so a dry run first
+# shows the release would go through.
 on:
   push:
     tags:
@@ -49,6 +51,12 @@ jobs:
           npm run lint
           npm run build
 
+      # PyPI shows the wheel's README without the repository's files, so its relative images and links would be broken there
+      - name: Point the README's links at GitHub, at this commit
+        run: |
+          node scripts/check-release.mjs --pypi-readme "$GITHUB_SHA" > "$RUNNER_TEMP/README.md"
+          mv "$RUNNER_TEMP/README.md" README.md
+
       - name: Pack the page into a wheel and try it in a clean environment
         run: |
           python -m pip install --upgrade pip build
@@ -75,6 +83,14 @@ jobs:
         with:
           subject-checksums: SHA256SUMS
 
+      - name: Keep the wheel for the job pypi
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: wheel
+          path: dist-py/*.whl
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Publish the release
         if: github.event_name == 'push'
         env:
@@ -87,3 +103,26 @@ jobs:
             --title "ROCO ${version}" \
             --notes-file "$RUNNER_TEMP/notes.md" \
             --verify-tag
+
+  # The same wheel to PyPI, after the GitHub release, on a pushed tag only. The environment pypi lets only v* tags in and waits for
+  # its reviewer; the token PyPI accepts is minted for this job alone (id-token), so no secret is stored anywhere.
+  pypi:
+    needs: release
+    if: github.event_name == 'push'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/roco-telemetry/
+    permissions:
+      id-token: write # trusted publishing, and the attestations PyPI stores with the wheel
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: wheel
+          path: dist-py
+
+      - name: Upload the wheel to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist-py/

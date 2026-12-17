@@ -1,5 +1,6 @@
-# Packaging for the bridge and the launcher: `pipx install <the wheel on the GitHub release>` gives the commands `roco` and
-# `roco-dds-bridge`. The wheel from the release has the built page inside (scripts/roco_page/); an install from the source
+# Packaging for the bridge and the launcher: `pipx install roco-telemetry` (PyPI) or `pipx install <the wheel on the GitHub release>`
+# gives the commands `roco` and `roco-dds-bridge`. The name on PyPI is roco-telemetry because `roco` there is an unrelated project.
+# The wheel from the release has the built page inside (scripts/roco_page/); an install from the source
 # (`pipx install git+https://github.com/orvane-sys/ROCO`) has no page, so build it with `npm run build` in a clone, or use the wheel.
 # The page itself is not a Python package: it is built by Vite from src/ and is not published to npm (package.json is private).
 [build-system]
@@ -7,8 +8,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "roco"
-version = "0.1.3" # keep equal to package.json; scripts/check-release.mjs (in npm run lint) fails when they differ
+name = "roco-telemetry"
+version = "0.2.0" # keep equal to package.json; scripts/check-release.mjs (in npm run lint) fails when they differ
 description = "Read-only browser-based test monitor for the Unitree G1: live 3D view, limit alerts and session replay."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -18,6 +19,7 @@ keywords = ["unitree", "unitree-g1", "humanoid", "robotics", "telemetry", "dds",
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Science/Research",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.10",
   "Topic :: Scientific/Engineering",

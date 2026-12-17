@@ -144,7 +144,7 @@ for (const [f, text] of [
 for (const [re, what] of [
   [/^## Quick start$/m, 'a Quick start section'],
   [/^## Troubleshooting$/m, 'a Troubleshooting section'],
-  [/\*\*Supported:\*\* Ubuntu 22\.04 with Python 3\.10\. Tested in Chrome\./, 'the supported platform line'],
+  [/\*\*Supported:\*\* Ubuntu 22\.04 with Python 3\.10\. On Windows, use WSL2 with Ubuntu 22\.04; native Windows is not supported\.\s+Tested\s+in Chrome\./, 'the supported platform line (Linux, and WSL2 on Windows)'],
   [/roco demo/, 'roco demo'],
   [/--deploy-dir/, '--deploy-dir'],
   [/g1_ctrl --network=lo 2>&1 \| tee \.\.\/log\/log\.txt/, 'running g1_ctrl through tee into the log ROCO reads'],

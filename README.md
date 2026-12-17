@@ -7,7 +7,7 @@
 
 [![CI](https://github.com/orvane-sys/ROCO/actions/workflows/ci.yml/badge.svg)](https://github.com/orvane-sys/ROCO/actions/workflows/ci.yml)
 [![Licence: Apache-2.0](https://img.shields.io/badge/licence-Apache--2.0-blue.svg)](LICENSE)
-![Version 0.1.3](https://img.shields.io/badge/version-0.1.3-informational.svg)
+![Version 0.2.0](https://img.shields.io/badge/version-0.2.0-informational.svg)
 [![Live demo](https://img.shields.io/badge/live%20demo-orvane--sys.github.io%2FROCO-2ea44f.svg)](https://orvane-sys.github.io/ROCO/)
 
 A read-only monitor for a Unitree G1 (29-DoF) running Unitree's `g1_ctrl` deploy controller from
@@ -19,7 +19,7 @@ limits were written for a 29-DoF EDU with the waist roll and pitch locked (type 
 **Who it is for:** people who run `g1_ctrl` on a G1, or rehearse in MuJoCo first, and want a second screen that shows the
 joints, the controller state and the limits while they watch the robot.
 
-React 19, Vite, Tailwind v4 and three.js in the browser; a Python bridge reads DDS. ROS 2 support is planned; ROCO v0.1.3
+React 19, Vite, Tailwind v4 and three.js in the browser; a Python bridge reads DDS. ROS 2 support is planned; ROCO v0.2.0
 monitors Unitree G1 over DDS.
 
 **Not a safety system. No warranty.** ROCO only watches. It cannot see the rope, the spotter or the room, and "no alert"
@@ -28,7 +28,8 @@ never means "safe". Keep your E-stop in reach and follow your own test procedure
 ROCO is an independent project, not affiliated with or endorsed by Unitree Robotics. Unitree and G1 are named only to say which
 robot it works with.
 
-**Supported:** Ubuntu 22.04 with Python 3.10. Tested in Chrome. Node 20 or newer is needed only to build the page from a clone.
+**Supported:** Ubuntu 22.04 with Python 3.10. On Windows, use WSL2 with Ubuntu 22.04; native Windows is not supported. Tested
+in Chrome. Node 20 or newer is needed only to build the page from a clone.
 
 ## Try it without a robot
 
@@ -43,6 +44,19 @@ data leaves the page. Press Play, drag the timeline, open Analyze and Review. It
 | ![Run workspace](docs/img/run.png) | ![Analyze workspace](docs/img/analyze.png) | ![Review workspace](docs/img/review.png) |
 
 The images are the page replaying the sample, drawn in software (no GPU), so the 3D view is the reduced one.
+
+### Look at your own robot model (no install)
+
+The live demo also opens your own robot model, in the same tab:
+
+1. Open the [live demo](https://orvane-sys.github.io/ROCO/) and choose **Settings › Import model…**.
+2. Pick the robot's folder, its files or a zip (URDF, xacro, MuJoCo MJCF or SDFormat), or paste a link to it on GitHub and
+   press **Look up**, then **Fetch and import**.
+3. Read the **Model check** (masses, inertias, joint axes and limits, judged as MuJoCo or Gazebo would) and the import report.
+4. Press **Pose joints** in the 3D view and move each joint with its slider.
+
+Files you pick are only read in the tab and never uploaded; a GitHub link is fetched from GitHub only after you press
+**Look up**. [docs/import-formats.md](docs/import-formats.md) lists the formats, the checks and the limits.
 
 ## Quick start
 
@@ -93,33 +107,51 @@ It only subscribes, like the bridge, and writes only into the folder you give it
 in the replay.
 
 `sim`, `robot` and `replay` each start the bridge, serve the page on this PC only (port 8780) and print the link to open. Ctrl-C, closing the
-terminal or `kill` stops it. `--port` and `--web-port` change the ports. The hosted demo page cannot show your own robot: open
-the link `roco` prints.
+terminal or `kill` stops it. `--port` and `--web-port` change the ports, and `--domain N` the DDS domain of `sim` and `robot`
+(default 0, as `g1_ctrl` uses). The hosted demo page cannot show your own robot: open the link `roco` prints.
 
 ## Install
 
-The quickest install is the wheel on the [latest release](https://github.com/orvane-sys/ROCO/releases/latest): it has the
-built page inside, so the PC needs Python only, no Node. It gives the commands `roco` and `roco-dds-bridge`.
+The quickest install is from PyPI, where ROCO is named `roco-telemetry`. The wheel has the built page inside, so the PC needs
+Python only, no Node. It gives the commands `roco` and `roco-dds-bridge`.
 
 Do not run `pip install roco`. That name on PyPI belongs to an unrelated package, so it installs something else. ROCO is
-installed from the links here.
+`roco-telemetry` there.
 
 ```bash
-pipx install https://github.com/orvane-sys/ROCO/releases/download/v0.1.3/roco-0.1.3-py3-none-any.whl
+pipx install roco-telemetry
 roco demo                             # the sample; needs nothing more
 roco replay <folder-or-zip>           # a recording; needs nothing more
 
 # live data (sim or robot) also needs DDS, in the same environment
-pipx inject roco cyclonedds==0.10.2
-pipx runpip roco install -e <your clone of unitree_sdk2_python>
+pipx inject roco-telemetry cyclonedds==0.10.2
+pipx runpip roco-telemetry install -e <your clone of unitree_sdk2_python>
 ```
 
-To check a wheel before you install it, download it and `SHA256SUMS` from the same release, then:
+cyclonedds 0.10.2 has wheels for Python 3.7–3.10 only: on a newer system Python use
+`pipx install --python python3.10 roco-telemetry`, or build CycloneDDS as Unitree's FAQ describes (`CYCLONEDDS_HOME`). ARM64
+Linux has no wheels.
+
+If you installed ROCO 0.1.x, it is named `roco` in pipx and gives the same commands: run `pipx uninstall roco` first.
+
+**On Windows (WSL2).** Install as above inside WSL2 with Ubuntu 22.04. `roco demo` and `roco replay` work as they are: open the
+link they print in the Windows browser. For live data, set `networkingMode=mirrored` under `[wsl2]` in `.wslconfig` (Windows 11
+22H2 or newer), allow inbound traffic through the Hyper-V firewall, and pass the interface that `ip -br addr` shows for the
+robot's network. Not tested with a robot.
+
+The same wheel is on the [latest release](https://github.com/orvane-sys/ROCO/releases/latest), with a checksum and a build
+attestation. To install it from there:
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing                          # the file is the one the release lists
-gh attestation verify roco-*.whl --repo orvane-sys/ROCO            # and was built by this repository's release workflow
-pipx install ./roco-*.whl
+pipx install https://github.com/orvane-sys/ROCO/releases/download/v0.2.0/roco_telemetry-0.2.0-py3-none-any.whl
+```
+
+To check that wheel before you install it, download it and `SHA256SUMS` from the same release, then:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing                                    # the file is the one the release lists
+gh attestation verify roco_telemetry-*.whl --repo orvane-sys/ROCO            # and was built by this repository's release workflow
+pipx install ./roco_telemetry-*.whl
 ```
 
 Install `unitree_sdk2py` from a clone, the way Unitree describes it (`git clone`, then `pip install -e .`). A plain
@@ -177,7 +209,7 @@ anyone on that network can read it. Use it only on the robot's own wired network
 |---|---|
 | "Not connected" | The bridge is not running, or the page points at another port. Start `roco sim`, `roco robot IFACE` or `roco replay`, and open the link it prints. |
 | The hosted demo page does not show my robot | It cannot: it only plays the sample. Open the link `roco` prints on your PC. |
-| Connected, but no robot data | Wrong interface: the simulator is on `lo`, the robot on the wired interface that reaches it (`ip -br addr`). `g1_ctrl`, the simulator and ROCO use DDS domain 0; for another, run `roco-dds-bridge --domain N`. A firewall must let UDP multicast through on that interface. |
+| Connected, but no robot data | Wrong interface: the simulator is on `lo`, the robot on the wired interface that reaches it (`ip -br addr`). `g1_ctrl`, the simulator and ROCO use DDS domain 0; for another, pass `--domain N` to `roco sim` or `roco robot`. A firewall must let UDP multicast through on that interface. |
 | Controller state unknown | `g1_ctrl` prints its state to its terminal only. Run it through `tee` as in [Controller state](#controller-state). |
 | A warning that the deploy folder was not found and ROCO's default limits are used | Pass `--deploy-dir` with your `unitree_rl_mjlab/deploy` folder, or see [Deploy folder](#deploy-folder). |
 | "port 8765 (bridge) is already in use" | Another `roco` or bridge is running. Stop it, or use `--port` / `--web-port`. |
