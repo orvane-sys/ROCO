@@ -86,7 +86,7 @@ export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp
             title={topicsOpen ? 'Back to the G1 monitor' : 'Topic workbench: topics from a recording or a robot'}
           >
             {topicsOpen ? <Radar className="w-5 h-5" aria-hidden="true" /> : <Network className="w-5 h-5" aria-hidden="true" />}
-            <span className="hidden xl:inline" aria-hidden="true">{topicsOpen ? 'G1 monitor' : 'Topics'}</span>
+            <span className="hidden 2xl:inline" aria-hidden="true">{topicsOpen ? 'G1 monitor' : 'Topics'}</span>
           </button>
         ) : null}
         <button type="button" onClick={onOpenPalette} className={cn(iconButton, 'w-auto px-3 max-md:px-2.5 gap-2 text-sm')} aria-label="Ctrl+K command palette" title="Command palette (Ctrl+K)" aria-haspopup="dialog">
