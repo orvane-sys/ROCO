@@ -25,27 +25,34 @@ export interface WireMessage {
 export type TopicReply =
   | { type: 'progress'; fraction: number }
   | { type: 'opened'; channels: ChannelInfo[]; startNs: bigint; endNs: bigint; messageCount: bigint; indexed: boolean; warning?: string }
-  | { type: 'failed'; code: string; message: string }
+  /** `id` names the read that failed; an open that failed has none. */
+  | { type: 'failed'; code: string; message: string; id?: number }
   | { type: 'batch'; id: number; messages: WireMessage[]; end: boolean }
   /** The worker took the live messages: the page may send the next ones. */
   | { type: 'live-ack' }
+  /** A live batch the worker could not decode. It was still acknowledged, so the page goes on. */
+  | { type: 'live-failed'; message: string }
   | { type: 'live-result'; result: LiveResult }
 
 const scope = self as unknown as { postMessage(m: TopicReply, transfer?: Transferable[]): void; onmessage: ((e: MessageEvent<TopicRequest>) => void) | null }
 
 let file: McapFile | null = null
 let cursor: AsyncGenerator<{ channelId: number; logNs: bigint; data: Uint8Array }> | null = null
+/** The read reached the end of the file: a continue-read (no `fromNs`) then answers the end again instead of starting over. */
+let ended = false
 let busy: Promise<void> = Promise.resolve()
 
-function fail(e: unknown): void {
-  if (e instanceof McapError) scope.postMessage({ type: 'failed', code: e.code, message: e.message })
-  else scope.postMessage({ type: 'failed', code: 'corrupt', message: 'This recording could not be read.' })
+function fail(e: unknown, id?: number): void {
+  const at = id === undefined ? {} : { id }
+  if (e instanceof McapError) scope.postMessage({ type: 'failed', code: e.code, message: e.message, ...at })
+  else scope.postMessage({ type: 'failed', code: 'corrupt', message: 'This recording could not be read.', ...at })
 }
 
 async function open(blob: Blob): Promise<void> {
   try {
     file = null
     cursor = null
+    ended = false
     const f = await openMcap(blobReadable(blob), { onProgress: (fraction) => scope.postMessage({ type: 'progress', fraction }) })
     file = f
     scope.postMessage({ type: 'opened', channels: f.channels, startNs: f.startNs, endNs: f.endNs, messageCount: f.messageCount, indexed: f.indexed, warning: f.warning })
@@ -57,18 +64,25 @@ async function open(blob: Blob): Promise<void> {
 async function read(id: number, fromNs: bigint | undefined, maxMessages: number, maxBytes: number): Promise<void> {
   try {
     if (!file) throw new McapError('corrupt', 'No recording is open.')
+    if (fromNs !== undefined) ended = false
+    else if (ended) {
+      scope.postMessage({ type: 'batch', id, messages: [], end: true })
+      return
+    }
     if (fromNs !== undefined || !cursor) {
       await cursor?.return(undefined)
       cursor = file.messages(fromNs)
     }
+    const gen = cursor
     const messages: WireMessage[] = []
     let bytes = 0
     let end = false
     while (messages.length < maxMessages && bytes < maxBytes) {
-      const next = await cursor.next()
+      const next = await gen.next()
       if (next.done) {
         end = true
         cursor = null
+        ended = true
         break
       }
       const m = next.value
@@ -79,7 +93,19 @@ async function read(id: number, fromNs: bigint | undefined, maxMessages: number,
     scope.postMessage({ type: 'batch', id, messages, end }, messages.map((m) => m.data.buffer as ArrayBuffer))
   } catch (e) {
     cursor = null
-    fail(e)
+    fail(e, id)
+  }
+}
+
+async function close(): Promise<void> {
+  const c = cursor
+  file = null
+  cursor = null
+  ended = false
+  try {
+    await c?.return(undefined)
+  } catch {
+    // the file is closed either way
   }
 }
 
@@ -97,18 +123,23 @@ function sendResult(): void {
   scope.postMessage({ type: 'live-result', result }, transfer)
 }
 
-// Requests for a recording run one at a time, in the order they came: a read waits for the open before it.
+// Requests for a recording run one at a time, in the order they came: a read waits for the open before it, and a close waits for the read.
 scope.onmessage = ({ data }) => {
   if (data.type === 'close') {
-    file = null
-    cursor = null
+    busy = busy.then(close)
     return
   }
   if (data.type === 'live-channels') return live.setChannels(data.channels)
   if (data.type === 'live-inspect') return live.setInspect(data.ids)
   if (data.type === 'live-plot') return live.setPlot(data.channelId, data.fields)
   if (data.type === 'live-records') {
-    live.push(data.records)
+    // the ack is always sent: without it the page would wait for this batch forever. A throw is reported, not rethrown, so the page
+    // does not take it for a crashed worker.
+    try {
+      live.push(data.records)
+    } catch {
+      scope.postMessage({ type: 'live-failed', message: 'A batch of live messages could not be decoded.' })
+    }
     scope.postMessage({ type: 'live-ack' })
     if (resultTimer === null) resultTimer = setTimeout(sendResult, RESULT_EVERY_MS)
     return

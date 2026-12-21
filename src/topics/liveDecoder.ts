@@ -51,7 +51,11 @@ export class LiveDecoder {
     for (const [id, old] of this.channels) {
       const now = next.get(id)
       // a channel that changed under the same id (a new schema) must not keep its old decoder
-      if (!now || now.schema !== old.schema || now.encoding !== old.encoding || now.schemaEncoding !== old.schemaEncoding) this.slots.delete(id)
+      if (!now || now.schema !== old.schema || now.encoding !== old.encoding || now.schemaEncoding !== old.schemaEncoding) {
+        this.slots.delete(id)
+        // a message already decoded under the old schema must not reach the page as the new one's
+        this.newest.delete(id)
+      }
       // an id that now names another topic, or none, must not keep the old plot: its fields belong to the old topic's rings.
       // The store sends the plots again after every channel list, so a plot that still applies comes back at once.
       if (!now || now.topic !== old.topic) {

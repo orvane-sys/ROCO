@@ -18,6 +18,7 @@ export * from '../src/topics/pending.ts'
 export * from '../src/topics/liveDecoder.ts'
 export * from '../src/topics/bridgeV2.ts'
 export * from '../src/topics/topicStore.ts'
+export * from '../src/topics/layouts.ts'
 
 /** CDR bytes for one message of a ROS 2 schema (the `.msg` text with its `MSG:` sections). */
 export function encode(schema: string, message: unknown): Uint8Array {

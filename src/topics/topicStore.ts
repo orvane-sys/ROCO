@@ -15,6 +15,8 @@ import { G1_TICK_OFFSET, WIRE, type SubscriptionStats } from './wire.ts'
 export interface WorkerLike {
   postMessage(message: TopicRequest, transfer?: Transferable[]): void
   onmessage: ((e: { data: TopicReply }) => void) | null
+  /** The worker died (an uncaught error). */
+  onerror: ((e: unknown) => void) | null
   terminate(): void
 }
 
@@ -87,6 +89,8 @@ export class TopicStore {
   private shown = new Map<string, number>()
   private plotted = new Map<string, Set<string>>()
   private latest = new Map<string, LatestMessage>()
+  /** The channel each shown topic had when it was last listed. Kept through the empty list a reconnect sends, so a type that changed meanwhile is still seen. */
+  private known = new Map<string, ChannelInfo>()
   private stats = new Map<string, SubscriptionStats>()
   private rates = new Map<number, number>()
   private errorCount = new Map<string, number>()
@@ -109,11 +113,14 @@ export class TopicStore {
           this.traffic.clear()
           this.pending.clear()
           this.g1 = null
+          // the newest message belonged to a connection that ended; the inspector would show it as if it were current
+          this.latest.clear()
         }
         this.changed()
       },
       channels: (list) => {
         this.channels = [...list].sort((a, b) => (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
+        this.checkTypes(list)
         this.rates = new Map(list.flatMap((c) => (c.rateHz === undefined ? [] : [[c.id, c.rateHz] as [number, number]])))
         this.syncWorker()
         this.changed()
@@ -143,6 +150,14 @@ export class TopicStore {
   }
 
   getSnapshot = (): TopicSnapshot => this.snapshot
+
+  /** What is shown and plotted right now. The snapshot can be up to NOTIFY_EVERY_MS old; applying a layout must not work from that. */
+  liveState(): { shown: { topic: string; maxHz: number }[]; plotted: { topic: string; path: string }[] } {
+    return {
+      shown: [...this.shown].map(([topic, maxHz]) => ({ topic, maxHz })),
+      plotted: [...this.plotted].flatMap(([topic, paths]) => [...paths].map((path) => ({ topic, path }))),
+    }
+  }
 
   /** Tells the listeners, at most once per NOTIFY_EVERY_MS, with a new snapshot (so React sees a new object only when there is news). */
   private changed(): void {
@@ -201,6 +216,15 @@ export class TopicStore {
     if (!this.worker) {
       const w = this.makeWorker()
       w.onmessage = (e) => this.onReply(e.data)
+      w.onerror = () => {
+        if (this.worker !== w) return
+        // a worker that died answers nothing: without this the page would wait for its ack for ever and show nothing new
+        w.terminate()
+        this.worker = null
+        this.inFlight = false
+        this.pending.clear()
+        this.note('The topic decoder stopped; reload the page to restart it.')
+      }
       this.worker = w
       this.syncWorker()
     }
@@ -228,6 +252,8 @@ export class TopicStore {
 
   show(topic: string, maxHz: number = WIRE.defaultHz): void {
     this.shown.set(topic, maxHz)
+    const now = this.channels.find((c) => c.topic === topic)
+    if (now && !this.known.has(topic)) this.known.set(topic, now)
     this.source.want(topic, maxHz)
     this.syncWorker()
     this.changed()
@@ -235,6 +261,7 @@ export class TopicStore {
 
   hide(topic: string): void {
     this.shown.delete(topic)
+    this.known.delete(topic)
     this.latest.delete(topic)
     this.errorCount.delete(topic)
     this.traffic.delete(topic)
@@ -268,6 +295,24 @@ export class TopicStore {
     this.rings.remove(`${topic}|${path}`)
     this.syncWorker()
     this.changed()
+  }
+
+  /** A shown topic that now has another type or schema: its newest value and its plots belong to the old one, so they go. */
+  private checkTypes(list: ChannelInfo[]): void {
+    for (const c of list) {
+      if (!this.shown.has(c.topic)) continue
+      const old = this.known.get(c.topic)
+      this.known.set(c.topic, c)
+      if (!old || (old.type === c.type && old.schema === c.schema && old.schemaEncoding === c.schemaEncoding && old.encoding === c.encoding)) continue
+      this.latest.delete(c.topic)
+      this.errorCount.delete(c.topic)
+      const paths = this.plotted.get(c.topic)
+      for (const path of paths ?? []) this.rings.remove(`${c.topic}|${path}`)
+      this.plotted.delete(c.topic)
+      // the worker keeps a plot until it is told it has none (its decoder drops plots only when the topic changes, not the schema)
+      if (paths?.size) this.worker?.postMessage({ type: 'live-plot', channelId: c.id, fields: [] })
+      this.note(`${c.topic} changed type; its plots were removed.`)
+    }
   }
 
   /** Tells the worker the topic list, what is inspected and what is plotted. Cheap, and sent whenever any of them changes. */
@@ -312,6 +357,8 @@ export class TopicStore {
       this.pump()
     } else if (reply.type === 'live-result') {
       this.onResult(reply.result)
+    } else if (reply.type === 'live-failed') {
+      this.note(reply.message)
     }
   }
 

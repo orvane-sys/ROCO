@@ -542,6 +542,68 @@ const run = async () => {
     w.terminate()
     out[name] = r
   }
+  // the worker's protocol edge cases: a close during a read, a continue-read after the end, a failure's id, a batch that cannot be decoded
+  {
+    const mk = () => {
+      const w = new Worker('/worker.js', { type: 'module' })
+      const log = []
+      let errs = 0
+      w.onmessage = (e) => { if (e.data.type !== 'progress') log.push(e.data) }
+      w.onerror = () => { errs++ }
+      const until = async (f, ms = 4000) => {
+        const t0 = performance.now()
+        while (performance.now() - t0 < ms) { const i = log.findIndex(f); if (i >= 0) return log.splice(i, 1)[0]; await new Promise((r) => setTimeout(r, 5)) }
+        return null
+      }
+      return { w, log, until, errs: () => errs }
+    }
+    const pause = (ms) => new Promise((r) => setTimeout(r, ms))
+    const fileOf = async (name) => new File([await (await fetch(name)).blob()], name.slice(1))
+    const BIG = { maxMessages: 100000, maxBytes: 1 << 30 }
+    const proto = {}
+    {
+      const s = mk()
+      s.w.postMessage({ type: 'open', file: await fileOf('/p.mcap') })
+      proto.closeOpened = (await s.until((m) => m.type === 'opened'))?.type ?? null
+      s.w.postMessage({ type: 'read', id: 1, fromNs: 0n, ...BIG })
+      s.w.postMessage({ type: 'close' })
+      await pause(600)
+      proto.closeTypes = s.log.map((m) => m.type + (m.code ? ':' + m.code : ''))
+      s.w.terminate()
+    }
+    {
+      const s = mk()
+      const ask = async (m, type) => { s.w.postMessage(m); return await s.until((r) => r.type === type) }
+      await ask({ type: 'open', file: await fileOf('/z.mcap') }, 'opened')
+      const all = await ask({ type: 'read', id: 1, fromNs: 0n, ...BIG }, 'batch')
+      const again = await ask({ type: 'read', id: 2, ...BIG }, 'batch')
+      proto.ended = { count: all?.messages.length ?? -1, end: all?.end ?? null, againCount: again?.messages.length ?? -1, againEnd: again?.end ?? null }
+      await ask({ type: 'open', file: await fileOf('/p.mcap') }, 'opened')
+      const fresh = await ask({ type: 'read', id: 3, ...BIG }, 'batch')
+      proto.fresh = { count: fresh?.messages.length ?? -1, first: fresh?.messages[0]?.logNs ?? null }
+      s.w.postMessage({ type: 'close' })
+      const none = await ask({ type: 'read', id: 4, ...BIG }, 'failed')
+      proto.noFile = none ? { id: none.id ?? null, code: none.code } : null
+      const bad = await ask({ type: 'open', file: await fileOf('/bad.mcap') }, 'failed')
+      proto.badOpen = bad ? { hasId: 'id' in bad, code: bad.code } : null
+      s.w.terminate()
+    }
+    {
+      const s = mk()
+      s.w.postMessage({ type: 'live-records', records: [null] })
+      proto.badAck = (await s.until((m) => m.type === 'live-ack', 1500))?.type ?? null
+      proto.badNote = (await s.until((m) => m.type === 'live-failed', 1500))?.message ?? null
+      s.w.postMessage({ type: 'live-channels', channels: [{ id: 1, topic: '/a', type: 'check/X', schema: ${JSON.stringify(T.FIXTURE_SCHEMA)}, schemaEncoding: 'ros2msg', encoding: 'cdr' }] })
+      s.w.postMessage({ type: 'live-inspect', ids: [1] })
+      s.w.postMessage({ type: 'live-records', records: [{ channelId: 1, receiveNs: 1n, data: new Uint8Array(${JSON.stringify(Array.from(T.encode(T.FIXTURE_SCHEMA, { x: 5 })))}) }] })
+      proto.goodAck = (await s.until((m) => m.type === 'live-ack', 1500))?.type ?? null
+      const r = await s.until((m) => m.type === 'live-result', 1500)
+      proto.goodLatest = r?.result.latest.length ?? -1
+      proto.errs = s.errs()
+      s.w.terminate()
+    }
+    out.proto = proto
+  }
   const ev = new Worker('/evil.js')
   out.evil = await new Promise((resolve) => { ev.onmessage = (e) => resolve(e.data) })
   window.__out = out
@@ -584,12 +646,291 @@ run().catch((e) => { window.__out = { error: String(e) } })
       check(JSON.stringify(r?.read?.x250) === JSON.stringify(data250), `${name}: a message's bytes arrive intact`)
       check(r?.read?.seek === T0 + 400n * STEP && JSON.stringify(r.read.seekBytes) === JSON.stringify(data400), `${name}: a seek restarts the read at the right message`)
     }
+    const px = out.proto
+    check(px?.closeOpened === 'opened' && px.closeTypes.length === 1 && px.closeTypes[0] === 'batch', `a close sent during a read is queued behind it: the read answers with a batch and nothing fails (${px?.closeTypes?.join(', ')})`)
+    check(px?.ended?.count === 500 && px.ended.end === true && px.ended.againCount === 0 && px.ended.againEnd === true, `a continue-read after the end answers empty and at the end, not from the start (${JSON.stringify(px?.ended)})`)
+    check(px?.fresh?.count === 500 && px.fresh.first === T0, `a continue-read on a newly opened file starts at its beginning (${px?.fresh?.count})`)
+    check(px?.noFile?.id === 4 && px.noFile.code === 'corrupt', `a read with no file open fails with that read's id (${JSON.stringify(px?.noFile)})`)
+    check(px?.badOpen?.hasId === false && px.badOpen.code === 'magic', `a failed open carries no id (${JSON.stringify(px?.badOpen)})`)
+    check(px?.badAck === 'live-ack' && px.badNote !== null && px.badNote.length > 20, `a live batch that cannot be decoded is still acknowledged and reported as a note (${px?.badNote})`)
+    check(px?.goodAck === 'live-ack' && px.goodLatest === 1 && px.errs === 0, `the worker keeps decoding after it, and the page sees no worker error (latest ${px?.goodLatest}, errors ${px?.errs})`)
     const bad = out['/bad.mcap']?.opened
     check(bad?.type === 'failed' && bad.code === 'magic' && bad.message.length > 30, 'a file that is not MCAP gives a plain failure message from the worker, not a crash')
     check(violations.length === 0, `no policy violations on the page (${violations.join(', ')})`)
   } finally {
     await browser.close()
     server.close()
+  }
+}
+
+// --- saved layouts: what is kept, what an imported file may hold, and what applying one does --------------------------------
+{
+  const RK = 'unitree_g1'
+  const mk = (over = {}) => ({
+    version: 1,
+    robotKey: RK,
+    name: 'Walk',
+    panels: [
+      { kind: 'inspector', topic: '/a' },
+      { kind: 'plot', window: 10, fields: [{ topic: '/a', path: 'position[0]', mode: 'raw', degrees: true }, { topic: '/b', path: 'x', mode: 'rate', degrees: false }] },
+      { kind: 'model', topic: '/a' },
+    ],
+    shown: [{ topic: '/a', maxHz: 50 }, { topic: '/b', maxHz: 10 }],
+    ...over,
+  })
+  const store = (opts = {}) => {
+    const data = new Map()
+    return {
+      data,
+      getItem: (k) => {
+        if (opts.throwGet) throw new Error('blocked')
+        return data.has(k) ? data.get(k) : null
+      },
+      setItem: (k, v) => {
+        if (opts.throwSet) throw new Error('quota')
+        data.set(k, v)
+      },
+      raw: () => (data.has(T.LAYOUT_STORAGE_KEY) ? data.get(T.LAYOUT_STORAGE_KEY) : null),
+    }
+  }
+  const same2 = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  const importText = (st, text, rk = RK) => {
+    const c = T.validateLayout(text, rk)
+    return c.ok ? T.saveLayout(st, c.layout) : c
+  }
+
+  // the file: written, read back, identical
+  const good = mk()
+  const back = T.validateLayout(T.layoutToJson(good), RK)
+  check(back.ok && same2(back.layout, good), 'layout: written as a file and read back, it is identical')
+  check(T.validateLayout(T.layoutToJson(good)).ok, 'layout: with no robot named, the file is read for any robot')
+
+  // the store: save, load, same name replaces, 20 per robot
+  {
+    const st = store()
+    check(T.loadLayouts(st, RK).layouts.length === 0 && !T.loadLayouts(st, RK).broken, 'layout store: nothing stored lists nothing, and is not broken')
+    const r1 = T.saveLayout(st, good)
+    check(r1.ok && !r1.replaced && same2(T.loadLayouts(st, RK).layouts, [good]), 'layout store: a saved layout is listed, equal to what was saved')
+    const changed = mk({ shown: [{ topic: '/z', maxHz: 5 }], panels: [] })
+    const r2 = T.saveLayout(st, changed)
+    check(r2.ok && r2.replaced && same2(T.loadLayouts(st, RK).layouts, [changed]), 'layout store: the same name replaces, it does not add')
+    check(T.loadLayouts(st, 'other_robot').layouts.length === 0, 'layout store: another robot lists none of them')
+    T.saveLayout(st, mk({ robotKey: 'other_robot', name: 'Walk' }))
+    check(T.loadLayouts(st, 'other_robot').layouts.length === 1 && T.loadLayouts(st, RK).layouts.length === 1, 'layout store: two robots keep their lists apart, even with the same name')
+    for (let i = 0; i < 19; i++) T.saveLayout(st, mk({ name: `L${i}` }))
+    check(T.loadLayouts(st, RK).layouts.length === 20, 'layout store: 20 layouts are kept for a robot')
+    const before = st.raw()
+    const r21 = T.saveLayout(st, mk({ name: 'one too many' }))
+    check(!r21.ok && r21.message.length > 20 && st.raw() === before, 'layout store: the 21st layout is refused with a message, and the stored text is byte-identical')
+    check(T.saveLayout(st, mk({ name: 'L3', shown: [] })).ok, 'layout store: at 20, an existing name can still be replaced')
+    const del = T.deleteLayout(st, RK, 'L3')
+    check(del.ok && T.loadLayouts(st, RK).layouts.length === 19 && T.loadLayouts(st, 'other_robot').layouts.length === 1, 'layout store: delete removes one layout of this robot and no other')
+    const before2 = st.raw()
+    check(!T.deleteLayout(st, RK, 'never saved').ok && st.raw() === before2, 'layout store: deleting a name that is not there says so and writes nothing')
+  }
+
+  // a stored value that is not good is neither read nor overwritten
+  for (const [what, text] of [
+    ['not JSON', 'not json'],
+    ['an array', '[]'],
+    ['a robot with a layout of another robot', JSON.stringify({ [RK]: [mk({ robotKey: 'x' })] })],
+    ['a layout with an unknown key', JSON.stringify({ [RK]: [{ ...mk(), extra: 1 }] })],
+    ['a list that is not a list', JSON.stringify({ [RK]: {} })],
+    ['two layouts of one name', JSON.stringify({ [RK]: [mk({ name: 'Walk' }), mk({ name: 'Walk' })] })],
+    ['21 layouts for one robot', JSON.stringify({ [RK]: Array.from({ length: 21 }, (_, i) => mk({ name: `n${i}` })) })],
+  ]) {
+    const st = store()
+    st.data.set(T.LAYOUT_STORAGE_KEY, text)
+    const l = T.loadLayouts(st, RK)
+    const r = T.saveLayout(st, mk({ name: 'new' }))
+    const d = T.deleteLayout(st, RK, 'Walk')
+    check(l.broken && l.layouts.length === 0 && !r.ok && r.message.length > 20 && !d.ok && st.raw() === text, `layout store: a stored value that is ${what} is ignored, a save and a delete refuse, and it stays byte-identical`)
+  }
+  {
+    const st = store({ throwSet: true })
+    const r = T.saveLayout(st, good)
+    check(!r.ok && /would not store/.test(r.message) && !/quota/.test(r.message) && st.raw() === null, 'layout store: a browser that refuses to store gives a plain message (not its error text)')
+    const g = store({ throwGet: true })
+    check(T.loadLayouts(g, RK).broken && !T.saveLayout(g, good).ok, 'layout store: a browser that refuses to read lists none and saves nothing')
+  }
+  check(T.loadLayouts(store(), '__proto__').layouts.length === 0 && T.loadLayouts(store(), 'constructor').layouts.length === 0, 'layout store: a robot key like __proto__ or constructor is only a key')
+
+  // an imported file: each of these gives a plain message and writes nothing
+  const SECRET = 'ZZSECRETZZ'
+  const json = (o) => JSON.stringify(o)
+  const field = (i) => ({ topic: `/t${i % 3}`, path: `p${i}`, mode: 'raw', degrees: false })
+  const panelOf = (n) => Array.from({ length: n }, (_, i) => ({ kind: 'inspector', topic: `/t${i}` }))
+  const padTo = (text, bytes) => text + ' '.repeat(bytes - Buffer.byteLength(text))
+  const negatives = [
+    ['256 kB and one byte', padTo(json(mk()), 256 * 1024 + 1)],
+    ['25 panels', json(mk({ panels: panelOf(25) }))],
+    ['65 fields in one panel', json(mk({ panels: [{ kind: 'plot', window: 10, fields: Array.from({ length: 65 }, (_, i) => field(i)) }] }))],
+    ['65 fields over two panels', json(mk({ panels: [{ kind: 'plot', window: 10, fields: Array.from({ length: 33 }, (_, i) => field(i)) }, { kind: 'plot', window: 10, fields: Array.from({ length: 32 }, (_, i) => field(40 + i)).concat([field(99)]) }] }))],
+    ['a string of 201 characters', json(mk({ name: 'n'.repeat(201) }))],
+    ['a topic of 300 characters', json(mk({ shown: [{ topic: '/' + 'a'.repeat(300), maxHz: 5 }] }))],
+    ['an unknown key at the top', json({ ...mk(), [SECRET]: 1 })],
+    ['an unknown key in a panel', json(mk({ panels: [{ kind: 'inspector', topic: '/a', [SECRET]: 1 }] }))],
+    ['an unknown key in a field', json(mk({ panels: [{ kind: 'plot', window: 10, fields: [{ ...field(0), [SECRET]: 1 }] }] }))],
+    ['an unknown key in a shown topic', json(mk({ shown: [{ topic: '/a', maxHz: 5, [SECRET]: 1 }] }))],
+    ['a missing key', json({ version: 1, robotKey: RK, name: 'x', panels: [] })],
+    ['markup in the name', json(mk({ name: `<script>alert('${SECRET}')</script>` }))],
+    ['a > in a topic', json(mk({ shown: [{ topic: `/a>${SECRET}`, maxHz: 5 }] }))],
+    ['a < in a path', json(mk({ panels: [{ kind: 'plot', window: 10, fields: [{ ...field(0), path: `a<${SECRET}` }] }] }))],
+    ['broken JSON', `{"version": 1, "name": "${SECRET}"`],
+    ['an array', '[]'],
+    ['null', 'null'],
+    ['a number', '42'],
+    ['version 2', json(mk({ version: 2 }))],
+    ['version "1"', json(mk({ version: '1' }))],
+    ['an empty name', json(mk({ name: '' }))],
+    ['a blank name', json(mk({ name: '   ' }))],
+    ['an empty robot key', json(mk({ robotKey: '' }))],
+    ['a window of 7', json(mk({ panels: [{ kind: 'plot', window: 7, fields: [] }] }))],
+    ['a window "10"', json(mk({ panels: [{ kind: 'plot', window: '10', fields: [] }] }))],
+    ['a rate of 0', json(mk({ shown: [{ topic: '/a', maxHz: 0 }] }))],
+    ['a rate of 1001', json(mk({ shown: [{ topic: '/a', maxHz: 1001 }] }))],
+    ['a rate of 0.09', json(mk({ shown: [{ topic: '/a', maxHz: 0.09 }] }))],
+    ['a rate that is text', json(mk({ shown: [{ topic: '/a', maxHz: '5' }] }))],
+    ['65 shown topics', json(mk({ shown: Array.from({ length: 65 }, (_, i) => ({ topic: `/t${i}`, maxHz: 5 })) }))],
+    ['a topic listed twice', json(mk({ shown: [{ topic: '/a', maxHz: 5 }, { topic: '/a', maxHz: 6 }] }))],
+    ['a panel kind that is not known', json(mk({ panels: [{ kind: 'publish', topic: '/cmd' }] }))],
+    ['a panel that is not an object', json(mk({ panels: ['x'] }))],
+    ['a mode that is not known', json(mk({ panels: [{ kind: 'plot', window: 10, fields: [{ ...field(0), mode: 'fft' }] }] }))],
+    ['degrees as text', json(mk({ panels: [{ kind: 'plot', window: 10, fields: [{ ...field(0), degrees: 'yes' }] }] }))],
+    ['fields that are not a list', json(mk({ panels: [{ kind: 'plot', window: 10, fields: {} }] }))],
+    ['another robot', json(mk({ robotKey: 'someone_else' }))],
+  ]
+  {
+    const st = store()
+    T.saveLayout(st, good)
+    const before = st.raw()
+    for (const [what, text] of negatives) {
+      const r = importText(st, text)
+      check(!r.ok && typeof r.message === 'string' && r.message.length > 15 && !r.message.includes(SECRET) && !/[<>]/.test(r.message) && st.raw() === before, `layout import: ${what} is refused with a plain message that repeats nothing of the file, and the store is byte-identical`)
+    }
+    check(importText(st, json(mk({ name: 'fresh' }))).ok && T.loadLayouts(st, RK).layouts.length === 2, 'layout import: a good file is kept (the refusals above did not change the rules for it)')
+  }
+
+  // at the limit, a file passes
+  check(T.validateLayout(padTo(json(mk()), 256 * 1024), RK).ok, 'layout limit: a file of exactly 256 kB passes')
+  check(T.validateLayout(json(mk({ panels: panelOf(24) })), RK).ok, 'layout limit: 24 panels pass')
+  check(T.validateLayout(json(mk({ panels: [{ kind: 'plot', window: 10, fields: Array.from({ length: 64 }, (_, i) => field(i)) }] })), RK).ok, 'layout limit: 64 fields pass')
+  check(T.validateLayout(json(mk({ name: 'n'.repeat(200) })), RK).ok, 'layout limit: a string of 200 characters passes')
+  check(T.validateLayout(json(mk({ shown: Array.from({ length: 64 }, (_, i) => ({ topic: `/t${i}`, maxHz: i === 0 ? 0.1 : i === 1 ? 1000 : 5 })) })), RK).ok, 'layout limit: 64 shown topics, with rates of 0.1 and 1000 Hz, pass')
+  check(T.validateLayout(json(mk({ panels: [{ kind: 'plot', window: 5, fields: [] }, { kind: 'plot', window: 60, fields: [] }] })), RK).ok, 'layout limit: the windows 5 and 60 pass')
+  check(T.validateLayout(json(mk({ name: 'ü ß 日本 – ok' })), RK).ok && T.validateLayout(json(mk({ name: 'a & b "quoted"' })), RK).ok, 'layout limit: a name with accents, other scripts, & and quotes passes (only < and > are refused)')
+  check(!T.validateLayout(json(mk({ name: 'é'.repeat(201) })), RK).ok, 'layout limit: 201 accented characters are refused')
+  check(!T.validateLayout('x'.repeat(10), RK).ok && !T.validateLayout(undefined, RK).ok, 'layout import: text that is not a layout, or not text at all, is refused')
+
+  // from the workbench and back
+  {
+    const state = {
+      shown: [{ topic: '/a', maxHz: 20 }, { topic: '/b', maxHz: 5 }],
+      plotted: [{ topic: '/a', path: 'position[0]' }, { topic: '/b', path: 'yaw' }],
+      windowS: 30,
+      opts: { '/a|position[0]': { mode: 'average', degrees: false } },
+      inspected: '/b',
+    }
+    const l = T.layoutFromState(state, RK, 'now', (path) => ({ mode: 'raw', degrees: T.isAngleField(path) }))
+    check(T.checkLayoutObject(l, RK).ok, 'layout from the workbench: what is captured is itself a good layout')
+    const pl = l.panels.find((p) => p.kind === 'plot')
+    check(l.panels[0].kind === 'inspector' && l.panels[0].topic === '/b' && pl.window === 30 && pl.fields.length === 2, 'layout from the workbench: the inspected topic, the window and every plotted field')
+    check(pl.fields[0].mode === 'average' && pl.fields[0].degrees === false && pl.fields[1].mode === 'raw' && pl.fields[1].degrees === true, 'layout from the workbench: a field with options keeps them; one without gets the plot\'s own default (an angle in degrees)')
+    check(same2(l.shown, state.shown), 'layout from the workbench: every shown topic with its rate')
+    check(T.layoutFromState({ ...state, plotted: [], inspected: null }, RK, 'n', () => ({ mode: 'raw', degrees: false })).panels.length === 0, 'layout from the workbench: nothing plotted and nothing inspected is no panel')
+  }
+
+  // applying a layout to the workbench: as few changes as possible
+  const target = (shown, plotted, { refuse = false } = {}) => {
+    const log = []
+    const st = { shown: shown.map((t) => ({ topic: t, maxHz: 50 })), plotted: plotted.map((k) => ({ topic: k.split('|')[0], path: k.split('|')[1] })) }
+    return {
+      log,
+      setRate(t, hz) {
+        for (const x of st.shown) if (x.topic === t) x.maxHz = hz
+      },
+      liveState: () => JSON.parse(JSON.stringify(st)),
+      show(t, hz = 50) {
+        log.push(`show ${t} ${hz}`)
+        st.shown.push({ topic: t, maxHz: hz })
+      },
+      hide(t) {
+        log.push(`hide ${t}`)
+        st.shown = st.shown.filter((s) => s.topic !== t)
+        st.plotted = st.plotted.filter((p) => p.topic !== t)
+      },
+      plot(t, p) {
+        log.push(`plot ${t}|${p}`)
+        if (refuse) return false
+        if (!st.shown.some((s) => s.topic === t)) st.shown.push({ topic: t, maxHz: 50 })
+        st.plotted.push({ topic: t, path: p })
+        return true
+      },
+      unplot(t, p) {
+        log.push(`unplot ${t}|${p}`)
+        st.plotted = st.plotted.filter((x) => !(x.topic === t && x.path === p))
+      },
+    }
+  }
+  {
+    const t = target([], [])
+    const r = T.applyLayout(t, good)
+    check(t.log.join('; ') === 'show /a 50; show /b 10; plot /a|position[0]; plot /b|x', `layout apply: an empty workbench shows both topics at the saved rates and plots both fields (${t.log.join('; ')})`)
+    check(r.windowS === 10 && r.inspect === '/a' && r.notPlotted === 0 && same2(r.opts, { '/a|position[0]': { mode: 'raw', degrees: true }, '/b|x': { mode: 'rate', degrees: false } }), 'layout apply: the window, the inspected topic and the options of each field come back')
+    const again = target([], [])
+    T.applyLayout(again, good)
+    const t2 = target(['/a', '/b'], ['/a|position[0]', '/b|x'])
+    t2.setRate('/b', 10)
+    T.applyLayout(t2, good)
+    check(t2.log.length === 0, `layout apply: a workbench that already shows it is not touched at all (${t2.log.join('; ')})`)
+  }
+  {
+    // /a is in both: it keeps its subscription and its plot; /c goes; /b comes
+    const t = target(['/a', '/c'], ['/a|position[0]', '/c|q'])
+    const r = T.applyLayout(t, good)
+    check(t.log.join('; ') === 'hide /c; show /b 10; plot /b|x', `layout apply: a topic in both is neither hidden nor shown again, so it keeps its subscription and its points (${t.log.join('; ')})`)
+    check(r.opts['/a|position[0]'] && r.opts['/b|x'], 'layout apply: the options are set for a field that was plotted already too')
+  }
+  {
+    const t = target(['/a', '/b'], ['/a|position[0]', '/a|position[1]', '/b|x'])
+    t.setRate('/b', 10)
+    T.applyLayout(t, good)
+    check(t.log.join('; ') === 'unplot /a|position[1]', `layout apply: a field the layout does not plot is removed, and a topic that stays is kept (${t.log.join('; ')})`)
+  }
+  {
+    // /b is shown at 50 Hz and the layout wants 5: only that topic is asked again
+    const t3 = target(['/a', '/b'], ['/a|position[0]', '/b|x'])
+    t3.setRate('/b', 50)
+    t3.log.length = 0
+    T.applyLayout(t3, mk({ panels: [{ kind: 'plot', window: 10, fields: [{ topic: '/a', path: 'position[0]', mode: 'raw', degrees: true }, { topic: '/b', path: 'x', mode: 'raw', degrees: false }] }], shown: [{ topic: '/a', maxHz: 50 }, { topic: '/b', maxHz: 5 }] }))
+    check(t3.log.join('; ') === 'show /b 5', `layout apply: a shared topic shown at another rate is asked for the layout's rate, and no other topic is touched (${t3.log.join('; ')})`)
+  }
+  {
+    // 64 topics are listed, so a plotted field on a 65th is not plotted (the store would list it, the source would not subscribe it)
+    const shown = Array.from({ length: 64 }, (_, i) => ({ topic: `/t${i}`, maxHz: 5 }))
+    const l = mk({ panels: [{ kind: 'plot', window: 10, fields: [{ topic: '/t0', path: 'x', mode: 'raw', degrees: false }, { topic: '/over', path: 'x', mode: 'raw', degrees: false }] }], shown })
+    const t = target([], [])
+    const r = T.applyLayout(t, l)
+    check(r.notPlotted === 1 && !t.log.some((x) => x.includes('/over')) && t.log.includes('plot /t0|x'), `layout apply: a field of a topic past the 64 shown ones is counted and not plotted (${r.notPlotted})`)
+  }
+  {
+    const t = target(['/a', '/c', '/d'], ['/c|q'])
+    T.applyLayout(t, mk({ panels: [], shown: [] }))
+    check(t.log.join('; ') === 'hide /a; hide /c; hide /d', `layout apply: a layout that shows nothing hides what is shown (${t.log.join('; ')})`)
+  }
+  {
+    const t = target([], [], { refuse: true })
+    const r = T.applyLayout(t, good)
+    check(r.notPlotted === 2 && Object.keys(r.opts).length === 0, 'layout apply: a field the plot would not take is counted, and gets no options')
+  }
+  {
+    // a topic that only a plot or the inspector names is shown too, at the default rate; a model panel alone asks for nothing
+    const l = mk({ panels: [{ kind: 'plot', window: 5, fields: [{ topic: '/p', path: 'v', mode: 'raw', degrees: false }] }, { kind: 'model', topic: '/m' }], shown: [] })
+    const want = T.stateFromLayout(l)
+    check(same2(want.shown, [{ topic: '/p', maxHz: 50 }]) && want.windowS === 5 && want.inspect === null, 'layout state: a plotted topic that is not listed is shown at the default rate; a model panel adds nothing yet')
+    const t = target([], [])
+    T.applyLayout(t, mk({ panels: [{ kind: 'model', topic: '/m' }], shown: [] }))
+    check(t.log.length === 0, 'layout apply: a model panel alone changes nothing')
   }
 }
 

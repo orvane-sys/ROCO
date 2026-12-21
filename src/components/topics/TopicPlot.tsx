@@ -209,6 +209,11 @@ function SeriesPanel({ index, plotRef, ring, options, t0, t1, windowS, onOptions
 interface TopicPlotProps {
   store: TopicStore
   plotted: PlotRef[]
+  /** The window and the per-field options belong to the surface (a saved layout sets them), so they come in as props. */
+  windowS: number
+  onWindow: (s: number) => void
+  opts: Record<string, SeriesOptions>
+  onOpts: (next: Record<string, SeriesOptions>) => void
 }
 
 /**
@@ -216,11 +221,9 @@ interface TopicPlotProps {
  * clock, not this page's). Pause freezes the end while the rings keep filling; the slider then moves back through what is held.
  * Rate of change and the moving average are worked out here, on the plotted points. A CSV of the window as drawn can be saved.
  */
-export function TopicPlot({ store, plotted }: TopicPlotProps) {
-  const [windowS, setWindowS] = useState<number>(10)
+export function TopicPlot({ store, plotted, windowS, onWindow, opts, onOpts }: TopicPlotProps) {
   const [frozenEnd, setFrozenEnd] = useState<number | null>(null)
   const [back, setBack] = useState(0)
-  const [opts, setOpts] = useState<Record<string, SeriesOptions>>({})
   const [note, setNote] = useState('')
   const { resolvedTheme } = useUiPrefs()
 
@@ -268,7 +271,7 @@ export function TopicPlot({ store, plotted }: TopicPlotProps) {
         <h2 id="plot-heading" className="text-base font-semibold text-ink">Plot ({plotted.length})</h2>
         <label className="flex items-center gap-1 text-sm text-ink-soft">
           Window
-          <select value={windowS} onChange={(ev) => setWindowS(Number(ev.target.value))} className="rounded-md border border-line-bold bg-raised px-2 min-h-9 text-sm text-ink">
+          <select value={windowS} onChange={(ev) => onWindow(Number(ev.target.value))} className="rounded-md border border-line-bold bg-raised px-2 min-h-9 text-sm text-ink">
             {PLOT_WINDOWS.map((s) => (
               <option key={s} value={s}>{s} s</option>
             ))}
@@ -317,7 +320,7 @@ export function TopicPlot({ store, plotted }: TopicPlotProps) {
             t1={t1}
             windowS={windowS}
             theme={resolvedTheme}
-            onOptions={(o) => setOpts((prev) => ({ ...prev, [p.key]: o }))}
+            onOptions={(o) => onOpts({ ...opts, [p.key]: o })}
             onRemove={() => {
               store.unplot(p.topic, p.path)
               setNote(`Removed ${titleOf(p)}.`)

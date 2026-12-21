@@ -251,6 +251,15 @@ check(T.clampHz(0) === 0.1 && T.clampHz(5000) === 1000 && T.clampHz(25) === 25 &
   re.setChannels([chan(1, '/b')])
   re.push([rec(1, 1, 1)])
   check(re.flush().points[0].key === '/b|x', 'a channel list that changes nothing keeps its plot')
+  // a message decoded under the old schema must not reach the page after the schema under the same id and topic changed
+  const sc = new T.LiveDecoder()
+  sc.setChannels([chan(1, '/a')])
+  sc.setInspect([1])
+  sc.push([rec(1, 1, 7)])
+  sc.setChannels([chan(1, '/a', { schema: 'float64 y\n' })])
+  check((sc.flush()?.latest.length ?? 0) === 0, 'a schema that changes under the same id and topic drops the message decoded under the old one')
+  sc.push([{ channelId: 1, receiveNs: 5n, data: T.encode('float64 y\n', { y: 2 }) }])
+  check(JSON.stringify(sc.flush().latest[0].value).includes('"y":2'), 'and the new schema decodes the next message')
   const cap = new T.LiveDecoder()
   cap.setChannels([chan(1, '/a')])
   cap.setPlot(1, [{ key: 'k', path: 'x' }])
@@ -265,10 +274,14 @@ function fakeWorker(delayMs = 0) {
   const dec = new T.LiveDecoder()
   const w = {
     onmessage: null,
+    onerror: null,
     terminated: false,
     seen: [],
+    /** The newest plot the worker was given for each channel. */
+    plots: new Map(),
     postMessage(msg) {
       w.seen.push(msg.type)
+      if (msg.type === 'live-plot') w.plots.set(msg.channelId, msg.fields)
       if (msg.type === 'live-channels') dec.setChannels(msg.channels)
       else if (msg.type === 'live-inspect') dec.setInspect(msg.ids)
       else if (msg.type === 'live-plot') dec.setPlot(msg.channelId, msg.fields)
@@ -507,6 +520,95 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   check(await until(() => (snap().shown[0]?.droppedByPage ?? 0) > 0), 'and shown on the topic')
   check(await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes('"x":1199'), 4000), 'the newest message still gets through')
   store.dispose()
+}
+// 6e2. the decoding worker stops (an error event): the page says so, is not left waiting, and a new open makes a new worker
+{
+  const fake = new FakeV2Bridge({ protocols: [1, 2], channels: [chan(1, '/a')] })
+  fakes.push(fake)
+  const workers = []
+  const store = new T.TopicStore({
+    bridge: { url: 'ws://bridge.test:8765/', createSocket: memorySocket(fake), backoffMs: [10], helloTimeoutMs: 400 },
+    makeWorker: () => {
+      const w = fakeWorker(workers.length === 0 ? 5000 : 0)
+      workers.push(w)
+      return w
+    },
+  })
+  const snap = () => store.getSnapshot()
+  store.open()
+  check(await until(() => snap().state === 'ready'), 'worker error: the bridge is ready')
+  store.show('/a')
+  await until(() => fake.clients[0].subs.size === 1)
+  fake.publish('/a', X(1), NS(1))
+  check(await until(() => store.handed >= 1), 'worker error: a batch is in the worker, which will not answer')
+  check(store.inFlight === true && typeof workers[0].onerror === 'function', 'worker error: the store waits for the ack and listens for the worker\'s error event')
+  workers[0].onerror?.({})
+  check(await until(() => snap().notes.some((n) => /decoder stopped/.test(n))), 'worker error: the page says the decoder stopped')
+  check(workers[0].terminated === true && store.inFlight === false, 'worker error: the stopped worker is ended and the page no longer waits for it')
+  store.open()
+  check(workers.length === 2, 'worker error: a later open makes a new worker')
+  fake.publish('/a', X(2), NS(2))
+  check(await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes('"x":2')), 'worker error: decoding resumes with the new worker')
+  store.dispose()
+}
+// 6e3. a topic that changes type loses its plots; a same-type re-advertise, and a reconnect, lose nothing
+{
+  const typeY = chan(1, '/a', { type: 'check/Y', schema: 'float64 y\n' })
+  {
+    const { fake, store, worker, snap, client } = rig()
+    store.open()
+    await until(() => snap().state === 'ready')
+    store.show('/a')
+    await until(() => client().subs.size === 1)
+    store.plot('/a', 'x')
+    fake.publish('/a', X(3), NS(5))
+    check(await until(() => snap().latest.has('/a') && store.rings.peek('/a|x')?.length > 0), 'type change: a value and a plotted point are there')
+    fake.advertise([chan(1, '/a')])
+    await sleep(120)
+    check(snap().latest.has('/a') && snap().plotted.length === 1 && store.rings.peek('/a|x')?.length > 0 && snap().notes.length === 0, 'type change: advertising the same type again changes nothing')
+    fake.advertise([typeY])
+    check(await until(() => snap().plotted.length === 0), 'type change: a new type removes the plotted fields')
+    check(!snap().latest.has('/a') && store.rings.keys().length === 0, 'type change: and the old value and the points are gone')
+    check(snap().notes.some((n) => /\/a changed type; its plots were removed\./.test(n)), 'type change: with one plain note')
+    check(snap().shown.length === 1 && snap().shown[0].topic === '/a', 'type change: the topic stays shown')
+    check(worker.plots.get(1)?.length === 0, 'type change: the worker is told it has no plot for it (its decoder drops plots only when the topic changes)')
+    fake.publish('/a', T.encode('float64 y\n', { y: 9 }), NS(6))
+    check(await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes('"y":9')), 'type change: the new type decodes')
+    store.dispose()
+  }
+  {
+    const { fake, store, snap, client } = rig({}, { backoff: [200] })
+    store.open()
+    await until(() => snap().state === 'ready')
+    store.show('/a')
+    await until(() => client().subs.size === 1)
+    store.plot('/a', 'x')
+    fake.publish('/a', X(3), NS(5))
+    await until(() => snap().latest.has('/a'))
+    fake.sockets[fake.sockets.length - 1].drop()
+    check(await until(() => snap().state === 'reconnecting'), 'reconnect: the connection is lost')
+    check(await until(() => !snap().latest.has('/a')), 'reconnect: the old value is not kept as the newest message of a connection that ended')
+    check(await until(() => snap().state === 'ready' && snap().channels.length === 2 && fake.clients.length === 2), 'reconnect: ready again')
+    check(snap().plotted.length === 1 && snap().notes.every((n) => !/changed type/.test(n)), 'reconnect: the plotted field stays, and the empty list on the way caused no note')
+    const before = store.rings.peek('/a|x')?.length ?? 0
+    await until(() => client().subs.size === 1)
+    fake.publish('/a', X(4), NS(8))
+    check(await until(() => (store.rings.peek('/a|x')?.length ?? 0) > before), 'reconnect: the plot resumes with new points')
+    store.dispose()
+  }
+  {
+    const { fake, store, snap, client } = rig({}, { backoff: [200] })
+    store.open()
+    await until(() => snap().state === 'ready')
+    store.show('/a')
+    await until(() => client().subs.size === 1)
+    store.plot('/a', 'x')
+    fake.sockets[fake.sockets.length - 1].drop()
+    await until(() => snap().state === 'reconnecting')
+    fake.channels.set(1, typeY)
+    check(await until(() => snap().plotted.length === 0 && snap().notes.some((n) => /\/a changed type/.test(n))), 'reconnect: a type that changed while the bridge was away is caught')
+    store.dispose()
+  }
 }
 // 6f. no socket while the sample plays
 {

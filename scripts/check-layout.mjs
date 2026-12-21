@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
-import { topicsLayoutCases } from './lib-topics-ui.mjs'
+import { topicsLayoutCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
 const { check, finish } = tally()
@@ -1335,6 +1335,9 @@ try {
   // v2 bridge at a phone, a tablet and a desktop width, and the cold load: the sample page and the start screen fetch none of the
   // workbench's code, and the sample opens no socket.
   await topicsLayoutCases({ browser, url, check })
+
+  // 14. Saved layouts of the workbench: save, reload, apply, export, import, refusals, the built-in choice (scripts/lib-topics-ui.mjs).
+  await topicsSavedLayoutCases({ browser, url, check })
 } finally {
   await close()
 }

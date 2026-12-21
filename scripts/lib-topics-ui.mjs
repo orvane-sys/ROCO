@@ -456,6 +456,288 @@ export async function topicsInspectorCases({ browser, url, check }) {
 }
 
 /**
+ * check-layout: saved layouts of the workbench. Saving, reloading and applying give the same topics, series, window and options;
+ * an export is the saved layout; a bad file changes nothing; applying keeps what the layout shares with the screen; the built-in
+ * choice goes back to the G1 monitor and leaves no topic socket; nothing runs off the side at a phone, a tablet and a desktop.
+ */
+export async function topicsSavedLayoutCases({ browser, url, check }) {
+  const F = await fixtures()
+  const T = F.T
+  const STORE = 'roco.layouts.v1'
+  const rig = await openInspecting(browser, url, 1440, 900, 'dark')
+  const { page, fake } = rig
+  const menu = page.locator('section', { has: page.getByRole('heading', { name: /^Layouts for/ }) })
+  const btn = (name) => page.getByRole('button', { name, exact: true })
+  const pick = page.getByRole('combobox', { name: 'Layout', exact: true })
+  const winSel = page.locator('label', { hasText: /^Window/ }).locator('select')
+  const showAs = (li) => page.locator(li).locator('label', { hasText: /^Show as/ }).locator('select')
+  const degr = (li) => page.locator(li).locator('label', { hasText: /Radians shown as degrees/ }).locator('input')
+  const say = () => menu.getByRole('status').innerText({ timeout: 3000 }).catch(() => '')
+  const stored = () => page.evaluate((k) => localStorage.getItem(k), STORE)
+  const series = () => page.locator('li[data-series]').evaluateAll((els) => els.map((e) => e.getAttribute('data-series')))
+  const live = () => fake.clients.filter((c) => c.welcomed && !c.closed)
+  const subs = () => live().flatMap((c) => [...c.subs.values()].map((s) => s.channel)).sort()
+  const settle = (ms = 700) => sleep(ms)
+  const importFile = (name, text) => page.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) })
+  const reopen = async () => {
+    await page.reload()
+    await page.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
+    await page.waitForSelector('table tbody tr', { timeout: 10000 })
+    await sleep(300)
+  }
+  const mk = (name, key, over = {}) => ({ version: 1, robotKey: key, name, panels: [], shown: [], ...over })
+  try {
+    check((await menu.count()) === 1 && (await pick.count()) === 1, 'layouts: the menu shows in the live view')
+    check((await pick.locator('option').first().innerText()) === 'G1 monitor (built in)', 'layouts: the first choice is the built-in G1 monitor')
+    check((await stored()) === null, 'layouts: nothing is stored before a layout is saved')
+
+    // a. save: window 30 s, the first field as rate of change
+    await winSel.selectOption('30')
+    await showAs('li[data-series="/insp/state|x"]').selectOption('rate')
+    check(JSON.stringify(await series()) === JSON.stringify([`${STATE_TOPIC}|x`, `${STATE_TOPIC}|yaw`]), `layouts: before saving, two fields are plotted (${await series()})`)
+    await page.getByLabel('Layout name').fill('Walk')
+    await page.getByLabel('Layout name').press('Enter')
+    check(/Saved Walk/.test(await say()), `layouts: Enter in the name box saves (${await say()})`)
+    const raw1 = await stored()
+    const all1 = JSON.parse(raw1)
+    const key = Object.keys(all1)[0]
+    check(Object.keys(all1).length === 1 && all1[key].length === 1 && all1[key][0].name === 'Walk', `layouts: one layout is stored under the robot's key`)
+    const lay = all1[key][0]
+    const plot = lay.panels.find((p) => p.kind === 'plot')
+    check(T.validateLayout(JSON.stringify(lay), key).ok, 'layouts: what is stored is a good layout')
+    check(plot?.window === 30 && plot.fields.length === 2 && plot.fields[0].mode === 'rate' && plot.fields[1].mode === 'raw' && plot.fields[1].degrees === true, 'layouts: the stored layout holds the window, both fields, and how each is drawn (yaw is an angle, so in degrees)')
+    check(lay.shown.length === 1 && lay.shown[0].topic === STATE_TOPIC && lay.shown[0].maxHz === 50 && lay.panels.some((p) => p.kind === 'inspector' && p.topic === STATE_TOPIC), 'layouts: the stored layout holds the shown topic with its rate, and the inspector\'s topic')
+    check((await pick.inputValue()) === 'Walk', 'layouts: after saving, the new layout is the one chosen')
+
+    // b. export is the saved layout
+    {
+      const [dl] = await Promise.all([page.waitForEvent('download'), btn('Export').click()])
+      const text = readFileSync(await dl.path(), 'utf8')
+      const back = T.validateLayout(text, key)
+      check(/^roco_layout_Walk_\d{8}_\d{4}\.json$/.test(dl.suggestedFilename()), `layouts: the export is named for the layout and the time (${dl.suggestedFilename()})`)
+      check(back.ok && JSON.stringify(back.layout) === JSON.stringify(lay), 'layouts: the exported file is a good layout, equal to the one saved')
+      check(/Exported Walk/.test(await say()), 'layouts: the export says so')
+      fake.exported = text
+    }
+
+    // c. reload, apply: the same topic, series, window and options come back
+    await reopen()
+    check((await series()).length === 0 && (await winSel.count()) === 0, 'layouts: after a reload nothing is shown or plotted')
+    check((await pick.locator('option').allInnerTexts()).join('|') === 'G1 monitor (built in)|Walk', 'layouts: after a reload the saved layout is listed')
+    await pick.selectOption('Walk')
+    await btn('Apply').click()
+    await page.locator('li[data-series]').first().waitFor({ timeout: 5000 })
+    await rig.publish(20)
+    await settle()
+    check(JSON.stringify(await series()) === JSON.stringify([`${STATE_TOPIC}|x`, `${STATE_TOPIC}|yaw`]), `layouts: applying plots the same fields in the same order (${await series()})`)
+    check((await winSel.inputValue()) === '30', 'layouts: applying sets the window to 30 s')
+    check((await showAs('li[data-series="/insp/state|x"]').inputValue()) === 'rate' && (await showAs('li[data-series="/insp/state|yaw"]').inputValue()) === 'raw', 'layouts: applying sets how each field is drawn')
+    check((await degr('li[data-series="/insp/state|yaw"]').isChecked()) && !(await degr('li[data-series="/insp/state|x"]').isChecked()), 'layouts: applying sets the degrees switch of each field')
+    check(JSON.stringify(subs()) === '[1]', `layouts: applying subscribes to the shown topic only (${subs()})`)
+    check(live().flatMap((c) => [...c.subs.values()]).every((x) => x.maxHz === 50), 'layouts: the subscription has the saved rate')
+    check(/Applied Walk/.test(await say()), 'layouts: applying says so')
+    {
+      // the same sentence again must change the text, or a screen reader does not say it twice
+      const t1 = await menu.getByRole('status').textContent()
+      await btn('Apply').click()
+      await settle(200)
+      const t2 = await menu.getByRole('status').textContent()
+      check(t1 !== t2 && /Applied Walk/.test(t2 ?? ''), 'layouts: applying again changes the status text, so it is announced again')
+    }
+    check((await page.locator('section[aria-labelledby=inspector-heading]').count()) === 1, 'layouts: the inspector shows the saved topic')
+
+    // d. delete, then import the exported file: the store is what it was
+    await btn('Delete').click()
+    check(await pick.evaluate((el) => el === document.activeElement), 'layouts: after a delete, focus is on the layout list, not lost')
+    check(/Deleted Walk/.test(await say()) && (await pick.locator('option').allInnerTexts()).join('|') === 'G1 monitor (built in)', 'layouts: delete removes it from the list')
+    check(JSON.parse(await stored())[key].length === 0, 'layouts: delete leaves an empty list for the robot')
+    check((await btn('Delete').isDisabled()) && (await btn('Export').isDisabled()), 'layouts: with the built-in choice, Delete and Export are off')
+    await importFile('walk.json', fake.exported)
+    await page.waitForFunction(() => /Imported Walk/.test(document.body.innerText), null, { timeout: 5000 }).catch(() => {})
+    check((await stored()) === raw1, 'layouts: delete then import gives back exactly the stored text from before')
+    check((await pick.inputValue()) === 'Walk', 'layouts: the imported layout is the one chosen')
+
+    // d2. the chosen layout is deleted behind the page's back (another tab): Apply stays here and says so
+    {
+      await page.evaluate(([k, r]) => localStorage.setItem(k, JSON.stringify({ [r]: [] })), [STORE, key])
+      await btn('Apply').click()
+      await settle(300)
+      const m = await say()
+      check(/not saved any more/.test(m), `layouts: Apply on a layout that is gone says so (${m})`)
+      check((await menu.count()) === 1 && (await pick.inputValue()) === '', 'layouts: and stays in the workbench, with the list reset to the built-in choice')
+      await importFile('walk.json', fake.exported)
+      await page.waitForFunction(() => /Imported Walk/.test(document.body.innerText), null, { timeout: 5000 }).catch(() => {})
+      check((await stored()) === raw1, 'layouts: the layout can be imported again afterwards')
+    }
+
+    // e. a file that is not good changes nothing, and says why
+    {
+      await page.evaluate(() => {
+        window.__texts = 0
+        const o = File.prototype.text
+        File.prototype.text = function () {
+          window.__texts++
+          return o.call(this)
+        }
+      })
+      const before = await stored()
+      const good = JSON.parse(fake.exported)
+      const bad = [
+        ['a file of 256 kB and a byte', 'big.json', JSON.stringify(good) + ' '.repeat(256 * 1024 + 1), /larger than 256 kB/, true],
+        ['markup in the name', 'x.json', JSON.stringify({ ...good, name: '<img src=x onerror=window.__pwn=1>' }), /angle bracket/, false],
+        ['a layout of another robot', 'o.json', JSON.stringify({ ...good, robotKey: 'someone_else' }), /another robot/, false],
+        ['an unknown key', 'k.json', JSON.stringify({ ...good, extra: 1 }), /not a ROCO layout/, false],
+        ['broken JSON', 'j.json', '{"version": 1,', /not valid JSON/, false],
+        ['65 shown topics', 's.json', JSON.stringify({ ...good, shown: Array.from({ length: 65 }, (_, i) => ({ topic: `/t${i}`, maxHz: 5 })) }), /shows more than 64 topics/, false],
+      ]
+      for (const [what, name, text, say1, skipRead] of bad) {
+        const reads = await page.evaluate(() => window.__texts)
+        await importFile(name, text)
+        await page.waitForFunction((re) => new RegExp(re).test(document.body.innerText), say1.source, { timeout: 5000 }).catch(() => {})
+        check((await stored()) === before, `layouts: ${what} is refused and the stored text is byte-identical`)
+        check(!(await say()).includes('<') && !(await say()).includes('onerror'), `layouts: the message for ${what} repeats nothing of the file`)
+        if (skipRead) check((await page.evaluate(() => window.__texts)) === reads, 'layouts: a file over 256 kB is refused by its size, without being read')
+      }
+      check((await page.evaluate(() => window.__pwn)) === undefined, 'layouts: a name with markup did nothing')
+      check((await pick.locator('option').allInnerTexts()).join('|') === 'G1 monitor (built in)|Walk', 'layouts: after the refusals the list is unchanged')
+    }
+
+    // f. apply keeps what the layout shares with the screen, and takes away the rest
+    {
+      const wide = [STATE_TOPIC, WIDE_TOPIC]
+      const shared = mk('Shared', key, { shown: [{ topic: STATE_TOPIC, maxHz: 50 }, { topic: WIDE_TOPIC, maxHz: 10 }], panels: [{ kind: 'plot', window: 10, fields: [{ topic: STATE_TOPIC, path: 'x', mode: 'raw', degrees: false }] }] })
+      const only = mk('Only wide', key, { shown: [{ topic: WIDE_TOPIC, maxHz: 10 }], panels: [] })
+      for (const l of [shared, only]) {
+        await importFile(`${l.name}.json`, T.layoutToJson(l))
+        await page.waitForFunction((n) => new RegExp('Imported ' + n).test(document.body.innerText), l.name, { timeout: 5000 }).catch(() => {})
+      }
+      await pick.selectOption('Walk')
+      await btn('Apply').click()
+      await settle()
+      await rig.publish(10)
+      const heldNow = async () => ((await page.locator('li[data-series="/insp/state|x"] [data-held]').count()) ? Number(await page.locator('li[data-series="/insp/state|x"] [data-held]').getAttribute('data-held')) : -1)
+      const held = await heldNow()
+      const from = fake.allFrames().length
+      await pick.selectOption('Shared')
+      await btn('Apply').click()
+      await settle()
+      const sent = fake.allFrames().slice(from).filter((f) => f.type)
+      check(sent.map((f) => f.type).join() === 'subscribe' && sent[0].json.subscriptions.length === 1 && sent[0].json.subscriptions[0].channel === 2 && sent[0].json.subscriptions[0].maxHz === 10, `layouts: applying with one topic in common subscribes only the new one, and does not unsubscribe (${sent.map((f) => f.type)})`)
+      check(JSON.stringify(subs()) === JSON.stringify([1, 2]), `layouts: both topics are subscribed (${subs()})`)
+      const held2 = await heldNow()
+      check(held2 >= held && held > 0, `layouts: the shared field keeps its points (${held} then ${held2})`)
+      check(JSON.stringify(await series()) === JSON.stringify([`${STATE_TOPIC}|x`]), `layouts: the field the layout does not plot is removed (${await series()})`)
+      check((await winSel.inputValue()) === '10', 'layouts: the window follows the applied layout')
+      const from2 = fake.allFrames().length
+      await btn('Apply').click()
+      await settle(400)
+      check(fake.allFrames().slice(from2).filter((f) => f.type).length === 0, 'layouts: applying the same layout again sends nothing')
+      await pick.selectOption('Only wide')
+      await btn('Apply').click()
+      await settle()
+      check(JSON.stringify(subs()) === '[2]' && (await series()).length === 0 && (await page.locator('li[data-series]').count()) === 0, `layouts: a layout that shows only the other topic hides this one and its plot (${subs()})`)
+      check((await winSel.count()) === 0, 'layouts: with nothing plotted the plot shows no window control')
+      // a shared topic that the layout wants at another rate is resubscribed alone, and its plot keeps its points
+      {
+        const slow = mk('Slow', key, { shown: [{ topic: STATE_TOPIC, maxHz: 5 }], panels: [{ kind: 'plot', window: 10, fields: [{ topic: STATE_TOPIC, path: 'x', mode: 'raw', degrees: false }] }] })
+        await importFile('slow.json', T.layoutToJson(slow))
+        await page.waitForFunction(() => /Imported Slow/.test(document.body.innerText), null, { timeout: 5000 }).catch(() => {})
+        await pick.selectOption('Walk')
+        await btn('Apply').click()
+        await settle()
+        await rig.publish(10)
+        const heldA = await heldNow()
+        const from3 = fake.allFrames().length
+        await pick.selectOption('Slow')
+        await btn('Apply').click()
+        await settle()
+        const sent3 = fake.allFrames().slice(from3).filter((f) => f.type)
+        const chans = sent3.flatMap((f) => (f.type === 'subscribe' ? f.json.subscriptions.map((x) => x.channel) : []))
+        check(sent3.every((f) => f.type === 'subscribe' || f.type === 'unsubscribe') && chans.length === 1 && chans[0] === 1, `layouts: a topic shown at another rate is resubscribed, and no other (${sent3.map((f) => f.type)}, channels ${chans})`)
+        check(live().flatMap((c) => [...c.subs.values()]).some((x) => x.channel === 1 && x.maxHz === 5), 'layouts: the subscription now has the rate of the applied layout')
+        check(heldA > 0 && (await heldNow()) >= heldA, `layouts: the plot keeps its points through the new rate (${heldA} then ${await heldNow()})`)
+      }
+      check(fake.badFrames().length === 0, `layouts: the page sent only the five message types it may (${fake.badFrames().length} others)`)
+      check(wide.length === 2, 'layouts: (two topics in the fake)')
+    }
+
+    // g. a topic the bridge does not list shows as waiting, and resumes when it appears
+    {
+      const l = mk('Later', key, { shown: [{ topic: '/not/there/yet', maxHz: 5 }, { topic: STATE_TOPIC, maxHz: 50 }], panels: [] })
+      await importFile('later.json', T.layoutToJson(l))
+      await page.waitForFunction(() => /Imported Later/.test(document.body.innerText), null, { timeout: 5000 }).catch(() => {})
+      await btn('Apply').click()
+      await page.getByText('Waiting for a publisher').first().waitFor({ timeout: 5000 })
+      check(true, 'layouts: a topic the bridge does not list is kept as waiting')
+      const chan = { id: 9, topic: '/not/there/yet', type: 'check/State', schema: STATE_SCHEMA, rateHz: 20 }
+      fake.advertise([chan])
+      await settle(900)
+      check(subs().includes(9) && (await page.getByText('Waiting for a publisher').count()) === 0, `layouts: when the topic appears it is subscribed (${subs()})`)
+      check(live().flatMap((c) => [...c.subs.values()]).some((x) => x.channel === 9 && x.maxHz === 5), 'layouts: it is subscribed at the saved rate')
+    }
+
+    // h. the built-in choice is the G1 monitor, and the topic socket is closed
+    {
+      check(live().length === 1, `layouts: one topic socket is open before leaving (${live().length})`)
+      await pick.selectOption({ index: 0 })
+      await btn('Apply').click()
+      await page.waitForSelector('#topics', { state: 'detached', timeout: 10000 })
+      await settle(500)
+      check((await page.locator('button[data-action=topics]').count()) === 1, 'layouts: the built-in choice goes back to the G1 monitor')
+      check(live().length === 0, `layouts: no topic socket is left open (${live().length})`)
+      check(page.errors.length === 0, `layouts: no page errors (${page.errors[0] ?? ''})`)
+    }
+  } finally {
+    await page.close()
+  }
+
+  // i. a stored value that cannot be read is not overwritten
+  {
+    const r = await openInspecting(browser, url, 1440, 900, 'dark', { plot: ['x'], more: 5 })
+    try {
+      await r.page.evaluate((k) => localStorage.setItem(k, 'not json'), STORE)
+      await r.page.reload()
+      await r.page.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
+      await r.page.waitForSelector('table tbody tr', { timeout: 10000 })
+      await r.page.getByLabel('Layout name').fill('A')
+      await r.page.getByRole('button', { name: 'Save as…', exact: true }).click()
+      const m = await r.page.locator('section', { has: r.page.getByRole('heading', { name: /^Layouts for/ }) }).getByRole('status').innerText()
+      check(/could not be read/.test(m), `layouts: a stored value that cannot be read says so on a save (${m})`)
+      check((await r.page.evaluate((k) => localStorage.getItem(k), STORE)) === 'not json', 'layouts: and it is left as it was')
+      check(r.page.errors.length === 0, `layouts: unreadable store, no page errors (${r.page.errors[0] ?? ''})`)
+    } finally {
+      await r.page.close()
+    }
+  }
+
+  // j. nothing runs off the side
+  for (const [w, h] of [
+    [390, 844],
+    [768, 1024],
+    [1440, 900],
+  ]) {
+    const r = await openInspecting(browser, url, w, h, 'dark', { plot: ['x'], more: 5 })
+    try {
+      await r.page.getByLabel('Layout name').fill('A layout with a rather long name to see it wrap in the box')
+      await r.page.getByRole('button', { name: 'Save as…', exact: true }).click()
+      await sleep(200)
+      const s = await sideways(r.page)
+      check(!s.page && !s.main && !s.first, `layouts, ${w}x${h}: nothing runs off the side (${s.first})`)
+      const inside = await r.page.evaluate(() => {
+        const h2 = [...document.querySelectorAll('h2')].find((e) => /^Layouts for/.test(e.textContent ?? ''))
+        const sec = h2?.closest('section')
+        const b = sec?.getBoundingClientRect()
+        return !!b && b.left >= 0 && b.right <= innerWidth + 1 && [...sec.querySelectorAll('button,select,input')].every((e) => e.getBoundingClientRect().right <= innerWidth + 1)
+      })
+      check(inside, `layouts, ${w}x${h}: the menu and its controls are inside the window`)
+      check(r.page.errors.length === 0, `layouts, ${w}x${h}: no page errors (${r.page.errors[0] ?? ''})`)
+    } finally {
+      await r.page.close()
+    }
+  }
+}
+
+/**
  * check-a11y, section 7: axe on the start screen, the live list and the recording's list in all three themes at 320, 768 and 1600 px;
  * the keyboard walk on each (every stop named, on screen, uncovered and marked); and the topic-name box as a combobox.
  */
@@ -471,6 +753,14 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
     inspecting: async (w, h, theme) => {
       const rig = await openInspecting(browser, url, w, h, theme, { more: 20 })
       await rig.page.getByRole('button', { name: /^many, 40 items/ }).click()
+      return rig.page
+    },
+    // the layout menu with one layout saved, so Export and Delete are on
+    layouts: async (w, h, theme) => {
+      const rig = await openInspecting(browser, url, w, h, theme, { plot: ['x'], more: 5 })
+      await rig.page.getByLabel('Layout name').fill('Walk')
+      await rig.page.getByRole('button', { name: 'Save as…', exact: true }).click()
+      await rig.page.getByRole('status').filter({ hasText: 'Saved Walk' }).waitFor({ timeout: 5000 })
       return rig.page
     },
   }
@@ -495,7 +785,7 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       }
     }
   }
-  check(runs === 36, `axe ran ${runs} times on the start screen, the topic list and the inspector with its plot`)
+  check(runs === 45, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot and the layout menu`)
 
   // the keyboard: Tab from the top of the surface; each stop has a name, is on screen, is not covered and shows a focus mark
   for (const [kind, make] of Object.entries(KINDS)) {
@@ -519,6 +809,10 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       }
       if (kind === 'inspecting') {
         check(stops.some((s) => /Copy value of x/.test(s.what)) && stops.some((s) => /Export CSV|Pause/.test(s.what)), 'keyboard, inspecting: the copy buttons and the plot controls are reached')
+      }
+      if (kind === 'layouts') {
+        for (const name of ['Apply', 'Save as', 'Export', 'Import']) check(stops.some((s) => s.what.includes(name)), `keyboard, layouts: ${name} is reached`)
+        check(stops.some((s) => s.what.startsWith('select') && s.what.includes('G1 monitor (built in)')) && stops.some((s) => /Layout name/.test(s.what)), 'keyboard, layouts: the layout list and the name box are reached')
       }
       if (kind === 'live') {
         check(stops.some((s) => s.what.includes('#topic-entry')), 'keyboard, live: the topic-name box is reached')

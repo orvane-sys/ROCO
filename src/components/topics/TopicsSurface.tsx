@@ -4,6 +4,8 @@ import { TopicStore, type WorkerLike } from '../../topics/topicStore'
 import { bridgeSocketAllowed } from '../../topics/bridgeV2'
 import type { FieldEntry } from '../../topics/fieldIndex'
 import { MAX_FIELDS } from '../../topics/fieldRing'
+import { isAngleField, type SeriesOptions } from '../../topics/series'
+import { applyLayout, layoutFromState, type Layout } from '../../topics/layouts'
 import { HOSTED, telemetryService } from '../../services/telemetryStream'
 import { TopicList } from './TopicList'
 import { TopicEntry } from './TopicEntry'
@@ -11,6 +13,7 @@ import { FieldSearch } from './FieldSearch'
 import { McapOpen } from './McapOpen'
 import { Inspector } from './Inspector'
 import { TopicPlot } from './TopicPlot'
+import { LayoutMenu } from './LayoutMenu'
 import { useRecording } from './useRecording'
 
 interface TopicsSurfaceProps {
@@ -19,6 +22,9 @@ interface TopicsSurfaceProps {
   wsUrl: string
   /** A recording chosen on the start screen. */
   initialFile: File | null
+  /** The robot the layouts are kept for (the active profile's id), and its name. */
+  robotKey: string
+  robotLabel: string
   onBack: () => void
 }
 
@@ -32,7 +38,7 @@ const fmtSpan = (ns: bigint) => {
  * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens. It is a separate surface
  * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
  */
-export default function TopicsSurface({ sample, wsUrl, initialFile, onBack }: TopicsSurfaceProps) {
+export default function TopicsSurface({ sample, wsUrl, initialFile, robotKey, robotLabel, onBack }: TopicsSurfaceProps) {
   // one store (one second socket and one worker) per page address; the app keys this component by the address
   const store = useMemo(
     () =>
@@ -55,6 +61,9 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, onBack }: To
 
   const [picked, setPicked] = useState<string | null>(null)
   const [plotNote, setPlotNote] = useState('')
+  // the plot's window and how each field is drawn live here (not in the plot), so a saved layout can set them
+  const [windowS, setWindowS] = useState(10)
+  const [opts, setOpts] = useState<Record<string, SeriesOptions>>({})
   const names = useMemo(() => snap.channels.map((c) => c.topic), [snap.channels])
   const plotField = (topic: string, path: string) => {
     if (store.plot(topic, path)) setPlotNote('')
@@ -76,6 +85,20 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, onBack }: To
   // the topic the inspector shows: the one chosen last, while it is still shown; else the first shown
   const inspected = snap.shown.some((s) => s.topic === picked) ? picked : (snap.shown[0]?.topic ?? null)
   const plottedHere = useMemo(() => new Set(snap.plotted.filter((p) => p.topic === inspected).map((p) => p.path)), [snap.plotted, inspected])
+
+  const capture = (name: string): Layout => {
+    const now = store.liveState()
+    const first = now.shown.some((s) => s.topic === picked) ? picked : (now.shown[0]?.topic ?? null)
+    return layoutFromState({ ...now, windowS, opts, inspected: first }, robotKey, name, (path) => ({ mode: 'raw', degrees: isAngleField(path) }))
+  }
+  const applySaved = (layout: Layout): string => {
+    const r = applyLayout(store, layout)
+    if (r.windowS !== null) setWindowS(r.windowS)
+    setOpts(r.opts)
+    if (r.inspect) setPicked(r.inspect)
+    setPlotNote('')
+    return r.notPlotted > 0 ? `${r.notPlotted} fields could not be plotted.` : ''
+  }
 
   const live = recording === null
   let status: string
@@ -126,6 +149,7 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, onBack }: To
           )}
         </div>
 
+        {live && <LayoutMenu robotKey={robotKey} robotLabel={robotLabel} capture={capture} apply={applySaved} onBuiltIn={onBack} />}
         {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
         <FieldSearch channels={recording ? recording.channels : snap.channels} onPlot={live ? plot : undefined} onInspect={live ? inspect : undefined} />
         {live && plotNote && <p role="status" className="text-sm text-warn-ink">{plotNote}</p>}
@@ -144,7 +168,7 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, onBack }: To
           </label>
         )}
         {live && inspected && <Inspector topic={inspected} message={snap.latest.get(inspected)} plotted={plottedHere} onPlot={(path) => plotField(inspected, path)} />}
-        {live && snap.shown.length > 0 && <TopicPlot store={store} plotted={snap.plotted} />}
+        {live && snap.shown.length > 0 && <TopicPlot store={store} plotted={snap.plotted} windowS={windowS} onWindow={setWindowS} opts={opts} onOpts={setOpts} />}
         <TopicList
           channels={recording ? recording.channels : snap.channels}
           shown={recording ? [] : snap.shown}
