@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
+import { topicsLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
 const { check, finish } = tally()
@@ -1237,6 +1238,18 @@ try {
         check(early === 0, `${kind}: the page sent nothing before the bridge's first message (${early} sent)`)
         if (greeting.length) check(got.length === 0, `${kind}: the page sent nothing at all (${got.length} sent)`)
         else check(teleop > 0, `${kind}: the drive commands go out once its first robot frame has come (${teleop} sent)`)
+        // The topic workbench would unmount the drive panel without a stop, so a drive page does not offer it (header button and palette);
+        // a read-only session does.
+        const offered = greeting.length > 0
+        const headerButtons = await page.locator('button[data-action=topics]').count()
+        check(headerButtons === (offered ? 1 : 0), `${kind}: the header ${offered ? 'has' : 'has no'} Topics button (${headerButtons})`)
+        await page.keyboard.press('Control+k')
+        await page.waitForTimeout(200)
+        await page.keyboard.type('Topic workbench')
+        await page.waitForTimeout(200)
+        const paletteText = await page.getByRole('dialog').innerText()
+        check(/Nothing matches/.test(paletteText) === !offered && /On screen: Header: Topics/.test(paletteText) === offered, `${kind}: the palette ${offered ? 'lists' : 'does not list'} the topic workbench`)
+        await page.keyboard.press('Escape')
         check(errors.length === 0, `${kind}: no page errors (${errors[0] ?? ''})`)
       } finally {
         clearInterval(timer)
@@ -1317,6 +1330,11 @@ try {
       }
     }
   }
+
+  // 13. The topic workbench (scripts/lib-topics-ui.mjs): the start screen's four routes, the topic list from a recording and from a fake
+  // v2 bridge at a phone, a tablet and a desktop width, and the cold load: the sample page and the start screen fetch none of the
+  // workbench's code, and the sample opens no socket.
+  await topicsLayoutCases({ browser, url, check })
 } finally {
   await close()
 }

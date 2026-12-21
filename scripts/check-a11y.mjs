@@ -8,11 +8,14 @@
 //      its value said in words, and the keyboard reaches and moves the sliders
 //   6. the import dialog's GitHub card, shared link and error (GitHub answered by fakes): axe in all three themes at 320, 768 and
 //      1600 px, nothing off the side at 320 px, and the keyboard reaches each of its controls
+//   7. the topic workbench: axe on the start screen, the live topic list and a recording's list in all three themes at 320, 768 and
+//      1600 px, the keyboard walk on each, and the topic-name box as a combobox
 // It needs a screen reader for the rest; docs/screen-reader-test.md is the script for that.
 //
 //   npm run build && npm run check:a11y
 import { readFileSync } from 'node:fs'
 import { PAGE_READY_MS, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
+import { topicsA11yCases } from './lib-topics-ui.mjs'
 
 const axeSource = readFileSync(new URL('../node_modules/axe-core/axe.min.js', import.meta.url), 'utf8')
 const { url, browser, close } = await startBrowser('check-a11y')
@@ -343,6 +346,9 @@ try {
     }
     check(runs === 18, `axe ran on the GitHub card and its error ${runs} times`)
   }
+
+  // 7. The topic workbench (scripts/lib-topics-ui.mjs): axe, the keyboard walk and the topic-name combobox
+  await topicsA11yCases({ browser, url, check, axeSource, tags: TAGS, stopOf })
 } finally {
   await close()
 }

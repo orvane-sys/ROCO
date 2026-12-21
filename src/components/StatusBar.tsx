@@ -206,7 +206,7 @@ export function StatusBar({
             type="button"
             onClick={onOpenRobotSettings}
             className={cn(chip, TONE.neutral, 'cursor-pointer hover:border-line-hot')}
-            aria-label={`Robot: ${profile.name}, ${profile.joints.length} joints. Change in settings`}
+            aria-label={`Robot: ${profile.name} ${profile.joints.length} DOF. Change in settings`}
           >
             <Bot className="w-4 h-4 text-accent" aria-hidden="true" />
             <span className="font-semibold" aria-hidden="true">{profile.name}</span>

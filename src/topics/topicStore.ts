@@ -1,0 +1,337 @@
+// The workbench's page-side state for live topics: what the bridge lists, what is shown, the newest message of each shown topic, the
+// plotted fields' rings, and the notes. It owns one BridgeV2Source and one decoding worker and joins them, with a bound at the
+// seam: messages wait in PendingRecords (bounded) until the worker has taken the last ones, so nothing queues up while it is busy.
+// `subscribe` and `getSnapshot` are made for React's useSyncExternalStore; listeners are told at most 20 times a second.
+import type { TopicReply, TopicRequest } from '../workers/topicWorker'
+import { BridgeV2Source, type BridgeV2Options } from './bridgeV2.ts'
+import { FieldRings } from './fieldRing.ts'
+import type { LiveResult } from './liveDecoder.ts'
+import { PendingRecords } from './pending.ts'
+import type { SourceEvents, SourceRecord, SourceState } from './source.ts'
+import type { ChannelInfo } from './types.ts'
+import { G1_TICK_OFFSET, WIRE, type SubscriptionStats } from './wire.ts'
+
+/** The part of a Worker the store uses, so a check can stand in for it. */
+export interface WorkerLike {
+  postMessage(message: TopicRequest, transfer?: Transferable[]): void
+  onmessage: ((e: { data: TopicReply }) => void) | null
+  terminate(): void
+}
+
+export interface ShownTopic {
+  topic: string
+  maxHz: number
+  /** The bridge no longer lists it. The subscription is kept and resumes if the topic comes back. */
+  gone: boolean
+  rateHz?: number
+  forwarded: number
+  droppedByRate: number
+  oversize: number
+  /** Dropped on this page because the worker had not taken the earlier ones. */
+  droppedByPage: number
+  decodeErrors: number
+  /** Payload bytes received for it on this connection, and when (`performance.now()`) the last message came; the list turns these into bandwidth and age. */
+  bytes: number
+  lastMs: number | null
+}
+
+export interface LatestMessage {
+  receiveNs: bigint
+  value: unknown
+}
+
+/** A plotted field: its topic and path. The points are in `rings` under the key `topic|path`. */
+export interface PlotRef {
+  topic: string
+  path: string
+  key: string
+}
+
+export interface TopicSnapshot {
+  version: number
+  state: SourceState
+  stateNote: string | undefined
+  /** Sorted by topic name. */
+  channels: ChannelInfo[]
+  shown: ShownTopic[]
+  /** The plotted fields, oldest first. */
+  plotted: PlotRef[]
+  latest: ReadonlyMap<string, LatestMessage>
+  /** The newest few notes, oldest first. */
+  notes: string[]
+  /** The bridge sent its G1 frame on this socket (subscription id 0), and this is the tick of the first one. Null until then. */
+  g1: { tick: number } | null
+}
+
+export const NOTIFY_EVERY_MS = 50
+const MAX_NOTES = 8
+
+export interface TopicStoreOptions {
+  bridge: Omit<BridgeV2Options, 'events'>
+  makeWorker: () => WorkerLike
+}
+
+export class TopicStore {
+  /** The plotted fields' points. Read by the plot; written here as results come back. */
+  readonly rings = new FieldRings()
+  readonly pending = new PendingRecords()
+  private source: BridgeV2Source
+  private worker: WorkerLike | null = null
+  private makeWorker: () => WorkerLike
+  private listeners = new Set<() => void>()
+  private timer: ReturnType<typeof setTimeout> | null = null
+  private snapshot: TopicSnapshot
+  private state: SourceState = 'idle'
+  private stateNote: string | undefined
+  private channels: ChannelInfo[] = []
+  private shown = new Map<string, number>()
+  private plotted = new Map<string, Set<string>>()
+  private latest = new Map<string, LatestMessage>()
+  private stats = new Map<string, SubscriptionStats>()
+  private rates = new Map<number, number>()
+  private errorCount = new Map<string, number>()
+  private traffic = new Map<string, { bytes: number; atMs: number }>()
+  private notes: string[] = []
+  private g1: { tick: number } | null = null
+  private version = 0
+  private inFlight = false
+  /** Messages handed to the worker, for the checks. */
+  handed = 0
+
+  constructor(o: TopicStoreOptions) {
+    this.makeWorker = o.makeWorker
+    const events: SourceEvents = {
+      state: (s, note) => {
+        this.state = s
+        this.stateNote = note
+        if (s === 'idle' || s === 'unsupported' || s === 'reconnecting') {
+          this.stats.clear()
+          this.traffic.clear()
+          this.pending.clear()
+          this.g1 = null
+        }
+        this.changed()
+      },
+      channels: (list) => {
+        this.channels = [...list].sort((a, b) => (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
+        this.rates = new Map(list.flatMap((c) => (c.rateHz === undefined ? [] : [[c.id, c.rateHz] as [number, number]])))
+        this.syncWorker()
+        this.changed()
+      },
+      g1Frame: (frame) => {
+        this.g1 = { tick: new DataView(frame.buffer, frame.byteOffset, frame.byteLength).getUint32(G1_TICK_OFFSET, true) }
+        this.changed()
+      },
+      records: (records) => this.onRecords(records),
+      stats: (rates, subs) => {
+        this.rates = new Map(rates)
+        this.stats.clear()
+        for (const s of subs.values()) this.stats.set(s.topic, s)
+        this.changed()
+      },
+      note: (text) => this.note(text),
+    }
+    this.source = new BridgeV2Source({ ...o.bridge, events })
+    this.snapshot = this.build()
+  }
+
+  // --- React ------------------------------------------------------------------------------------------------------------------
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  getSnapshot = (): TopicSnapshot => this.snapshot
+
+  /** Tells the listeners, at most once per NOTIFY_EVERY_MS, with a new snapshot (so React sees a new object only when there is news). */
+  private changed(): void {
+    if (this.timer !== null) return
+    this.timer = setTimeout(() => {
+      this.timer = null
+      this.snapshot = this.build()
+      for (const l of [...this.listeners]) l()
+    }, NOTIFY_EVERY_MS)
+  }
+
+  private build(): TopicSnapshot {
+    const idOf = new Map(this.channels.map((c) => [c.topic, c.id]))
+    const shown: ShownTopic[] = []
+    for (const [topic, maxHz] of this.shown) {
+      const id = idOf.get(topic)
+      const s = this.stats.get(topic)
+      const sub = this.source.subscriptions().find((x) => x.topic === topic)
+      shown.push({
+        topic,
+        maxHz,
+        gone: id === undefined,
+        rateHz: id === undefined ? undefined : this.rates.get(id),
+        forwarded: s?.forwarded ?? 0,
+        droppedByRate: s?.droppedByRate ?? 0,
+        oversize: s?.oversize ?? 0,
+        droppedByPage: sub ? (this.pending.droppedByPage.get(sub.id) ?? 0) : 0,
+        decodeErrors: this.errorCount.get(topic) ?? 0,
+        bytes: this.traffic.get(topic)?.bytes ?? 0,
+        lastMs: this.traffic.get(topic)?.atMs ?? null,
+      })
+    }
+    return {
+      version: ++this.version,
+      state: this.state,
+      stateNote: this.stateNote,
+      channels: this.channels,
+      shown,
+      plotted: [...this.plotted].flatMap(([topic, paths]) => [...paths].map((path) => ({ topic, path, key: `${topic}|${path}` }))),
+      latest: new Map(this.latest),
+      notes: [...this.notes],
+      g1: this.g1,
+    }
+  }
+
+  private note(text: string): void {
+    if (this.notes[this.notes.length - 1] === text) return
+    this.notes.push(text)
+    if (this.notes.length > MAX_NOTES) this.notes.shift()
+    this.changed()
+  }
+
+  // --- life -------------------------------------------------------------------------------------------------------------------
+
+  open(): void {
+    if (!this.worker) {
+      const w = this.makeWorker()
+      w.onmessage = (e) => this.onReply(e.data)
+      this.worker = w
+      this.syncWorker()
+    }
+    this.source.open()
+  }
+
+  close(): void {
+    this.source.close()
+    this.worker?.terminate()
+    this.worker = null
+    this.inFlight = false
+    this.pending.clear()
+    this.changed()
+  }
+
+  /** Stops the timer too, for a page that is being torn down. */
+  dispose(): void {
+    this.close()
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.timer = null
+    this.listeners.clear()
+  }
+
+  // --- what is shown ----------------------------------------------------------------------------------------------------------
+
+  show(topic: string, maxHz: number = WIRE.defaultHz): void {
+    this.shown.set(topic, maxHz)
+    this.source.want(topic, maxHz)
+    this.syncWorker()
+    this.changed()
+  }
+
+  hide(topic: string): void {
+    this.shown.delete(topic)
+    this.latest.delete(topic)
+    this.errorCount.delete(topic)
+    this.traffic.delete(topic)
+    const sub = this.source.subscriptions().find((x) => x.topic === topic)
+    this.source.unwant(topic)
+    if (sub) this.pending.forget(sub.id)
+    const paths = this.plotted.get(topic)
+    for (const path of paths ?? []) this.rings.remove(`${topic}|${path}`)
+    this.plotted.delete(topic)
+    // the worker keeps decoding a plot until it is told it has none
+    const id = this.channels.find((c) => c.topic === topic)?.id
+    if (paths?.size && id !== undefined) this.worker?.postMessage({ type: 'live-plot', channelId: id, fields: [] })
+    this.syncWorker()
+    this.changed()
+  }
+
+  /** Plots a field of a shown topic. Returns false when 64 fields are plotted already. */
+  plot(topic: string, path: string): boolean {
+    if (!this.rings.get(`${topic}|${path}`)) return false
+    let set = this.plotted.get(topic)
+    if (!set) this.plotted.set(topic, (set = new Set()))
+    set.add(path)
+    if (!this.shown.has(topic)) this.show(topic)
+    else this.syncWorker()
+    this.changed()
+    return true
+  }
+
+  unplot(topic: string, path: string): void {
+    this.plotted.get(topic)?.delete(path)
+    this.rings.remove(`${topic}|${path}`)
+    this.syncWorker()
+    this.changed()
+  }
+
+  /** Tells the worker the topic list, what is inspected and what is plotted. Cheap, and sent whenever any of them changes. */
+  private syncWorker(): void {
+    const w = this.worker
+    if (!w) return
+    const idOf = new Map(this.channels.map((c) => [c.topic, c.id]))
+    w.postMessage({ type: 'live-channels', channels: this.channels })
+    w.postMessage({ type: 'live-inspect', ids: [...this.shown.keys()].flatMap((t) => (idOf.has(t) ? [idOf.get(t) as number] : [])) })
+    for (const [topic, paths] of this.plotted) {
+      const id = idOf.get(topic)
+      if (id !== undefined) w.postMessage({ type: 'live-plot', channelId: id, fields: [...paths].map((path) => ({ key: `${topic}|${path}`, path })) })
+    }
+  }
+
+  // --- messages ---------------------------------------------------------------------------------------------------------------
+
+  private onRecords(records: SourceRecord[]): void {
+    const topicOf = new Map(this.channels.map((c) => [c.id, c.topic]))
+    const atMs = performance.now()
+    for (const r of records) {
+      this.pending.put(r)
+      const topic = topicOf.get(r.channelId)
+      if (topic) this.traffic.set(topic, { bytes: (this.traffic.get(topic)?.bytes ?? 0) + r.payload.length, atMs })
+    }
+    this.pump()
+  }
+
+  /** Hands the waiting messages to the worker when it is free. One batch is in the worker at a time. */
+  private pump(): void {
+    if (this.inFlight || !this.worker || this.pending.size === 0) return
+    const taken = this.pending.take()
+    const records = taken.map((r) => ({ channelId: r.channelId, receiveNs: r.receiveNs, data: r.payload }))
+    this.inFlight = true
+    this.handed += records.length
+    this.worker.postMessage({ type: 'live-records', records }, records.map((r) => r.data.buffer as ArrayBuffer))
+  }
+
+  private onReply(reply: TopicReply): void {
+    if (reply.type === 'live-ack') {
+      this.inFlight = false
+      this.pump()
+    } else if (reply.type === 'live-result') {
+      this.onResult(reply.result)
+    }
+  }
+
+  private onResult(result: LiveResult): void {
+    const topicOf = new Map(this.channels.map((c) => [c.id, c.topic]))
+    for (const l of result.latest) {
+      const topic = topicOf.get(l.channelId)
+      if (topic && this.shown.has(topic)) this.latest.set(topic, { receiveNs: l.receiveNs, value: l.value })
+    }
+    for (const p of result.points) {
+      const ring = this.rings.peek(p.key) // only a field that is plotted now: a result for a removed one is dropped
+      if (!ring) continue
+      for (let i = 0; i < p.t.length; i++) ring.push(p.t[i], p.v[i])
+    }
+    for (const e of result.errors) {
+      const topic = topicOf.get(e.channelId)
+      if (!topic) continue
+      this.errorCount.set(topic, (this.errorCount.get(topic) ?? 0) + e.count)
+      this.note(`${topic}: ${e.message}`)
+    }
+    this.changed()
+  }
+}

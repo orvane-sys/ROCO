@@ -1,0 +1,158 @@
+import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { ArrowLeft, Layers, X } from 'lucide-react'
+import { TopicStore, type WorkerLike } from '../../topics/topicStore'
+import { bridgeSocketAllowed } from '../../topics/bridgeV2'
+import type { FieldEntry } from '../../topics/fieldIndex'
+import { MAX_FIELDS } from '../../topics/fieldRing'
+import { HOSTED, telemetryService } from '../../services/telemetryStream'
+import { TopicList } from './TopicList'
+import { TopicEntry } from './TopicEntry'
+import { FieldSearch } from './FieldSearch'
+import { McapOpen } from './McapOpen'
+import { Inspector } from './Inspector'
+import { TopicPlot } from './TopicPlot'
+import { useRecording } from './useRecording'
+
+interface TopicsSurfaceProps {
+  /** The sample recording plays in place of a bridge: no socket is opened then. */
+  sample: boolean
+  wsUrl: string
+  /** A recording chosen on the start screen. */
+  initialFile: File | null
+  onBack: () => void
+}
+
+const fmtBytes = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1024).toFixed(0)} kB`)
+const fmtSpan = (ns: bigint) => {
+  const s = Number(ns) / 1e9
+  return s >= 3600 ? `${(s / 3600).toFixed(1)} h` : s >= 60 ? `${(s / 60).toFixed(1)} min` : `${s.toFixed(1)} s`
+}
+
+/**
+ * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens. It is a separate surface
+ * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
+ */
+export default function TopicsSurface({ sample, wsUrl, initialFile, onBack }: TopicsSurfaceProps) {
+  // one store (one second socket and one worker) per page address; the app keys this component by the address
+  const store = useMemo(
+    () =>
+      new TopicStore({
+        bridge: { url: wsUrl, allowed: () => bridgeSocketAllowed({ search: location.search, hosted: HOSTED, sampleNow: telemetryService.isSample() }) },
+        makeWorker: () => new Worker(new URL('../../workers/topicWorker.ts', import.meta.url), { type: 'module' }) as unknown as WorkerLike,
+      }),
+    [wsUrl]
+  )
+  const snap = useSyncExternalStore(store.subscribe, store.getSnapshot)
+  const rec = useRecording(initialFile)
+  const recording = rec.state.phase === 'open' ? rec.state.recording : null
+
+  // while the sample plays there is no bridge: no socket. When the sample ends (Settings, Reconnect) the socket opens by itself.
+  useEffect(() => {
+    if (sample) store.close()
+    else store.open()
+  }, [store, sample])
+  useEffect(() => () => store.dispose(), [store])
+
+  const [picked, setPicked] = useState<string | null>(null)
+  const [plotNote, setPlotNote] = useState('')
+  const names = useMemo(() => snap.channels.map((c) => c.topic), [snap.channels])
+  const plotField = (topic: string, path: string) => {
+    if (store.plot(topic, path)) setPlotNote('')
+    else setPlotNote(`${MAX_FIELDS} fields are plotted already. Remove one to plot another.`)
+  }
+  const plot = (e: FieldEntry) => {
+    store.show(e.topic)
+    if (!e.dynamic) plotField(e.topic, e.path)
+    setPicked(e.topic)
+  }
+  const showTopic = (topic: string) => {
+    store.show(topic)
+    setPicked(topic)
+  }
+  const inspect = (e: FieldEntry) => {
+    store.show(e.topic)
+    setPicked(e.topic)
+  }
+  // the topic the inspector shows: the one chosen last, while it is still shown; else the first shown
+  const inspected = snap.shown.some((s) => s.topic === picked) ? picked : (snap.shown[0]?.topic ?? null)
+  const plottedHere = useMemo(() => new Set(snap.plotted.filter((p) => p.topic === inspected).map((p) => p.path)), [snap.plotted, inspected])
+
+  const live = recording === null
+  let status: string
+  if (recording) status = `${recording.name}: ${recording.channels.length} topics, ${recording.messageCount.toString()} messages over ${fmtSpan(recording.endNs - recording.startNs)} (${fmtBytes(recording.size)}).`
+  else if (rec.state.phase === 'opening') status = `Reading ${rec.state.name}… ${Math.round(rec.state.fraction * 100)} %`
+  else if (rec.state.phase === 'failed') status = `${rec.state.name} could not be opened. ${rec.state.message}`
+  else if (sample) status = 'The sample recording is playing, so there is no bridge to ask for topics. Open a recording here, or leave the sample (Settings, Reconnect) to list a bridge\'s topics.'
+  else if (snap.state === 'unsupported') status = snap.stateNote ?? 'This bridge does not list topics: it does not speak protocol 2.'
+  else if (snap.state === 'reconnecting') status = `The bridge went away; trying again. ${snap.stateNote ?? ''}`.trim()
+  else if (snap.state === 'ready') status = `Connected to ${wsUrl}. ${snap.channels.length} topics listed.`
+  else status = `Connecting to ${wsUrl}…`
+
+  return (
+    <main id="topics" tabIndex={-1} className="flex-1 min-h-0 overflow-y-auto p-4 outline-none">
+      <div className="mx-auto max-w-5xl flex flex-col gap-4 py-2">
+        <div className="flex flex-wrap items-center gap-3">
+          <Layers className="w-6 h-6 text-accent" aria-hidden="true" />
+          <h1 className="text-xl font-semibold text-ink">Topic workbench</h1>
+          <button
+            type="button"
+            onClick={onBack}
+            className="ml-auto inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
+          >
+            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+            G1 monitor
+          </button>
+        </div>
+
+        <div className="rounded-xl border border-line bg-surface/80 p-3 flex flex-col gap-2">
+          <p role="status" className="text-sm text-ink-soft">{status}</p>
+          {rec.state.phase === 'opening' && <progress aria-label="Reading the recording" value={rec.state.fraction} max={1} className="w-full max-w-sm h-2" />}
+          {recording?.warning && <p role="status" className="text-sm text-warn-ink">{recording.warning}</p>}
+          <div className="flex flex-wrap items-center gap-2">
+            <McapOpen onFile={rec.open} label={recording ? 'Open another recording' : 'Open a recording'} />
+            {recording && (
+              <button type="button" onClick={rec.close} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
+                <X className="w-4 h-4" aria-hidden="true" />
+                Close the recording
+              </button>
+            )}
+          </div>
+          {live && snap.notes.length > 0 && (
+            <ul aria-label="Notes from the bridge" className="text-xs text-ink-muted list-disc pl-5">
+              {snap.notes.map((n, i) => (
+                <li key={`${i}-${n}`}>{n}</li>
+              ))}
+            </ul>
+          )}
+        </div>
+
+        {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
+        <FieldSearch channels={recording ? recording.channels : snap.channels} onPlot={live ? plot : undefined} onInspect={live ? inspect : undefined} />
+        {live && plotNote && <p role="status" className="text-sm text-warn-ink">{plotNote}</p>}
+        {live && snap.shown.length > 1 && (
+          <label className="flex flex-wrap items-center gap-2 text-sm text-ink-soft">
+            Inspect topic
+            <select
+              value={inspected ?? ''}
+              onChange={(ev) => setPicked(ev.target.value)}
+              className="rounded-md border border-line-bold bg-raised px-2 min-h-9 text-sm text-ink font-mono max-w-full"
+            >
+              {snap.shown.map((s) => (
+                <option key={s.topic} value={s.topic}>{s.topic}</option>
+              ))}
+            </select>
+          </label>
+        )}
+        {live && inspected && <Inspector topic={inspected} message={snap.latest.get(inspected)} plotted={plottedHere} onPlot={(path) => plotField(inspected, path)} />}
+        {live && snap.shown.length > 0 && <TopicPlot store={store} plotted={snap.plotted} />}
+        <TopicList
+          channels={recording ? recording.channels : snap.channels}
+          shown={recording ? [] : snap.shown}
+          live={live}
+          onShow={showTopic}
+          onHide={(t) => store.hide(t)}
+        />
+      </div>
+    </main>
+  )
+}

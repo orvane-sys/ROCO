@@ -15,9 +15,9 @@ export const PAGE_READY_MS = 60000
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.gz': 'application/gzip' }
 
-/** Serves dist/ on a free local port and starts Chrome. Exits with a message when there is no dist/ or no browser. */
-export async function startBrowser(name) {
-  const dist = fileURLToPath(new URL('../dist/', import.meta.url))
+/** Serves dist/ (or `distDir`, a folder with a trailing slash) on a free local port and starts Chrome. Exits with a message when there is no build or no browser. */
+export async function startBrowser(name, distDir) {
+  const dist = distDir ?? fileURLToPath(new URL('../dist/', import.meta.url))
   if (!existsSync(join(dist, 'index.html'))) {
     console.error(`${name}: no dist/, run npm run build first`)
     process.exit(1)

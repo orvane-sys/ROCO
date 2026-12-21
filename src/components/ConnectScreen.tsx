@@ -4,6 +4,7 @@ import type { MonitorState } from '../types/monitor'
 import { HOSTED } from '../services/telemetryStream'
 import { ConnectionChecks } from './ConnectionChecks'
 import { connectionChecks } from '../utils/connectionChecks'
+import { StartScreen } from './StartScreen'
 
 interface ConnectScreenProps {
   monitor: MonitorState
@@ -13,6 +14,9 @@ interface ConnectScreenProps {
   /** Waiting for the sample recording, not for a bridge. */
   sample: boolean
   onPlaySample: () => void
+  onOpenImport: () => void
+  onOpenRecording: (file: File) => void
+  onOpenWorkbench: () => void
 }
 
 const CASES: { title: string; note: string; command: string; bridgeOnly: string }[] = [
@@ -49,7 +53,7 @@ function CommandRow({ command }: { command: string }) {
   }
   return (
     <div className="flex items-stretch gap-2">
-      <code className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap rounded-md border border-line-strong bg-sunken px-3 py-2 text-sm text-ink">
+      <code tabIndex={0} aria-label={`Command: ${command}`} className="flex-1 min-w-0 overflow-x-auto whitespace-nowrap rounded-md border border-line-strong bg-sunken px-3 py-2 text-sm text-ink">
         {command}
       </code>
       <button
@@ -65,7 +69,7 @@ function CommandRow({ command }: { command: string }) {
 }
 
 /** Shown while no bridge answers. It never shows made-up robot data in its place. */
-export function ConnectScreen({ monitor, wsUrl, connecting, sample, onRetry, onPlaySample }: ConnectScreenProps) {
+export function ConnectScreen({ monitor, wsUrl, connecting, sample, onRetry, onPlaySample, onOpenImport, onOpenRecording, onOpenWorkbench }: ConnectScreenProps) {
   return (
     <main id="monitor" tabIndex={-1} className="flex-1 min-h-0 overflow-y-auto p-4 outline-none">
       <div className="mx-auto max-w-3xl flex flex-col gap-5 py-6">
@@ -99,12 +103,15 @@ export function ConnectScreen({ monitor, wsUrl, connecting, sample, onRetry, onP
           </p>
         )}
 
+        <StartScreen onOpenImport={onOpenImport} onOpenRecording={onOpenRecording} onOpenWorkbench={onOpenWorkbench} />
+
         {!sample && <ConnectionChecks checks={connectionChecks(monitor, wsUrl)} heading="Checks, in order" />}
 
-        <ul className="flex flex-col gap-4">
+        <h2 id="unitree-heading" tabIndex={-1} className="text-base font-semibold text-ink outline-none">A Unitree robot: three ways to start</h2>
+        <ul aria-labelledby="unitree-heading" className="flex flex-col gap-4">
           {CASES.map((c) => (
             <li key={c.title} className="rounded-xl border border-line bg-surface/80 p-3 flex flex-col gap-2">
-              <h2 className="text-base font-semibold text-ink">{c.title}</h2>
+              <h3 className="text-base font-semibold text-ink">{c.title}</h3>
               <p className="text-sm text-ink-soft">{c.note}</p>
               <CommandRow command={c.command} />
               <details className="text-xs text-ink-soft">
