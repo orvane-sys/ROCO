@@ -49,6 +49,14 @@ export interface PlotRef {
   key: string
 }
 
+/** The newest joints of the topic that moves the 3D model. `names` stays the same array while the names do. */
+export interface TopicJoints {
+  topic: string
+  receiveNs: bigint
+  names: readonly string[]
+  positions: Float64Array
+}
+
 export interface TopicSnapshot {
   version: number
   state: SourceState
@@ -59,6 +67,9 @@ export interface TopicSnapshot {
   /** The plotted fields, oldest first. */
   plotted: PlotRef[]
   latest: ReadonlyMap<string, LatestMessage>
+  /** The topic chosen to move the 3D model, and its joints once a message came. */
+  jointTopic: string | null
+  joints: TopicJoints | null
   /** The newest few notes, oldest first. */
   notes: string[]
   /** The bridge sent its G1 frame on this socket (subscription id 0), and this is the tick of the first one. Null until then. */
@@ -89,6 +100,8 @@ export class TopicStore {
   private shown = new Map<string, number>()
   private plotted = new Map<string, Set<string>>()
   private latest = new Map<string, LatestMessage>()
+  private jointTopic: string | null = null
+  private joints: TopicJoints | null = null
   /** The channel each shown topic had when it was last listed. Kept through the empty list a reconnect sends, so a type that changed meanwhile is still seen. */
   private known = new Map<string, ChannelInfo>()
   private stats = new Map<string, SubscriptionStats>()
@@ -121,6 +134,8 @@ export class TopicStore {
       channels: (list) => {
         this.channels = [...list].sort((a, b) => (a.topic < b.topic ? -1 : a.topic > b.topic ? 1 : 0))
         this.checkTypes(list)
+        // also when a connection ends: the source then sends an empty list
+        if (!list.some((c) => c.topic === this.jointTopic)) this.joints = null
         this.rates = new Map(list.flatMap((c) => (c.rateHz === undefined ? [] : [[c.id, c.rateHz] as [number, number]])))
         this.syncWorker()
         this.changed()
@@ -151,22 +166,26 @@ export class TopicStore {
 
   getSnapshot = (): TopicSnapshot => this.snapshot
 
-  /** What is shown and plotted right now. The snapshot can be up to NOTIFY_EVERY_MS old; applying a layout must not work from that. */
-  liveState(): { shown: { topic: string; maxHz: number }[]; plotted: { topic: string; path: string }[] } {
+  /** What is shown, plotted and moving the model right now. The snapshot can be up to NOTIFY_EVERY_MS old; applying a layout must not work from that. */
+  liveState(): { shown: { topic: string; maxHz: number }[]; plotted: { topic: string; path: string }[]; jointTopic: string | null } {
     return {
       shown: [...this.shown].map(([topic, maxHz]) => ({ topic, maxHz })),
       plotted: [...this.plotted].flatMap(([topic, paths]) => [...paths].map((path) => ({ topic, path }))),
+      jointTopic: this.jointTopic,
     }
   }
 
   /** Tells the listeners, at most once per NOTIFY_EVERY_MS, with a new snapshot (so React sees a new object only when there is news). */
   private changed(): void {
     if (this.timer !== null) return
-    this.timer = setTimeout(() => {
-      this.timer = null
-      this.snapshot = this.build()
-      for (const l of [...this.listeners]) l()
-    }, NOTIFY_EVERY_MS)
+    this.timer = setTimeout(() => this.tell(), NOTIFY_EVERY_MS)
+  }
+
+  private tell(): void {
+    if (this.timer !== null) clearTimeout(this.timer)
+    this.timer = null
+    this.snapshot = this.build()
+    for (const l of [...this.listeners]) l()
   }
 
   private build(): TopicSnapshot {
@@ -198,6 +217,8 @@ export class TopicStore {
       shown,
       plotted: [...this.plotted].flatMap(([topic, paths]) => [...paths].map((path) => ({ topic, path, key: `${topic}|${path}` }))),
       latest: new Map(this.latest),
+      jointTopic: this.jointTopic,
+      joints: this.joints,
       notes: [...this.notes],
       g1: this.g1,
     }
@@ -223,6 +244,7 @@ export class TopicStore {
         this.worker = null
         this.inFlight = false
         this.pending.clear()
+        this.joints = null
         this.note('The topic decoder stopped; reload the page to restart it.')
       }
       this.worker = w
@@ -265,6 +287,10 @@ export class TopicStore {
     this.latest.delete(topic)
     this.errorCount.delete(topic)
     this.traffic.delete(topic)
+    if (topic === this.jointTopic) {
+      this.jointTopic = null
+      this.joints = null
+    }
     const sub = this.source.subscriptions().find((x) => x.topic === topic)
     this.source.unwant(topic)
     if (sub) this.pending.forget(sub.id)
@@ -297,6 +323,19 @@ export class TopicStore {
     this.changed()
   }
 
+  /**
+   * The topic whose joints move the 3D model (it is shown if it was not), or null for none. The listeners are told at once: the choice
+   * is a control on the page, which must not show the old value until the next round.
+   */
+  mapJoints(topic: string | null): void {
+    if (topic === this.jointTopic) return
+    this.jointTopic = topic
+    this.joints = null
+    if (topic !== null && !this.shown.has(topic)) this.show(topic)
+    else this.syncWorker()
+    this.tell()
+  }
+
   /** A shown topic that now has another type or schema: its newest value and its plots belong to the old one, so they go. */
   private checkTypes(list: ChannelInfo[]): void {
     for (const c of list) {
@@ -305,6 +344,7 @@ export class TopicStore {
       this.known.set(c.topic, c)
       if (!old || (old.type === c.type && old.schema === c.schema && old.schemaEncoding === c.schemaEncoding && old.encoding === c.encoding)) continue
       this.latest.delete(c.topic)
+      if (c.topic === this.jointTopic) this.joints = null
       this.errorCount.delete(c.topic)
       const paths = this.plotted.get(c.topic)
       for (const path of paths ?? []) this.rings.remove(`${c.topic}|${path}`)
@@ -315,7 +355,7 @@ export class TopicStore {
     }
   }
 
-  /** Tells the worker the topic list, what is inspected and what is plotted. Cheap, and sent whenever any of them changes. */
+  /** Tells the worker the topic list, what is inspected, what is plotted and what moves the model. Cheap, and sent whenever any of them changes. */
   private syncWorker(): void {
     const w = this.worker
     if (!w) return
@@ -326,6 +366,7 @@ export class TopicStore {
       const id = idOf.get(topic)
       if (id !== undefined) w.postMessage({ type: 'live-plot', channelId: id, fields: [...paths].map((path) => ({ key: `${topic}|${path}`, path })) })
     }
+    w.postMessage({ type: 'live-joints', channelId: this.jointTopic === null ? null : (idOf.get(this.jointTopic) ?? null) })
   }
 
   // --- messages ---------------------------------------------------------------------------------------------------------------
@@ -367,6 +408,12 @@ export class TopicStore {
     for (const l of result.latest) {
       const topic = topicOf.get(l.channelId)
       if (topic && this.shown.has(topic)) this.latest.set(topic, { receiveNs: l.receiveNs, value: l.value })
+    }
+    const j = result.joints
+    if (j && this.jointTopic !== null && topicOf.get(j.channelId) === this.jointTopic) {
+      const old = this.joints?.names
+      const names = old && old.length === j.names.length && old.every((n, i) => n === j.names[i]) ? old : j.names
+      this.joints = { topic: this.jointTopic, receiveNs: j.receiveNs, names, positions: j.positions }
     }
     for (const p of result.points) {
       const ring = this.rings.peek(p.key) // only a field that is plotted now: a result for a removed one is dropped

@@ -29,6 +29,7 @@ import { collectDroppedFiles } from '../utils/droppedFiles'
 import { configureMultiFormatMeshLoader } from '../utils/meshLoaders'
 import { getImportedAssetResolver } from '../utils/importedAssets'
 import { freeViewJoints, getPose, posableJoints, startPose, stopPose, subscribePose, unposableJoints, unposableNote, type PoseJoint } from '../utils/manualPose'
+import { applyPose, getTopicPose, newPoseState, subscribeTopicPose, topicPoseNote } from '../topics/topicPose'
 import { acceptUnitsFix, acceptedUnitsFix, applyUnitsFix, checkUnits, type UnitsFix, type UnitsOffer } from '../utils/unitsCheck'
 
 const PosePanel = lazy(() => import('./PosePanel').then((m) => ({ default: m.PosePanel })))
@@ -146,6 +147,8 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
   // the revolute and sliding joints left out of posing for their range, named so the page says why they have no slider
   const [unposable, setUnposable] = useState<string[]>([])
   const posing = useSyncExternalStore(subscribePose, () => getPose() !== null)
+  // says which topic holds this robot's joints (the topic workbench sets it), and whether it still sends; '' when none does
+  const topicNote = useSyncExternalStore(subscribeTopicPose, () => topicPoseNote(profile.id))
   const [poseNote, setPoseNote] = useState('')
   // A new scene run (another robot, Retry or a restored context, the view switched on or off) starts with no robot: nothing to
   // pose, the loader shown, no units offer. Reset here during render, not in the scene effect, so no frame shows the old robot's state.
@@ -538,9 +541,8 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
     let snapNext = false
     let lastHudUpdateTime = 0
     let lastDrawTime = 0
-    // posing by hand: the pose last applied, and the angles from before posing (put back when it stops with no data to return to)
-    let appliedPoseVersion = -1
-    let posedFrom: Map<string, number> | null = null
+    // posing by hand or by a topic: the pose last applied, and the angles from before it (put back when it stops with no data to return to)
+    const poseState = newPoseState()
 
     // Nothing is drawn while the view is scrolled out of sight, behind another workspace, or in a hidden tab.
     let onScreen = true
@@ -576,31 +578,14 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
             }
           : livePose
 
-      // Posed by hand: the view holds still and shows the posed joints, applied only when they change.
+      // Posed by hand or by a topic: the view holds still and shows those joints, applied only when they change. The hand wins.
       const held = getPose()
       const mp = held?.profileId === profile.id ? held : null
-      if (mp && robot && robotFinalized) {
-        if (mp.version !== appliedPoseVersion) {
-          appliedPoseVersion = mp.version
-          const rb = robot
-          if (!posedFrom) posedFrom = new Map(mp.joints.map((j) => [j.name, rb.joints[j.name]?.jointValue[0] ?? 0]))
-          mp.values.forEach((v, name) => {
-            rb.joints[name]?.setJointValue(v)
-            smoothedJoints.set(name, v) // so the data path eases back from the pose when posing stops
-          })
-        }
-      } else if (posedFrom) {
-        const rb = robot
-        if (!snapshot && rb) {
-          posedFrom.forEach((v, name) => {
-            rb.joints[name]?.setJointValue(v)
-            smoothedJoints.set(name, v)
-          })
-        }
-        posedFrom = null
-      }
+      const fromTopic = getTopicPose()
+      const tp = fromTopic?.profileId === profile.id ? fromTopic : null
+      if (robot && robotFinalized) applyPose(poseState, robot, mp, tp, snapshot !== null, smoothedJoints)
 
-      if (!mp && snapshot && pose && robot && robotFinalized) {
+      if (!mp && !tp && snapshot && pose && robot && robotFinalized) {
         // 1. Joint articulation
         const defs = cs ? telemetryService.getActiveRobotProfile().joints : null
         const rb = robot
@@ -932,8 +917,10 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
   const posAria = positionText(monitorNow, hudPose, 1).recorded
     ? `at x ${positionText(monitorNow, hudPose, 1).x} metres, y ${positionText(monitorNow, hudPose, 1).y} metres`
     : 'position not recorded'
+  // while a topic moves the joints, the state of the G1 feed says nothing about what is shown
+  const byTopic = topicNote !== '' && !posing
   const statusLabel =
-    replayBadge(monitorNow) ??
+    (byTopic ? 'Topic' : replayBadge(monitorNow)) ??
     (status === 'LIVE'
       ? 'Live'
       : status === 'SAFETY_HALT'
@@ -986,7 +973,9 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
           <div
             aria-hidden="true"
             className={`w-2 h-2 rounded-full ${
-              status === 'LIVE'
+              byTopic
+                ? 'bg-accent'
+                : status === 'LIVE'
                 ? 'bg-ok'
                 : status === 'SAFETY_HALT'
                 ? 'bg-crit'
@@ -1081,13 +1070,13 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
           {/* A badge that stays while the view is not showing data. Its box is a polite live region, so starting posing and posing
               stopped by live data are both said. */}
           <div role="status" className="absolute left-3 bottom-3 z-20 max-w-[calc(100%-1.5rem)] pointer-events-none">
-            {(posing || poseNote) && (
+            {(posing || topicNote || poseNote) && (
               <span
                 className={`block truncate px-2.5 py-1 rounded-lg border text-xs font-semibold shadow ${
                   posing ? 'bg-warn-soft/95 border-warn-line text-warn-ink' : 'bg-surface/95 border-line-strong text-ink'
                 }`}
               >
-                {posing ? 'Posed by hand — not live data' : poseNote}
+                {posing ? 'Posed by hand — not live data' : topicNote || poseNote}
               </span>
             )}
           </div>

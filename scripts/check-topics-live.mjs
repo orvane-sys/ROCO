@@ -52,7 +52,7 @@ const mutate = mutant
       },
     ]
   : []
-const b = await rolldown({ input: fileURLToPath(new URL('scripts/topics-harness.ts', root)), logLevel: 'silent', plugins: mutate })
+const b = await rolldown({ input: fileURLToPath(new URL('scripts/topics-harness.ts', root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } }, plugins: mutate })
 const { output } = await b.generate({ format: 'esm' })
 await b.close()
 const T = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
@@ -61,6 +61,10 @@ const SCHEMA = T.FIXTURE_SCHEMA // float64 x
 const X = (x) => T.encode(SCHEMA, { x })
 const chan = (id, topic, over = {}) => ({ id, topic, type: 'check/X', schema: SCHEMA, schemaEncoding: 'ros2msg', encoding: 'cdr', ...over })
 const NS = (s) => BigInt(Math.round(s * 1e9))
+// a topic that can move the 3D model
+const JS_SCHEMA = 'string[] name\nfloat64[] position\nfloat64[] velocity\nfloat64[] effort\n'
+const joints = (name, position) => T.encode(JS_SCHEMA, { name, position: Float64Array.from(position), velocity: new Float64Array(0), effort: new Float64Array(0) })
+const jsChan = (id, topic, over = {}) => ({ id, topic, type: 'sensor_msgs/msg/JointState', schema: JS_SCHEMA, schemaEncoding: 'ros2msg', encoding: 'cdr', ...over })
 
 // --- 1. wire: what the page may send ----------------------------------------------------------------------------------------
 for (const type of ['hello', 'subscribe', 'unsubscribe', 'fetchAsset', 'replay_control']) {
@@ -268,6 +272,79 @@ check(T.clampHz(0) === 0.1 && T.clampHz(5000) === 1000 && T.clampHz(25) === 25 &
   check(p.v.length === 4096 && p.v[4095] === 4145, 'a late flush keeps the newest 4096 points')
 }
 
+// 5b. the joints that move the 3D model
+{
+  const js = (id, ns, names, pos) => ({ channelId: id, receiveNs: NS(ns), data: joints(names, pos) })
+  const flat = (r) => (r?.joints ? r.joints.names.map((n, i) => `${n}=${r.joints.positions[i]}`).join() : null)
+  const d = new T.LiveDecoder()
+  d.setChannels([jsChan(1, '/js'), jsChan(2, '/other')])
+  d.setInspect([1])
+  d.push([js(1, 1, ['a'], [1])])
+  check(d.flush().joints === null, 'joints: an inspected topic that moves nothing gives none')
+  d.setJoints(1)
+  const many = Array.from({ length: 40 }, (_, i) => `j${i}`)
+  d.push([js(1, 2, many, many.map((_, i) => i / 10))])
+  let r = d.flush()
+  check(r.joints.channelId === 1 && r.joints.receiveNs === NS(2) && r.joints.names.join() === many.join() && r.joints.positions.length === 40 && r.joints.positions[39] === 3.9, 'joints: a list of 40 arrives whole, in the message\'s order')
+  check(!JSON.stringify(r.latest[0].value, (_, x) => (ArrayBuffer.isView(x) ? Array.from(x) : x)).includes('j39'), 'joints: while the inspector\'s copy of the same list is folded')
+  d.push([js(2, 3, ['z'], [9])])
+  check(d.flush() === null, 'joints: another topic is still skipped')
+
+  // two programs on one topic, each with a part of the robot
+  const two = new T.LiveDecoder()
+  two.setChannels([jsChan(1, '/js')])
+  two.setJoints(1)
+  two.push([js(1, 10, ['arm'], [0.1]), js(1, 10.01, ['leg'], [0.2])])
+  r = two.flush()
+  check(flat(r) === 'arm=0.1,leg=0.2' && r.decoded === 2 && r.latest.length === 0, 'joints: every message of a batch is read, not only the newest, and parts join up')
+  two.push([js(1, 10.02, ['arm'], [0.3])])
+  check(flat(two.flush()) === 'arm=0.3,leg=0.2', 'joints: a part changes its own joints and leaves the rest')
+  two.push([js(1, 15.01, ['arm'], [0.4])])
+  check(flat(two.flush()) === 'arm=0.4,leg=0.2', 'joints: a part that is 5 s old is still kept')
+  two.push([js(1, 15.02, ['arm'], [0.5])])
+  check(flat(two.flush()) === 'arm=0.5', 'joints: one older than that has gone')
+  two.push([js(1, 16, ['leg', 'arm'], [2, 1])])
+  check(flat(two.flush()) === 'leg=2,arm=1', 'joints: a message that names every known joint sets the order')
+  two.push([{ channelId: 1, receiveNs: NS(17), data: new Uint8Array(3) }])
+  r = two.flush()
+  check(r.joints === null && r.errors.length === 1, 'joints: a message that cannot be read is an error and moves nothing')
+  two.push([js(1, 18, ['leg', 'arm'], [5])])
+  check(flat(two.flush()) === 'leg=5,arm=NaN', 'joints: a name with no position has none, and does not keep its old one')
+  two.setJoints(null)
+  two.push([js(1, 19, ['leg'], [3])])
+  check(two.flush() === null && two.skipped === 1, 'joints: with no topic chosen nothing is decoded')
+
+  // the channel under the id changes
+  const ch = new T.LiveDecoder()
+  ch.setChannels([jsChan(1, '/js')])
+  ch.setJoints(1)
+  ch.push([js(1, 1, ['old'], [1])])
+  ch.setChannels([jsChan(1, '/js', { schema: JS_SCHEMA + 'float64 more\n' })])
+  check((ch.flush()?.joints ?? null) === null, 'joints: a new schema under the same id drops the joints read with the old one')
+  ch.push([{ channelId: 1, receiveNs: NS(2), data: T.encode(JS_SCHEMA + 'float64 more\n', { name: ['new'], position: Float64Array.of(2), velocity: new Float64Array(0), effort: new Float64Array(0), more: 1 }) }])
+  check(flat(ch.flush()) === 'new=2', 'joints: and the topic keeps moving the model with the new schema')
+  ch.setChannels([jsChan(1, '/another')])
+  ch.push([js(1, 3, ['x'], [1])])
+  check(ch.flush() === null, 'joints: an id handed to another topic no longer moves the model')
+  const same = new T.LiveDecoder()
+  same.setChannels([jsChan(1, '/js')])
+  same.setJoints(1)
+  same.push([js(1, 1, ['a', 'b'], [1, 2])])
+  same.flush()
+  same.setChannels([jsChan(1, '/js'), jsChan(2, '/new')])
+  same.setJoints(1)
+  same.push([js(1, 1.1, ['a'], [3])])
+  check(flat(same.flush()) === 'a=3,b=2', 'joints: a new topic in the list, and the same choice sent again, forget nothing')
+
+  // a topic that never stops naming new joints
+  const cap = new T.LiveDecoder()
+  cap.setChannels([jsChan(1, '/js')])
+  cap.setJoints(1)
+  for (let i = 0; i < 600; i++) cap.push([js(1, 1 + i / 1000, [`n${i}`], [i])])
+  r = cap.flush()
+  check(r.joints.names.length === 512 && r.joints.names[511] === 'n511', `joints: at most 512 are kept (${r.joints.names.length})`)
+}
+
 // --- 6. the bridge client and the store, against the fake bridge --------------------------------------------------------------
 /** A worker that runs the real LiveDecoder on the spot, answering like the real one: an ack right after the records, then a result. */
 function fakeWorker(delayMs = 0) {
@@ -285,6 +362,7 @@ function fakeWorker(delayMs = 0) {
       if (msg.type === 'live-channels') dec.setChannels(msg.channels)
       else if (msg.type === 'live-inspect') dec.setInspect(msg.ids)
       else if (msg.type === 'live-plot') dec.setPlot(msg.channelId, msg.fields)
+      else if (msg.type === 'live-joints') dec.setJoints(msg.channelId)
       else if (msg.type === 'live-records') {
         dec.push(msg.records)
         setTimeout(() => {
@@ -345,6 +423,111 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   await new Promise((r) => setTimeout(r, 300))
   check(store.rings.keys().length === 0 && snap().plotted.length === 0, `late result: the removed field has no ring again (${store.rings.keys().length} rings)`)
   check(store.rings.peek('/a|x') === null, 'peek never makes a ring')
+  store.dispose()
+}
+
+// 6a2. the topic that moves the 3D model
+{
+  const three = [jsChan(1, '/js'), jsChan(2, '/arm'), chan(3, '/x')]
+  const { fake, store, worker, snap, client } = rig({ channels: three })
+  const at = () => (snap().joints ? `${snap().joints.topic}:${snap().joints.names.map((n, i) => `${n}=${snap().joints.positions[i]}`).join()}` : null)
+  store.open()
+  check(await until(() => snap().state === 'ready'), 'model topic: the bridge is ready')
+  check(snap().jointTopic === null && snap().joints === null, 'model topic: none until one is chosen')
+  store.show('/js')
+  await until(() => client().subs.size === 1)
+  fake.publish('/js', joints(['a'], [1]), NS(1))
+  await until(() => snap().latest.has('/js'))
+  check(snap().latest.has('/js') && snap().joints === null, 'model topic: a shown topic moves nothing by itself')
+  let told = 0
+  const off = store.subscribe(() => told++)
+  store.mapJoints('/arm')
+  check(told === 1 && snap().jointTopic === '/arm' && store.liveState().jointTopic === '/arm', 'model topic: the choice is on the page at once')
+  off()
+  check(await until(() => client().subs.size === 2) && snap().shown.map((s) => s.topic).join() === '/js,/arm', 'model topic: a topic that was not shown is shown, and subscribed')
+  const names = Array.from({ length: 40 }, (_, i) => `j${i}`)
+  fake.publish('/arm', joints(names, names.map((_, i) => i)), NS(2))
+  check(await until(() => snap().joints?.names.length === 40), 'model topic: its joints arrive, all 40')
+  check(snap().joints.topic === '/arm' && snap().joints.receiveNs === NS(2) && snap().joints.positions[39] === 39, 'model topic: with its name, time and positions')
+  const kept = snap().joints
+  fake.publish('/arm', joints(names, names.map((_, i) => i + 1)), NS(2.1))
+  check(await until(() => snap().joints.positions[0] === 1) && snap().joints !== kept && snap().joints.names === kept.names, 'model topic: a new message is a new sample with the same list of names')
+  fake.publish('/js', joints(['a'], [2]), NS(3))
+  await sleep(120)
+  check(snap().joints.topic === '/arm' && snap().joints.names.length === 40, 'model topic: another joint topic does not mix in')
+
+  store.mapJoints('/js')
+  check(snap().jointTopic === '/js' && snap().joints === null, 'model topic: choosing another drops the old joints at once')
+  fake.publish('/js', joints(['a'], [3]), NS(4))
+  check(await until(() => at() === '/js:a=3'), 'model topic: and the new one takes over')
+  const before = worker.seen.length
+  store.mapJoints('/js')
+  check(worker.seen.length === before && at() === '/js:a=3', 'model topic: choosing the same one again does nothing')
+
+  // the topic goes and comes back, with another type
+  fake.unadvertise([1])
+  check(await until(() => snap().shown.find((s) => s.topic === '/js')?.gone) && snap().joints === null && snap().jointTopic === '/js', 'model topic: when it leaves the list its joints go and the choice stays')
+  fake.advertise([jsChan(1, '/js')])
+  await until(() => snap().shown.find((s) => s.topic === '/js')?.gone === false)
+  fake.publish('/js', joints(['a'], [4]), NS(5))
+  check(await until(() => at() === '/js:a=4'), 'model topic: it comes back and moves the model again')
+  fake.advertise([jsChan(1, '/js', { type: 'check/X', schema: SCHEMA })])
+  check(await until(() => snap().notes.some((n) => /\/js changed type/.test(n))) && snap().joints === null, 'model topic: a new type drops the joints')
+  fake.publish('/js', X(1), NS(6))
+  await sleep(120)
+  check(snap().joints === null && snap().state === 'ready', 'model topic: a type with no joints in it moves nothing')
+  fake.advertise([jsChan(1, '/js')])
+  await until(() => snap().channels.find((c) => c.topic === '/js')?.type === 'sensor_msgs/msg/JointState')
+  fake.publish('/js', joints(['a'], [5]), NS(7))
+  check(await until(() => at() === '/js:a=5'), 'model topic: the old type again, and it moves again')
+
+  // a lost connection
+  fake.sockets[fake.sockets.length - 1].drop()
+  check(await until(() => snap().joints === null), 'model topic: a lost connection drops the joints')
+  check(await until(() => fake.clients.length === 2 && client().subs.size === 2 && snap().state === 'ready') && snap().jointTopic === '/js', 'model topic: the choice is still there after the reconnect')
+  fake.publish('/js', joints(['b'], [6]), NS(8))
+  check(await until(() => at() === '/js:b=6'), 'model topic: and it moves the model, without the joints of the old connection')
+
+  store.mapJoints(null)
+  check(snap().jointTopic === null && snap().joints === null && snap().shown.length === 2, 'model topic: none again; the topic stays shown')
+  fake.publish('/js', joints(['b'], [7]), NS(9))
+  await sleep(120)
+  check(snap().joints === null, 'model topic: with none chosen, messages move nothing')
+  store.mapJoints('/js')
+  fake.publish('/js', joints(['b'], [8]), NS(10))
+  await until(() => snap().joints !== null)
+  store.hide('/js')
+  check(await until(() => snap().jointTopic === null) && snap().joints === null, 'model topic: hiding it ends the choice')
+  check(fake.badFrames().length === 0, 'model topic: the page sent only allowed messages')
+  store.mapJoints('/arm')
+  fake.publish('/arm', joints(['c'], [1]), NS(11))
+  await until(() => snap().joints !== null)
+  store.close()
+  check(await until(() => snap().state === 'idle') && snap().joints === null, 'model topic: closing the workbench drops the joints')
+  worker.terminated = false // the rig hands out one fake worker; a real page makes a new one
+  store.open()
+  await until(() => snap().state === 'ready' && client().subs.size === 1)
+  fake.publish('/arm', joints(['c'], [2]), NS(12))
+  check(await until(() => at() === '/arm:c=2'), 'model topic: opened again, the choice still moves the model')
+  worker.onerror?.({})
+  check(await until(() => snap().notes.some((n) => /decoder stopped/.test(n))) && snap().joints === null, 'model topic: a decoder that died leaves no joints behind')
+  store.dispose()
+}
+// the store and a saved layout with a model panel
+{
+  const { store, snap, client } = rig({ channels: [jsChan(1, '/js'), chan(2, '/b')] })
+  store.open()
+  await until(() => snap().state === 'ready')
+  store.mapJoints('/js')
+  await until(() => client().subs.size === 1)
+  const layout = T.layoutFromState({ ...store.liveState(), windowS: 10, opts: {}, inspected: null }, 'robot', 'n', () => ({ mode: 'raw', degrees: false }))
+  check(layout.panels.some((p) => p.kind === 'model' && p.topic === '/js'), 'a layout keeps the topic that moves the model')
+  store.mapJoints(null)
+  store.hide('/js')
+  await until(() => snap().shown.length === 0)
+  const did = T.applyLayout(store, layout)
+  if (did.model !== store.liveState().jointTopic) store.mapJoints(did.model) // the page does this step itself
+  check(did.model === '/js' && store.liveState().jointTopic === '/js' && (await until(() => client().subs.size === 1)), 'and applying it chooses the topic again')
   store.dispose()
 }
 
@@ -706,7 +889,7 @@ if (process.env.TOPICS_LAYER !== 'node') {
   const { launchChrome, guardCsp } = await import('./lib-browser.mjs')
   const { attachRoute } = await import('./lib-fake-v2.mjs')
   const bundle = async (input) => {
-    const bb = await rolldown({ input: fileURLToPath(new URL(input, root)), logLevel: 'silent', plugins: mutate })
+    const bb = await rolldown({ input: fileURLToPath(new URL(input, root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } }, plugins: mutate })
     const code = (await bb.generate({ format: 'esm' })).output[0].code
     await bb.close()
     return code
@@ -842,6 +1025,17 @@ if (process.env.TOPICS_LAYER !== 'node') {
       }
       check(ring?.v.length === 30, `browser, v2: 30 messages make 30 plotted points (${ring?.v.length})`)
       check(ring?.v.join() === Array.from({ length: 30 }, (_, i) => i).join() && Math.abs(ring.t[29] - 500.29) < 1e-6, "browser, v2: the points are in order, with the bridge's time")
+
+      // the real worker hands over the joints that move the 3D model, whole, message after message
+      await info.page.evaluate(() => window.__store.mapJoints('/joint'))
+      fake.publish('/joint', jointBytes(55), NS(550))
+      check(await info.until((s) => s.joints?.positions[2] === 55), 'browser, v2: the chosen topic gives its joints')
+      const moved = (await info.snap()).joints
+      check(moved.topic === '/joint' && moved.names.join() === 'a,b,c,d' && moved.ns === String(NS(550)), 'browser, v2: with their names and time')
+      fake.publish('/joint', jointBytes(56), NS(551))
+      check(await info.until((s) => s.joints?.positions[2] === 56), 'browser, v2: and the next message moves them')
+      await info.page.evaluate(() => window.__store.mapJoints(null))
+      check((await info.snap()).joints === null, 'browser, v2: until the choice is taken back')
 
       // the topic goes away and comes back; the subscription stays
       fake.unadvertise([1])

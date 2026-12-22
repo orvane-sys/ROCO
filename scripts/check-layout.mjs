@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
-import { topicsLayoutCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
+import { topicsLayoutCases, topicsMappingCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
 const { check, finish } = tally()
@@ -1338,6 +1338,9 @@ try {
 
   // 14. Saved layouts of the workbench: save, reload, apply, export, import, refusals, the built-in choice (scripts/lib-topics-ui.mjs).
   await topicsSavedLayoutCases({ browser, url, check })
+
+  // 15. A topic that moves the 3D model: the match, the order audit, use, change, save, export, import, posing by hand (scripts/lib-topics-ui.mjs).
+  await topicsMappingCases({ browser, url, check })
 } finally {
   await close()
 }

@@ -8,8 +8,8 @@
 //      its value said in words, and the keyboard reaches and moves the sliders
 //   6. the import dialog's GitHub card, shared link and error (GitHub answered by fakes): axe in all three themes at 320, 768 and
 //      1600 px, nothing off the side at 320 px, and the keyboard reaches each of its controls
-//   7. the topic workbench: axe on the start screen, the live topic list and a recording's list in all three themes at 320, 768 and
-//      1600 px, the keyboard walk on each, and the topic-name box as a combobox
+//   7. the topic workbench: axe on the start screen, the live topic list, a recording's list, the inspector, the layout menu
+//      and the joint mapping in all three themes at 320, 768 and 1600 px, the keyboard walk on each, and the topic-name box as a combobox
 // It needs a screen reader for the rest; docs/screen-reader-test.md is the script for that.
 //
 //   npm run build && npm run check:a11y

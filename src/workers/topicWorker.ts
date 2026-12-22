@@ -14,6 +14,8 @@ export type TopicRequest =
   | { type: 'live-channels'; channels: ChannelInfo[] }
   | { type: 'live-inspect'; ids: number[] }
   | { type: 'live-plot'; channelId: number; fields: PlotField[] }
+  /** The channel whose joints move the 3D model, or null for none. */
+  | { type: 'live-joints'; channelId: number | null }
   | { type: 'live-records'; records: LiveRecord[] }
 
 export interface WireMessage {
@@ -120,6 +122,7 @@ function sendResult(): void {
   if (!result) return
   const transfer: Transferable[] = []
   for (const p of result.points) transfer.push(p.t.buffer as ArrayBuffer, p.v.buffer as ArrayBuffer)
+  if (result.joints) transfer.push(result.joints.positions.buffer as ArrayBuffer)
   scope.postMessage({ type: 'live-result', result }, transfer)
 }
 
@@ -132,6 +135,7 @@ scope.onmessage = ({ data }) => {
   if (data.type === 'live-channels') return live.setChannels(data.channels)
   if (data.type === 'live-inspect') return live.setInspect(data.ids)
   if (data.type === 'live-plot') return live.setPlot(data.channelId, data.fields)
+  if (data.type === 'live-joints') return live.setJoints(data.channelId)
   if (data.type === 'live-records') {
     // the ack is always sent: without it the page would wait for this batch forever. A throw is reported, not rethrown, so the page
     // does not take it for a crashed worker.

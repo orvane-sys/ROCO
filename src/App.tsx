@@ -778,7 +778,7 @@ export function App() {
             </div>
           }
         >
-          <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} initialFile={mcapFile} robotKey={activeProfile.id} robotLabel={activeProfile.name} onBack={handleLeaveWorkbench} />
+          <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
         </Suspense>
       )}
 

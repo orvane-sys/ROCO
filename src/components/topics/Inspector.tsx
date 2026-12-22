@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useState } from 'react'
 import { ChevronDown, ChevronRight, Copy } from 'lucide-react'
 import { echoCommand, formatValue, type Folded } from '../../topics/messageTree'
 import type { LatestMessage } from '../../topics/topicStore'
+import { useThrottled } from './useThrottled'
 
 /** The tree is drawn at most this often, whatever the rate of the topic. */
 export const INSPECT_EVERY_MS = 100
@@ -14,21 +15,6 @@ interface InspectorProps {
   /** Paths of this topic that are plotted now. */
   plotted: ReadonlySet<string>
   onPlot: (path: string) => void
-}
-
-/** Holds a value back so it changes at most once per `ms`. The last value always arrives. */
-function useThrottled<T>(value: T, ms: number): T {
-  const [shown, setShown] = useState(value)
-  const last = useRef(0)
-  useEffect(() => {
-    const wait = Math.max(0, last.current + ms - performance.now())
-    const id = setTimeout(() => {
-      last.current = performance.now()
-      setShown(value)
-    }, wait)
-    return () => clearTimeout(id)
-  }, [value, ms])
-  return shown
 }
 
 const isFolded = (v: unknown): v is Folded => {

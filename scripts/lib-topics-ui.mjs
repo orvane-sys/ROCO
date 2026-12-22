@@ -13,7 +13,7 @@ let cached
 /** The harness (the workbench's modules plus the CDR writer), an MCAP file of 3 topics, and 40 channels for the fake bridge. */
 export async function fixtures() {
   if (cached) return cached
-  const b = await rolldown({ input: fileURLToPath(new URL('./topics-harness.ts', import.meta.url)), logLevel: 'silent' })
+  const b = await rolldown({ input: fileURLToPath(new URL('./topics-harness.ts', import.meta.url)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } } })
   const { output } = await b.generate({ format: 'esm' })
   await b.close()
   const T = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
@@ -32,7 +32,7 @@ export async function fixtures() {
   const sample = parseSample(new Uint8Array(gunzipSync(readFileSync(new URL('../dist/demo/g1-sample.rocodemo.gz', import.meta.url)))))
   const hello = { ...JSON.parse(sample.greeting[0]), source: 'sim', readOnly: true }
   delete hello.demo
-  cached = { T, hello, mcap: Buffer.from(await T.makeMcap({ count: 300 })), channels }
+  cached = { T, hello, sample, mcap: Buffer.from(await T.makeMcap({ count: 300 })), channels }
   return cached
 }
 
@@ -84,7 +84,7 @@ export async function openRecording(browser, url, width, height, mcap, theme) {
 }
 
 /** A fake v2 bridge that the page's own socket also takes for a read-only bridge. */
-export const newBridge = async (channels) => new FakeV2Bridge({ protocols: [1, 2], channels, helloExtra: (await fixtures()).hello })
+export const newBridge = async (channels, over = {}) => new FakeV2Bridge({ protocols: [1, 2], channels, helloExtra: { ...(await fixtures()).hello, ...over } })
 
 const SEP = '='.repeat(80) + '\n'
 /** A topic with every kind of field the inspector shows: numbers, a 64-bit integer, text, a boolean, a long list (folds), a nested message. */
@@ -132,6 +132,57 @@ export async function openInspecting(browser, url, width, height, theme, { plot 
   for (const path of plot) await page.getByRole('button', { name: `Plot ${path}`, exact: true }).click()
   await rig.publish(more)
   await sleep(500)
+  return rig
+}
+
+const HEADER_MSGS = `${SEP}MSG: std_msgs/Header\nbuiltin_interfaces/Time stamp\nstring frame_id\n${SEP}MSG: builtin_interfaces/Time\nint32 sec\nuint32 nanosec\n`
+export const JOINT_SCHEMA = `std_msgs/Header header\nstring[] name\nfloat64[] position\nfloat64[] velocity\nfloat64[] effort\n${HEADER_MSGS}`
+export const JOINT_TOPIC = '/joint_states'
+export const TF_TOPIC = '/tf'
+const TF_SCHEMA = `geometry_msgs/TransformStamped[] transforms\n${SEP}MSG: geometry_msgs/TransformStamped\nstd_msgs/Header header\nstring child_frame_id\n${HEADER_MSGS}`
+const HEADER_NOW = { stamp: { sec: 1000, nanosec: 0 }, frame_id: '' }
+
+/**
+ * The workbench on a fake bridge with a JointState topic that has the 29 joints of the G1 (the first two of the model changed places),
+ * a second JointState topic, a TF topic and an Odometry topic. `send(angles)` publishes one JointState: `angles` is joint → radians,
+ * and a joint it does not name is sent as 0. `source: 'replay'` makes the bridge one that plays a recording, so posing by hand is offered.
+ * `limits` changes what the bridge says of the robot.
+ */
+export async function openMapping(browser, url, width, height, theme, { choose = true, source = 'sim', limits } = {}) {
+  const { T, hello } = await fixtures()
+  const model = T.G1_29DOF_PROFILE.joints.map((j) => j.id)
+  const names = [model[1], model[0], ...model.slice(2)]
+  const chan = (id, topic, type, schema) => ({ id, topic, type, schema, rateHz: 20 })
+  const fake = await newBridge([
+    chan(1, JOINT_TOPIC, 'sensor_msgs/msg/JointState', JOINT_SCHEMA),
+    chan(2, '/arm/joint_states', 'sensor_msgs/msg/JointState', JOINT_SCHEMA),
+    chan(3, TF_TOPIC, 'tf2_msgs/msg/TFMessage', TF_SCHEMA),
+    chan(4, '/odom', 'nav_msgs/msg/Odometry', JOINT_SCHEMA),
+  ], { source, limits: { ...hello.limits, ...limits } })
+  const page = await openLive(browser, url, width, height, fake, theme)
+  const rig = { page, fake, model, names, count: 0 }
+  const subscribed = async (channel) => {
+    for (let i = 0; i < 100 && !fake.clients.some((c) => !c.closed && [...c.subs.values()].some((s) => s.channel === channel)); i++) await sleep(30)
+  }
+  const nextNs = () => BASE_NS + BigInt(rig.count++) * 50000000n
+  rig.send = async (angles = {}, topic = JOINT_TOPIC, list = names) => {
+    fake.publish(topic, T.encode(JOINT_SCHEMA, { header: HEADER_NOW, name: list, position: list.map((n) => angles[n] ?? 0), velocity: [], effort: [] }), nextNs())
+    await sleep(60)
+  }
+  rig.sendFrames = async (frames) => {
+    fake.publish(TF_TOPIC, T.encode(TF_SCHEMA, { transforms: frames.map((f) => ({ header: HEADER_NOW, child_frame_id: f })) }), nextNs())
+    await sleep(60)
+  }
+  rig.topic = page.getByRole('combobox', { name: 'Joint topic' })
+  rig.pick = async (topic, channel) => {
+    await page.locator('label', { hasText: /^Joint topic/ }).locator('select').selectOption(topic)
+    if (channel) await subscribed(channel)
+  }
+  if (choose) {
+    await rig.pick(JOINT_TOPIC, 1)
+    await rig.send()
+    await page.getByText('All 29 joints move with the topic.').waitFor({ timeout: 10000 }).catch(() => {})
+  }
   return rig
 }
 
@@ -478,7 +529,7 @@ export async function topicsSavedLayoutCases({ browser, url, check }) {
   const live = () => fake.clients.filter((c) => c.welcomed && !c.closed)
   const subs = () => live().flatMap((c) => [...c.subs.values()].map((s) => s.channel)).sort()
   const settle = (ms = 700) => sleep(ms)
-  const importFile = (name, text) => page.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) })
+  const importFile = (name, text) => menu.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) })
   const reopen = async () => {
     await page.reload()
     await page.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
@@ -738,7 +789,453 @@ export async function topicsSavedLayoutCases({ browser, url, check }) {
 }
 
 /**
- * check-a11y, section 7: axe on the start screen, the live list and the recording's list in all three themes at 320, 768 and 1600 px;
+ * check-layout: a topic that moves the 3D model. A topic is never chosen for the person; the match, the order of the joints and the
+ * reason a joint stands still are said; the 3D view says which topic moves it, and posing by hand wins over the topic; the mapping is
+ * saved, exported and imported whole; a bad file changes nothing; a silent topic is not shown as moving; nothing runs off the side.
+ */
+export async function topicsMappingCases({ browser, url, check }) {
+  const F = await fixtures()
+  const STORE = 'roco.mapping.v1'
+  const ALL = 'All 29 joints move with the topic.'
+  const FROM = `From topic ${JOINT_TOPIC}`
+  const LAST = `Last values from topic ${JOINT_TOPIC}`
+  /** Sends the first frames of the sample recording to the page's own socket, as the bridge sends the G1's. */
+  const g1Data = async (r, n) => {
+    const own = r.fake.clients.find((c) => !c.welcomed && !c.closed)
+    for (const f of F.sample.play.filter((x) => x.bytes).slice(0, n)) {
+      own.transport.send(Buffer.from(f.bytes))
+      await sleep(15)
+    }
+  }
+  /** The 3D view without its lowest strip: the badge there has its own checks, and its text changes while the robot stands still. */
+  const picture = async (view) => {
+    await view.scrollIntoViewIfNeeded()
+    const { x, y, width, height } = await view.boundingBox()
+    return view.page().screenshot({ clip: { x, y, width, height: height - 48 } })
+  }
+  /** A picture that has settled: the same one twice, 250 ms apart. A software renderer under load can be late by more than a fixed wait. */
+  const settled = async (view) => {
+    await sleep(400)
+    let last = await picture(view)
+    for (const end = Date.now() + 8000; Date.now() < end; ) {
+      await sleep(250)
+      const next = await picture(view)
+      if (next.equals(last)) return next
+      last = next
+    }
+    return last
+  }
+  /** The controls of the mapping section on a page. */
+  const partsOf = (page) => {
+    const box = page.locator('section', { has: page.getByRole('heading', { name: 'Move the 3D model with a topic' }) })
+    const label = (re) => box.locator('label', { hasText: re })
+    const rowOf = (joint) => box.locator('tbody tr', { has: page.getByRole('rowheader', { name: joint, exact: true, includeHidden: true }) })
+    return {
+      box,
+      btn: (name) => box.getByRole('button', { name, exact: true }),
+      joint: label(/^Joint(?! topic)/).locator('select'),
+      reads: label(/^reads/).locator('select'),
+      reversed: label(/^Reversed/).locator('input'),
+      offset: label(/^Offset/).locator('input'),
+      view: box.getByRole('img', { name: /^3D view/ }),
+      badge: async () => (await box.locator('[role=status] span').allInnerTexts()).join('|'),
+      /** Waits until the badge says exactly this. A topic counts as silent after 2 s, so for "From topic" send a message first. */
+      says: (text) => box.locator('[role=status] span').getByText(text, { exact: true }).waitFor({ timeout: 5000 }).then(() => true, () => false),
+      say: () => box.locator(':scope > p[role=status]').innerText({ timeout: 3000 }).catch(() => ''),
+      /** Waits for a text in the section; false when it does not come. */
+      sees: (text, timeout = 8000) => box.getByText(text).first().waitFor({ timeout }).then(() => true, () => false),
+      row: (joint) => rowOf(joint).locator('td').allTextContents(),
+      /** Waits until the table has this value for the joint (the table is closed, so it is not "visible"). */
+      shows: (joint, value) => rowOf(joint).locator('td', { hasText: value }).waitFor({ state: 'attached', timeout: 5000 }).then(() => true, () => false),
+      stored: () => page.evaluate((k) => localStorage.getItem(k), STORE),
+      importFile: (name, text) => box.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) }),
+      loaded: async () => {
+        const ok = await page.waitForFunction(() => /Loading/.test(document.querySelector('#topics')?.textContent ?? '') === false && !!document.querySelector('#topics canvas'), null, { timeout: 30000 }).then(() => true, () => false)
+        await sleep(700) // the pose reaches the view in two steps of 50 ms, and the light settles
+        return ok
+      },
+    }
+  }
+
+  // a to l. the whole way on one page
+  const flow = async () => {
+    const rig = await openMapping(browser, url, 1440, 900, 'dark', { choose: false })
+    const { page, fake, model } = rig
+    const p = partsOf(page)
+    const subs = () => fake.clients.filter((c) => c.welcomed && !c.closed).flatMap((c) => [...c.subs.values()].map((s) => s.channel))
+    const [first, second] = model
+    let exported = ''
+    let savedText = null
+    try {
+      // a. nothing is chosen for the person
+      check((await p.box.count()) === 1, 'mapping: the section shows in the live view')
+      check((await rig.topic.inputValue()) === '' && subs().length === 0, `mapping: no topic is chosen by itself, and none is subscribed (${subs()})`)
+      check((await rig.topic.locator('option').allInnerTexts()).join('|') === 'None|/arm/joint_states|/joint_states|/tf', `mapping: the list holds the topics that name joints or frames (${(await rig.topic.locator('option').allInnerTexts()).join('|')})`)
+      check(await p.sees('For the base of the robot: /odom. ROCO does not move the base from a topic yet.', 1000), 'mapping: the odometry topic is named for the base, and the page says it is not driven')
+      check((await p.box.locator('canvas').count()) === 0 && (await p.stored()) === null, 'mapping: no 3D view and nothing stored before a mapping is used')
+
+      // b. a chosen topic is matched and explained, but moves nothing until the person says so
+      await rig.pick(JOINT_TOPIC, 1)
+      check(await p.sees('The topic has no data yet.'), 'mapping: before the first message the page says the topic has no data yet')
+      await rig.send()
+      check(await p.sees(ALL), 'mapping: the 29 joints of the G1 are matched, all of them')
+      check(await p.sees(`Moved: ${first}, ${second}. The mapping goes by joint, so the 3D model is right; a program that reads the joints by number is not.`, 1000), 'mapping: the order audit names the two joints that changed places')
+      const cells = await p.box.locator('tbody tr').evaluateAll((trs) => trs.map((t) => t.children[3].textContent))
+      check(cells.length === 29 && cells[0] === '1 (moved)' && cells[1] === '0 (moved)' && cells.filter((c) => c.includes('moved')).length === 2 && cells[2] === '2', `mapping: the table marks those two and no other (${cells.slice(0, 4)})`)
+      check((await p.box.locator('canvas').count()) === 0 && (await p.stored()) === null, 'mapping: choosing a topic neither moves the model nor saves')
+
+      // c. in use: the view says where the pose comes from, and shows it
+      await p.btn('Use this mapping').click()
+      check(await p.loaded(), 'mapping: the 3D view loads')
+      await rig.send()
+      check(await p.says(FROM), `mapping: the view says it is moved by the topic (${await p.badge()})`)
+      check((await p.say()).trim() === `The 3D model moves with ${JOINT_TOPIC}. The mapping is saved for this model.`, `mapping: using it says so (${await p.say()})`)
+      const all = JSON.parse((await p.stored()) ?? '{}')
+      const key = Object.keys(all)[0]
+      check(Object.keys(all).length === 1 && all[key]?.topic === JOINT_TOPIC && all[key]?.joints.length === 29, 'mapping: one mapping with 29 joints is stored under the model')
+      const still = await settled(p.view)
+      check((await picture(p.view)).equals(still), 'mapping: with no new message the picture stands still')
+      await rig.send({ left_knee_joint: 1.2 })
+      const bent = await settled(p.view)
+      check(!bent.equals(still), 'mapping: a new angle in the topic changes the picture')
+      check(await p.shows('left_knee_joint', '1.200 rad'), `mapping: the table shows the value (${await p.row('left_knee_joint')})`)
+      await rig.send()
+      check((await settled(p.view)).equals(still), 'mapping: the old angle gives exactly the old picture back')
+      check((await p.box.getByRole('button', { name: 'Pose joints' }).count()) === 0, 'mapping: with a live robot there is no posing by hand')
+
+      // d. one joint reversed and shifted: stored at once, and shown as computed
+      await p.joint.selectOption('left_knee_joint')
+      await p.reversed.check()
+      await p.offset.fill('0.5')
+      await p.offset.press('Tab')
+      const changed = JSON.parse((await p.stored()) ?? '{}')[key]?.joints.find((j) => j.joint === 'left_knee_joint')
+      check(changed?.sign === -1 && changed?.offset === 0.5 && changed?.unit === 'rad', `mapping: a change while in use is stored at once (${JSON.stringify(changed)})`)
+      await rig.send({ left_knee_joint: 0.2 })
+      check(await p.shows('left_knee_joint', '0.300 rad'), `mapping: reversed and shifted by 0.5, 0.2 is read as 0.3 (${await p.row('left_knee_joint')})`)
+      savedText = await p.stored()
+
+      // e. export, a change, import: the same mapping comes back
+      {
+        const [dl] = await Promise.all([page.waitForEvent('download'), p.btn('Export mapping').click()])
+        exported = readFileSync(await dl.path(), 'utf8')
+        check(new RegExp(`^roco_mapping_${key}_\\d{8}_\\d{4}\\.json$`).test(dl.suggestedFilename()), `mapping: the export is named for the model and the time (${dl.suggestedFilename()})`)
+        check(JSON.stringify(JSON.parse(exported)) === JSON.stringify(JSON.parse(savedText)[key]), 'mapping: the exported file is the stored mapping')
+        await p.btn('Suggest again').click()
+        const back = JSON.parse(await p.stored())[key].joints.find((j) => j.joint === 'left_knee_joint')
+        check(back.sign === 1 && back.offset === 0, 'mapping: Suggest again puts the suggested mapping back')
+        await p.importFile('m.json', exported)
+        check(await p.sees('Imported the mapping, replacing the saved one. It is in use.'), `mapping: the import says it replaced the saved one (${await p.say()})`)
+        check((await p.stored()) === savedText, 'mapping: export then import gives exactly the stored text from before')
+      }
+
+      // f. a file that is not good changes nothing, and says why
+      {
+        await page.evaluate(() => {
+          window.__texts = 0
+          const o = File.prototype.text
+          File.prototype.text = function () {
+            window.__texts++
+            return o.call(this)
+          }
+        })
+        const good = JSON.parse(exported)
+        const bad = [
+          ['a mapping of another model', { ...good, modelId: 'someone_else' }, 'This mapping is for another model, or for this one with other joints.'],
+          ['a joint the model does not have', { ...good, joints: [{ ...good.joints[0], joint: 'tail_joint' }] }, 'names a joint this model does not have'],
+          ['two joints reading one topic joint', { ...good, joints: [good.joints[0], { ...good.joints[1], source: good.joints[0].source }] }, 'uses a topic joint twice'],
+          ['markup in the topic', { ...good, topic: '<img src=x onerror=window.__pwn=1>' }, 'angle bracket'],
+          ['a saved layout', { version: 1, robotKey: key, name: 'Walk', panels: [], shown: [] }, 'This is not a ROCO joint mapping'],
+          ['broken JSON', '{"version": 1,', 'not valid JSON'],
+          ['a file over 256 kB', JSON.stringify(good) + ' '.repeat(256 * 1024 + 1), 'larger than 256 kB'],
+        ]
+        for (const [what, body, why] of bad) {
+          const reads = await page.evaluate(() => window.__texts)
+          await p.importFile('bad.json', typeof body === 'string' ? body : JSON.stringify(body))
+          const said = await p.sees(why, 4000)
+          check(said, `mapping: ${what} is refused with the reason (${await p.say()})`)
+          check((await p.stored()) === savedText && !(await p.say()).includes('<'), `mapping: ${what} leaves the stored text byte-identical, and the message repeats no markup`)
+          if (what.includes('256')) check((await page.evaluate(() => window.__texts)) === reads, 'mapping: a file over 256 kB is refused by its size, without being read')
+        }
+        await rig.send({ left_knee_joint: 0.2 })
+        check((await page.evaluate(() => window.__pwn)) === undefined && (await p.says(FROM)), `mapping: after the refusals the topic still moves the model (${await p.badge()})`)
+      }
+
+      // g. a silent topic is not shown as moving
+      {
+        await rig.send({ left_knee_joint: 0.1 })
+        // the new value must be on the page first, or the text of the silence before it is read
+        check((await p.shows('left_knee_joint', '0.400 rad')) && !(await p.box.innerText()).includes('has sent nothing'), 'mapping: just after a message the topic is not called silent')
+        check(await p.sees('The topic has sent nothing for over 2 s. These are its last values, not the robot now.', 5000), 'mapping: two seconds without a message are said')
+        const states = await p.box.locator('tbody tr').evaluateAll((trs) => [...new Set(trs.map((t) => t.lastElementChild.textContent))])
+        check(states.join('|') === 'Last value', `mapping: the table then says "Last value" for every joint (${states.join('|')})`)
+        check(await p.says(LAST), `mapping: and so does the 3D view, which does not call them the topic's values now (${await p.badge()})`)
+        const held = await settled(p.view)
+        // the same values once more: the robot stands still, but the topic is alive
+        await rig.send({ left_knee_joint: 0.1 })
+        check((await p.says(FROM)) && (await picture(p.view)).equals(held), `mapping: a message with the same values makes the view say "From topic" again, and nothing moves (${await p.badge()})`)
+        await rig.send({ left_knee_joint: 0.2 })
+        check((await p.shows('left_knee_joint', '0.300 rad')) && !(await p.box.innerText()).includes('has sent nothing') && (await p.row('left_knee_joint'))[4] === 'Moving', 'mapping: a new message takes that back')
+      }
+
+      // the G1's own data (frames of the sample, on the page's own socket) does not mix with the topic's pose
+      {
+        const before = await settled(p.view)
+        await g1Data(rig, 40)
+        const during = await settled(p.view)
+        await rig.send({ left_knee_joint: 0.2 })
+        check(during.equals(before) && (await p.says(FROM)), "mapping: the G1's own data does not move the model while the topic does")
+      }
+
+      // h. stop, then a reload: the saved mapping is found again and used when its topic is chosen
+      await p.btn('Stop').click()
+      check(/^Stopped\. The topic does not move the 3D model any more\./.test(await p.say()) && (await p.box.locator('canvas').count()) === 0, `mapping: Stop says so and closes the 3D view (${await p.say()})`)
+      check((await p.stored()) === savedText, 'mapping: Stop keeps the saved mapping')
+      await page.reload()
+      await page.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
+      await page.waitForSelector('table tbody tr', { timeout: 10000 })
+      check(await p.sees(`A mapping for ${JOINT_TOPIC} is saved for this model. Choose that topic to use it.`), 'mapping: after a reload the page says a mapping is saved')
+      check((await rig.topic.inputValue()) === '' && subs().length === 0, `mapping: and still chooses no topic by itself (${subs()})`)
+      await rig.pick(JOINT_TOPIC, 1)
+      check((await p.sees('Using the mapping saved for this model.')) && (await p.loaded()) && (await p.says(`Waiting for topic ${JOINT_TOPIC}`)), `mapping: choosing its topic uses the saved mapping, and the view says it waits for the first message (${await p.badge()})`)
+      await rig.send({ left_knee_joint: 0.2 })
+      check(await p.says(FROM), `mapping: with the first message the view says the topic moves it (${await p.badge()})`)
+      check(await p.shows('left_knee_joint', '0.300 rad'), `mapping: with the sign and offset that were saved (${await p.row('left_knee_joint')})`)
+
+      // i. a mapping is for its topic: another topic starts from the suggestion and is not in use
+      {
+        await rig.pick('/arm/joint_states', 2)
+        await rig.send({}, '/arm/joint_states', model.slice(15))
+        const n = model.length - 15
+        check(await p.sees(`${29 - n} joints have no data from the topic and do not move: ${model.slice(0, 4).join(', ')}, ….`), `mapping: a topic with ${n} of the joints says how many do not move, and names them`)
+        check((await p.row(first))[4] === 'No data: no topic joint is matched to it' && (await p.row(model[20]))[4] === 'Moving', `mapping: the table gives the reason for a joint without data (${await p.row(first)})`)
+        check((await p.btn('Use this mapping').count()) === 1 && (await p.box.locator('canvas').count()) === 0, 'mapping: the mapping saved for the first topic is not used for the second')
+      }
+
+      // j. forget: the store is empty again, and focus is not lost
+      await p.btn('Forget the saved mapping').click()
+      check((await p.say()).startsWith('The saved mapping is deleted.') && Object.keys(JSON.parse(await p.stored())).length === 0, `mapping: Forget deletes it (${await p.stored()})`)
+      check(await rig.topic.evaluate((el) => el === document.activeElement), 'mapping: after Forget, focus is on the topic list, not lost')
+
+      // k. a TF topic shows which link each frame means, and says it moves nothing
+      await rig.pick(TF_TOPIC, 3)
+      await rig.sendFrames(['robot/pelvis', 'left_knee_link', 'camera_tilt'])
+      check(await p.sees('Frames: 2 of 3 match a link'), 'mapping: two of three frames are matched to links')
+      const frames = await p.box.locator('tbody tr').evaluateAll((trs) => trs.map((t) => [...t.children].map((c) => c.textContent).join('=')))
+      check(frames.join('|') === 'robot/pelvis=pelvis|left_knee_link=left_knee_link|camera_tilt=—', `mapping: each frame has its link, and an unknown frame has none (${frames.join('|')})`)
+      check((await p.sees('it does not move the model from TF yet', 1000)) && (await p.btn('Use this mapping').count()) === 0, 'mapping: TF is said not to move the model, and cannot be used')
+
+      // l. a mapping whose topic is not there now is kept, and the page says what to do
+      await rig.pick('')
+      fake.unadvertise([1])
+      await sleep(400)
+      const sentBefore = fake.allFrames().length
+      await p.importFile('m.json', exported)
+      check(await p.sees('Imported the mapping. Its topic is not listed now; choose it when it is.'), `mapping: a mapping for a topic that is not listed says so (${await p.say()})`)
+      const sent = fake.allFrames().slice(sentBefore).map((f) => f.type)
+      check((await p.stored()) === savedText && sent.length === 0, `mapping: it is stored, and nothing is sent for it (${sent})`)
+
+      check(fake.badFrames().length === 0, `mapping: the page sent only the five message types it may (${fake.badFrames().length} others)`)
+      check(page.errors.length === 0, `mapping: no page errors (${page.errors[0] ?? ''})`)
+    } finally {
+      await page.close()
+    }
+  }
+
+  // m. posing by hand wins over the topic, and the topic comes back after it (a bridge that plays a recording, so posing is offered)
+  const byHand = async () => {
+    const r = await openMapping(browser, url, 1440, 900, 'dark', { source: 'replay' })
+    const q = partsOf(r.page)
+    try {
+      await q.btn('Use this mapping').click()
+      check(await q.loaded(), 'mapping, by hand: the 3D view loads')
+      await r.send({ left_knee_joint: 1.2 })
+      await q.shows('left_knee_joint', '1.200 rad')
+      const data = await settled(q.view)
+      await q.box.getByRole('button', { name: 'Pose joints' }).click()
+      const slider = r.page.locator('#pose-left_knee_joint')
+      const opened = await slider.waitFor({ timeout: 5000 }).then(() => true, () => false)
+      check(opened && Math.abs(Number(await slider.inputValue()) - (1.2 * 180) / Math.PI) < 0.1, `mapping, by hand: posing starts from the topic's angle (${opened ? await slider.inputValue() : 'no slider'}°)`)
+      check((await q.badge()) === 'Posed by hand — not live data', `mapping, by hand: the badge says so while both are active (${await q.badge()})`)
+      await slider.focus()
+      await slider.press('Home')
+      const hand = await settled(q.view)
+      await r.send({ left_knee_joint: 0.4 })
+      check((await q.shows('left_knee_joint', '0.400 rad')) && (await settled(q.view)).equals(hand), 'mapping, by hand: a new message of the topic does not move the posed model')
+      await r.send({ left_knee_joint: 1.2 })
+      await q.box.getByRole('button', { name: 'Stop posing' }).click()
+      const after = await settled(q.view)
+      await r.send({ left_knee_joint: 1.2 })
+      check(await q.says(FROM), `mapping, by hand: after Stop posing the topic moves the model again (${await q.badge()})`)
+      check(after.equals(data), "mapping, by hand: and the topic's picture is back, exactly")
+      check(r.fake.badFrames().length === 0 && r.page.errors.length === 0, `mapping, by hand: nothing else sent, no page errors (${r.page.errors[0] ?? ''})`)
+    } finally {
+      await r.page.close()
+    }
+  }
+
+  // n. leaving the workbench takes the topic's pose away: the G1 view shows the G1's data again, not the topic's joints
+  const leaving = async () => {
+    const r = await openMapping(browser, url, 1440, 900, 'dark')
+    const q = partsOf(r.page)
+    const g1 = r.page.locator('section[aria-label$="digital twin"]')
+    const g1View = g1.getByRole('img', { name: /^3D view/ })
+    const toG1 = async () => {
+      await r.page.getByRole('button', { name: 'G1 monitor', exact: true }).click()
+      await r.page.waitForSelector('#topics', { state: 'detached', timeout: 10000 })
+      await r.page.waitForFunction(() => !!document.querySelector('section[aria-label$="digital twin"] canvas') && !/Loading robot model/.test(document.body.innerText), null, { timeout: PAGE_READY_MS })
+      return settled(g1View)
+    }
+    try {
+      const rest = await toG1()
+      await r.page.locator('button[data-action=topics]').click()
+      await q.box.waitFor({ timeout: 10000 })
+      await r.pick(JOINT_TOPIC, 1)
+      await r.send({ left_knee_joint: 1.2 })
+      await q.btn('Use this mapping').click()
+      const loaded = await q.loaded()
+      await r.send({ left_knee_joint: 1.2 })
+      check(loaded && (await q.says(FROM)), 'mapping, leaving: the topic moves the model in the workbench')
+      const back = await toG1()
+      const text = await g1.innerText()
+      check(!text.includes(JOINT_TOPIC) && !/topic/i.test(text), 'mapping, leaving: the G1 view does not say the topic moves it')
+      check(back.equals(rest), "mapping, leaving: the G1 view is the picture from before the workbench, without the topic's knee")
+      // the page's own socket now gets the G1's frames (from the sample): the view follows them
+      await g1Data(r, 80)
+      check(!(await picture(g1View)).equals(rest), "mapping, leaving: the G1's own data moves the view again")
+      check(r.page.errors.length === 0, `mapping, leaving: no page errors (${r.page.errors[0] ?? ''})`)
+    } finally {
+      await r.page.close()
+    }
+  }
+
+  const importUrdf = async (page, name, urdf) => {
+    await page.locator('[data-action="settings"]').first().click()
+    await page.getByRole('button', { name: /Import model/ }).click()
+    await page.locator('input[type=file][accept*=".urdf"]').setInputFiles({ name: `${name}.urdf`, mimeType: 'text/xml', buffer: Buffer.from(urdf) })
+    const dialog = page.locator('[role=dialog]')
+    await dialog.getByText(new RegExp(`Imported ${name.replace(/_/g, ' ')}`)).waitFor({ timeout: PAGE_READY_MS })
+    await dialog.getByRole('button', { name: 'Done', exact: true }).click()
+    await dialog.waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+    await sleep(300)
+  }
+
+  // o. an imported robot gets a new id at each import: its layouts and its mapping are found again all the same, and not for another robot
+  const imported = async () => {
+    const r = await openMapping(browser, url, 1440, 900, 'dark', { choose: false })
+    const q = partsOf(r.page)
+    const menu = r.page.locator('section', { has: r.page.getByRole('heading', { name: /^Layouts for/ }) })
+    const listed = async () => (await menu.getByRole('combobox', { name: 'Layout', exact: true }).locator('option').allInnerTexts()).join('|')
+    const importRobot = async (name, third = false) => {
+      const link = (n) => `<link name="${n}"><visual><geometry><box size="0.1 0.1 0.3"/></geometry></visual></link>`
+      const urdf = `<?xml version="1.0"?>\n<robot name="${name}">${link('base')}${link('arm')}${link('slide')}
+<joint name="shoulder_joint" type="revolute"><parent link="base"/><child link="arm"/><origin xyz="0 0 0.3"/><axis xyz="0 1 0"/><limit lower="-1.5" upper="1.5" effort="1" velocity="1"/></joint>
+<joint name="lift_joint" type="prismatic"><parent link="base"/><child link="slide"/><origin xyz="0.3 0 0"/><axis xyz="0 0 1"/><limit lower="0" upper="0.2" effort="1" velocity="1"/></joint>${third ? `${link('hand')}<joint name="wrist_joint" type="revolute"><parent link="arm"/><child link="hand"/><axis xyz="0 1 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>` : ''}</robot>`
+      await importUrdf(r.page, name, urdf)
+    }
+    try {
+      await importRobot('lift_bot')
+      await r.pick(JOINT_TOPIC, 1)
+      await r.send({ 'robot/shoulder': 0.3, 'robot/lift': 0.1 }, JOINT_TOPIC, ['robot/lift', 'robot/shoulder'])
+      check(await q.sees('All 2 joints move with the topic.'), 'mapping, imported: a prefix and a missing _joint are matched')
+      check((await q.shows('lift_joint', '0.1000 m')) && (await q.shows('shoulder_joint', '0.300 rad')), 'mapping, imported: the sliding joint is read in metres, the turning one in radians')
+      await q.btn('Use this mapping').click()
+      await menu.getByLabel('Layout name').fill('Arm')
+      await menu.getByRole('button', { name: 'Save as…', exact: true }).click()
+      check((await listed()) === 'G1 monitor (built in)|Arm', `mapping, imported: a layout is saved for the imported robot (${await listed()})`)
+      const [dl] = await Promise.all([r.page.waitForEvent('download'), menu.getByRole('button', { name: 'Export', exact: true }).click()])
+      const layout = readFileSync(await dl.path(), 'utf8')
+
+      await importRobot('lift_bot')
+      check((await listed()) === 'G1 monitor (built in)|Arm', `imported again: its layout is still listed (${await listed()})`)
+      check((await q.sees('Using the mapping saved for this model.')) && (await q.btn('Stop').count()) === 1, 'imported again: its mapping is in use')
+      await menu.locator('input[type=file][accept*=json]').setInputFiles({ name: 'arm.json', mimeType: 'application/json', buffer: Buffer.from(layout) })
+      await r.page.waitForFunction(() => /Imported Arm|another robot/.test(document.body.innerText), null, { timeout: 5000 }).catch(() => {})
+      check(/Imported Arm/.test(await menu.getByRole('status').innerText()), `imported again: the exported layout is taken (${await menu.getByRole('status').innerText()})`)
+
+      // a file of the same name can be another robot: it is not moved by the first one's mapping, and using its own leaves that one alone
+      const firstOnly = await q.stored()
+      await importRobot('lift_bot', true)
+      check((await q.btn('Stop').count()) === 0 && (await q.btn('Use this mapping').count()) === 1, 'another robot of the same name is not moved by the mapping of the first')
+      await q.btn('Use this mapping').click()
+      const both = JSON.parse(await q.stored())
+      const [firstKey, firstMapping] = Object.entries(JSON.parse(firstOnly))[0]
+      check(Object.keys(both).length === 2 && JSON.stringify(both[firstKey]) === JSON.stringify(firstMapping), `and its own mapping does not replace it (${Object.keys(both)})`)
+
+      await importRobot('other_bot')
+      check((await listed()) === 'G1 monitor (built in)' && (await q.btn('Stop').count()) === 0, `another imported robot has neither the layout nor the mapping (${await listed()})`)
+      await menu.locator('input[type=file][accept*=json]').setInputFiles({ name: 'arm.json', mimeType: 'application/json', buffer: Buffer.from(layout) })
+      await r.page.waitForFunction(() => /Imported Arm|another robot/.test(document.body.innerText), null, { timeout: 5000 }).catch(() => {})
+      check(/another robot/.test(await menu.getByRole('status').innerText()) && (await listed()) === 'G1 monitor (built in)', 'another imported robot: the layout of the first is refused')
+      check(r.page.errors.length === 0, `mapping, imported: no page errors (${r.page.errors[0] ?? ''})`)
+    } finally {
+      await r.page.close()
+    }
+  }
+
+  // p. a LowState has no joint names. With the bridge's motor names each joint reads its own motor; without them the page says it is a guess.
+  const lowState = async () => {
+    const TOPIC = '/lowstate'
+    const SCHEMA = `unitree_hg/MotorState[] motor_state\n${SEP}MSG: unitree_hg/MotorState\nfloat32 q\n`
+    const joint = (name, child) => `<link name="${child}"/><joint name="${name}" type="revolute"><parent link="base"/><child link="${child}"/><axis xyz="0 1 0"/><limit lower="-1" upper="1" effort="1" velocity="1"/></joint>`
+    const urdf = `<?xml version="1.0"?>\n<robot name="knee_bot"><link name="base"/>${joint('right_knee_joint', 'right')}${joint('left_knee_joint', 'left')}</robot>`
+    const motors = F.T.G1_29DOF_PROFILE.joints.map((j) => j.id)
+    for (const named of [true, false]) {
+      const r = await openMapping(browser, url, 1440, 900, 'dark', { choose: false, limits: named ? {} : { jointNames: [] } })
+      const q = partsOf(r.page)
+      const how = named ? 'LowState, motors named' : 'LowState, motors not named'
+      try {
+        r.fake.advertise([{ id: 5, topic: TOPIC, type: 'unitree_hg/msg/LowState', schema: SCHEMA, rateHz: 20 }])
+        await importUrdf(r.page, 'knee_bot', urdf)
+        await r.pick(TOPIC, 5)
+        r.fake.publish(TOPIC, F.T.encode(SCHEMA, { motor_state: motors.map((_, i) => ({ q: i / 100 })) }), BASE_NS)
+        const place = (id, inFile) => ((named ? motors.indexOf(id) : inFile) / 100).toFixed(3)
+        const [right, left] = [place('right_knee_joint', 0), place('left_knee_joint', 1)]
+        check((await q.shows('right_knee_joint', `${right} rad`)) && (await q.shows('left_knee_joint', `${left} rad`)), `${how}: the knees read ${right} and ${left} rad (${await q.row('right_knee_joint')} / ${await q.row('left_knee_joint')})`)
+        const byName = await q.box.getByText('Joints matched to motors by name').count()
+        const guess = await q.box.getByText('Motor order not checked: LowState has no joint names').count()
+        check(byName === (named ? 1 : 0) && guess === (named ? 0 : 1), `${how}: the page says how the motors were found (by name ${byName}, not checked ${guess})`)
+        check(r.page.errors.length === 0, `${how}: no page errors (${r.page.errors[0] ?? ''})`)
+      } finally {
+        await r.page.close()
+      }
+    }
+  }
+
+  // q. nothing runs off the side, with the model moving and the table open
+  const size = (w, h) => async () => {
+    const r = await openMapping(browser, url, w, h, 'dark')
+    const q = partsOf(r.page)
+    try {
+      await q.btn('Use this mapping').click()
+      await q.loaded()
+      await q.box.locator('summary').click()
+      const s = await sideways(r.page)
+      check(!s.page && !s.main && !s.first, `mapping, ${w}x${h}: nothing runs off the side (${s.first})`)
+      const out = await q.box.evaluate((sec) => {
+        const b = sec.getBoundingClientRect()
+        const off = [...sec.querySelectorAll('button,select,input:not([type=file]),canvas')].find((e) => e.getClientRects().length > 0 && (e.getBoundingClientRect().right > b.right + 1 || e.getBoundingClientRect().left < b.left - 1))
+        return b.left < 0 || b.right > innerWidth + 1 ? 'the section' : off ? `${off.tagName} ${off.textContent?.slice(0, 30)}` : ''
+      })
+      check(out === '', `mapping, ${w}x${h}: the section and its controls are inside the window (${out})`)
+      const v = await q.view.boundingBox()
+      check(v !== null && v.width >= 200 && v.height >= 200, `mapping, ${w}x${h}: the 3D view has room (${v ? `${Math.round(v.width)}x${Math.round(v.height)}` : 'none'})`)
+      check(r.page.errors.length === 0, `mapping, ${w}x${h}: no page errors (${r.page.errors[0] ?? ''})`)
+    } finally {
+      await r.page.close()
+    }
+  }
+
+  // each part has its own page and its own bridge, so two run at a time (more are slower: the pages share one software renderer)
+  const queue = [flow, byHand, leaving, imported, lowState, size(320, 700), size(390, 844), size(768, 1024), size(1440, 900)]
+  const lane = async () => {
+    for (let next = queue.shift(); next; next = queue.shift()) await next()
+  }
+  await Promise.all([lane(), lane()])
+  check(F.T.MAPPING_STORAGE_KEY === STORE, 'mapping: (the storage key the checks read is the one the page uses)')
+}
+
+/**
+ * check-a11y, section 7: axe on the start screen, the live list, the recording's list, the inspector, the layout menu and the joint mapping in all three themes at 320, 768 and 1600 px;
  * the keyboard walk on each (every stop named, on screen, uncovered and marked); and the topic-name box as a combobox.
  */
 export async function topicsA11yCases({ browser, url, check, axeSource, tags, stopOf }) {
@@ -763,6 +1260,17 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       await rig.page.getByRole('status').filter({ hasText: 'Saved Walk' }).waitFor({ timeout: 5000 })
       return rig.page
     },
+    // a topic moving the 3D model, one joint's link open and the table of all joints open
+    mapping: async (w, h, theme) => {
+      const rig = await openMapping(browser, url, w, h, theme)
+      const box = rig.page.locator('section', { has: rig.page.getByRole('heading', { name: 'Move the 3D model with a topic' }) })
+      await box.getByRole('button', { name: 'Use this mapping', exact: true }).click()
+      await box.locator('canvas').waitFor({ timeout: PAGE_READY_MS })
+      await box.getByText('Loading robot model…').waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+      await box.locator('label', { hasText: /^Joint(?! topic)/ }).locator('select').selectOption('left_knee_joint')
+      await box.locator('summary').click()
+      return rig.page
+    },
   }
   let runs = 0
   for (const theme of ['dark', 'light', 'contrast']) {
@@ -785,7 +1293,7 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       }
     }
   }
-  check(runs === 45, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot and the layout menu`)
+  check(runs === 54, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu and the joint mapping`)
 
   // the keyboard: Tab from the top of the surface; each stop has a name, is on screen, is not covered and shows a focus mark
   for (const [kind, make] of Object.entries(KINDS)) {
@@ -813,6 +1321,10 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       if (kind === 'layouts') {
         for (const name of ['Apply', 'Save as', 'Export', 'Import']) check(stops.some((s) => s.what.includes(name)), `keyboard, layouts: ${name} is reached`)
         check(stops.some((s) => s.what.startsWith('select') && s.what.includes('G1 monitor (built in)')) && stops.some((s) => /Layout name/.test(s.what)), 'keyboard, layouts: the layout list and the name box are reached')
+      }
+      if (kind === 'mapping') {
+        for (const name of ['Stop', 'Export mapping', 'Import mapping', 'Forget the saved mapping']) check(stops.some((s) => s.what.includes(name)), `keyboard, mapping: ${name} is reached`)
+        check(stops.filter((s) => s.what.startsWith('select')).length >= 4 && stops.some((s) => /Reversed/.test(s.what)) && stops.some((s) => /Offset/.test(s.what)) && stops.some((s) => s.what.startsWith('summary')), 'keyboard, mapping: the topic, the joint, its topic joint, sign, unit, offset and the table are reached')
       }
       if (kind === 'live') {
         check(stops.some((s) => s.what.includes('#topic-entry')), 'keyboard, live: the topic-name box is reached')

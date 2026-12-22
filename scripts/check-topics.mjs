@@ -17,7 +17,7 @@ function check(ok, what) {
   }
 }
 
-const b = await rolldown({ input: fileURLToPath(new URL('scripts/topics-harness.ts', root)), logLevel: 'silent' })
+const b = await rolldown({ input: fileURLToPath(new URL('scripts/topics-harness.ts', root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } } })
 const { output } = await b.generate({ format: 'esm' })
 await b.close()
 const code = output[0].code
@@ -830,6 +830,7 @@ run().catch((e) => { window.__out = { error: String(e) } })
       windowS: 30,
       opts: { '/a|position[0]': { mode: 'average', degrees: false } },
       inspected: '/b',
+      jointTopic: '/a',
     }
     const l = T.layoutFromState(state, RK, 'now', (path) => ({ mode: 'raw', degrees: T.isAngleField(path) }))
     check(T.checkLayoutObject(l, RK).ok, 'layout from the workbench: what is captured is itself a good layout')
@@ -837,7 +838,8 @@ run().catch((e) => { window.__out = { error: String(e) } })
     check(l.panels[0].kind === 'inspector' && l.panels[0].topic === '/b' && pl.window === 30 && pl.fields.length === 2, 'layout from the workbench: the inspected topic, the window and every plotted field')
     check(pl.fields[0].mode === 'average' && pl.fields[0].degrees === false && pl.fields[1].mode === 'raw' && pl.fields[1].degrees === true, 'layout from the workbench: a field with options keeps them; one without gets the plot\'s own default (an angle in degrees)')
     check(same2(l.shown, state.shown), 'layout from the workbench: every shown topic with its rate')
-    check(T.layoutFromState({ ...state, plotted: [], inspected: null }, RK, 'n', () => ({ mode: 'raw', degrees: false })).panels.length === 0, 'layout from the workbench: nothing plotted and nothing inspected is no panel')
+    check(same2(l.panels[2], { kind: 'model', topic: '/a' }) && l.panels.length === 3, 'layout from the workbench: the topic that moves the 3D model')
+    check(T.layoutFromState({ ...state, plotted: [], inspected: null, jointTopic: null }, RK, 'n', () => ({ mode: 'raw', degrees: false })).panels.length === 0, 'layout from the workbench: nothing plotted and nothing inspected is no panel')
   }
 
   // applying a layout to the workbench: as few changes as possible
@@ -924,13 +926,311 @@ run().catch((e) => { window.__out = { error: String(e) } })
     check(r.notPlotted === 2 && Object.keys(r.opts).length === 0, 'layout apply: a field the plot would not take is counted, and gets no options')
   }
   {
-    // a topic that only a plot or the inspector names is shown too, at the default rate; a model panel alone asks for nothing
+    // a topic that only a plot, the inspector or the 3D model names is shown too, at the default rate
     const l = mk({ panels: [{ kind: 'plot', window: 5, fields: [{ topic: '/p', path: 'v', mode: 'raw', degrees: false }] }, { kind: 'model', topic: '/m' }], shown: [] })
     const want = T.stateFromLayout(l)
-    check(same2(want.shown, [{ topic: '/p', maxHz: 50 }]) && want.windowS === 5 && want.inspect === null, 'layout state: a plotted topic that is not listed is shown at the default rate; a model panel adds nothing yet')
-    const t = target([], [])
-    T.applyLayout(t, mk({ panels: [{ kind: 'model', topic: '/m' }], shown: [] }))
-    check(t.log.length === 0, 'layout apply: a model panel alone changes nothing')
+    check(same2(want.shown, [{ topic: '/p', maxHz: 50 }, { topic: '/m', maxHz: 50 }]) && want.windowS === 5 && want.inspect === null && want.model === '/m', 'layout state: a topic only a plot or the 3D model names is shown at the default rate')
+    const r = T.applyLayout(target([], []), mk({ panels: [{ kind: 'model', topic: '/m' }], shown: [] }))
+    check(r.model === '/m', 'layout apply: says which topic moves the 3D model')
+    check(T.applyLayout(target([], []), mk({ panels: [], shown: [] })).model === null, 'layout apply: a layout with no model panel moves no model')
+  }
+}
+
+// --- moving the 3D model with a topic: the suggestion, the file, the storage, the order audit and the pose --------------------
+{
+  const G1 = T.G1_29DOF_PROFILE.joints
+  const g1Names = G1.map((j) => j.id)
+  const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b)
+  const near = (a, b) => Math.abs(a - b) < 1e-12
+  const pairs = (links) => Object.fromEntries(links.map((l) => [l.joint, l.source]))
+  const J = (id, over = {}) => ({ id, ...over })
+  const L = (joint, source, over = {}) => ({ joint, source, sign: 1, offset: 0, unit: 'rad', ...over })
+  // a fixed shuffle, so the result can be worked out by hand and is the same every time
+  const shuffled = (list) => list.map((_, i) => list[(i * 11 + 3) % list.length])
+
+  // the topic's joints
+  const js = T.readJoints('sensor_msgs/msg/JointState', roundTrip(JOINT, { ...jointMsg, name: g1Names }))
+  check(js.names.length === 29 && eq(js.names, g1Names) && near(js.positions[28], 2.8), 'mapping: a decoded JointState gives its 29 names and positions')
+  check(eq(T.readJoints('sensor_msgs/msg/JointState', { name: ['a', 'b', 'a', ''], position: [1] }), { names: ['a', 'b'], positions: [1, NaN] }) && Number.isNaN(T.readJoints('sensor_msgs/msg/JointState', { name: ['a', 'b'], position: [1] }).positions[1]), 'mapping: a name twice counts once, an empty name does not count, and a joint with no position has none (not 0)')
+  const low = T.readJoints('unitree_hg/msg/LowState', { motor_state: [{ q: 0.5 }, { q: 'x' }, null] })
+  check(eq(low.names, ['motor_state[0]', 'motor_state[1]', 'motor_state[2]']) && low.positions[0] === 0.5 && Number.isNaN(low.positions[1]) && Number.isNaN(low.positions[2]), 'mapping: a LowState gives one joint per motor, named by its path')
+  check(eq(T.readJoints('tf2_msgs/msg/TFMessage', { transforms: [{ child_frame_id: 'a' }, { child_frame_id: 'b' }] }).names, ['a', 'b']), 'mapping: a TFMessage gives its child frames')
+  check(T.readJoints('std_msgs/msg/String', { name: ['a'] }) === null && T.readJoints('sensor_msgs/msg/JointState', {}) === null && T.sourceKind('constructor') === null, 'mapping: another type, or a message without the field, names no joints')
+  check(T.readJoints('sensor_msgs/msg/JointState', { name: Array.from({ length: 600 }, (_, i) => `j${i}`), position: [] }).names.length === 512, 'mapping: at most 512 joints are read from a message')
+  check(['nav_msgs/msg/Odometry', 'sensor_msgs/msg/Imu'].every((t) => T.sourceKind(t) === 'base'), 'mapping: Odometry and Imu are for the base')
+
+  // the suggestion
+  const all29 = T.suggestJointStateMapping(shuffled(g1Names), G1)
+  check(all29.length === 29 && all29.every((l) => l.joint === l.source && l.sign === 1 && l.offset === 0 && l.unit === 'rad'), 'mapping: a JointState with the G1 names in any order maps 29 of 29, each to its own joint')
+  const arm = [J('shoulder_pan_joint'), J('elbow_joint'), J('Wrist-1'), J('rail', { slides: true })]
+  const sug = T.suggestJointStateMapping(['robot/elbow', 'robot/shoulder_pan_joint', 'robot/wrist_1_joint', 'rail', 'gripper'], arm)
+  check(eq(pairs(sug), { shoulder_pan_joint: 'robot/shoulder_pan_joint', elbow_joint: 'robot/elbow', 'Wrist-1': 'robot/wrist_1_joint', rail: 'rail' }), 'mapping: a robot/ prefix, a missing _joint and other punctuation still find the right joint')
+  check(sug.find((l) => l.joint === 'rail').unit === 'm', 'mapping: a sliding joint is read in metres')
+  const two = T.suggestJointStateMapping(['left/elbow', 'right/elbow', 'Elbow_Joint'], [J('elbow_joint')])
+  check(eq(pairs(two), { elbow_joint: 'Elbow_Joint' }), 'mapping: of several topic joints that mean one model joint only one is kept, the closest name')
+  check(eq(pairs(T.suggestJointStateMapping(['left/elbow', 'right/elbow'], [J('elbow_joint')])), { elbow_joint: 'left/elbow' }), 'mapping: two equally good topic joints: the first is kept, not both')
+  check(eq(pairs(T.suggestJointStateMapping(['elbow'], [J('elbow_joint'), J('Elbow')])), { elbow_joint: 'elbow' }), 'mapping: one topic joint is never given to two model joints')
+  check(eq(pairs(T.suggestJointStateMapping(['elbow_joint', 'elbow'], [J('elbow'), J('elbow_joint')])), { elbow: 'elbow', elbow_joint: 'elbow_joint' }), 'mapping: an exact name goes before a looser match')
+  check(T.suggestJointStateMapping(['joint_1', '/', ''], G1).length === 0, 'mapping: names that mean no joint of the model are not matched')
+  const motors = Array.from({ length: 35 }, (_, i) => `motor_state[${i}]`)
+  const lowMap = T.suggestLowStateMapping(motors, G1)
+  check(lowMap.length === 29 && lowMap.every((l) => l.source === `motor_state[${G1.find((j) => j.id === l.joint).sdkMotorIndex}]`), 'mapping: a LowState maps by the motor number of the G1 profile, 29 of 29')
+  check(T.suggestLowStateMapping(motors.slice(0, 10), G1).length === 10 && T.suggestLowStateMapping(motors, [J('a', { sdkMotorIndex: -1 }), J('b'), J('c', { sdkMotorIndex: 2 }), J('d', { sdkMotorIndex: 2 })]).length === 1, 'mapping: a joint with no motor, a motor the message does not have, or a motor already taken is left out')
+  check(eq([...T.matchNames(['robot/pelvis', 'map'], ['pelvis', 'torso_link'])], [['pelvis', 'robot/pelvis']]), 'mapping: a frame finds the link it means')
+
+  // the line about the motors of a LowState
+  {
+    const three = [J('hip'), J('knee'), J('foot')]
+    const byFile = three.map((j, i) => ({ ...j, name: j.id, sdkMotorIndex: i }))
+    const tied = (names) => T.matchMotorSlots(byFile, names)
+    const note = (names) => {
+      const m = tied(names)
+      const s = T.suggestLowStateMapping(motors, m.joints)
+      return T.motorNote('fileOrder', m.match, s, s)
+    }
+    const old = T.suggestLowStateMapping(motors, byFile)
+    check(T.motorNote(undefined, undefined, old, old) === null && T.motorNote('fixed', undefined, old, old) === null, 'motor note: none for a robot with a fixed motor order')
+    for (const m of [undefined, tied([]).match]) {
+      const n = T.motorNote('fileOrder', m, old, old)
+      check(n.warn && /^Motor order not checked: LowState has no joint names/.test(n.text), 'motor note: without motor names from the bridge the order is said to be unchecked')
+    }
+    const named = note(['knee', 'hip', 'foot'])
+    check(!named.warn && /^Joints matched to motors by name/.test(named.text), `motor note: motors the bridge named are not called unchecked (${named.text})`)
+    const less = note(['knee', 'hip'])
+    check(less.warn && /1 joint is not in the bridge’s motor list and shows no data: foot\./.test(less.text), `motor note: a joint the bridge has no motor for is named (${less.text})`)
+    const now = tied(['knee', 'hip', 'foot'])
+    const right = T.suggestLowStateMapping(motors, now.joints)
+    const stale = T.motorNote('fileOrder', now.match, old, right)
+    check(stale.warn && /^Not every joint reads the motor the bridge names for it\./.test(stale.text), `motor note: a mapping kept from before the bridge named its motors is not called matched by name (${stale.text})`)
+    check(!T.motorNote('fileOrder', now.match, right.map((l) => ({ ...l, sign: -1, offset: 1 })), right).warn, 'motor note: a changed sign or offset is not a changed motor')
+  }
+
+  // by hand
+  const base = [L('a', 's1', { sign: -1, offset: 0.5, unit: 'deg' }), L('b', 's2')]
+  const moved = T.relink(base, J('b'), 's1')
+  check(moved.takenFrom === 'a' && eq(moved.links, [L('b', 's1')]), 'mapping by hand: a topic joint given to another joint is taken from the one that had it, which is named')
+  const kept = T.relink(base, J('a'), 's9')
+  check(kept.takenFrom === null && eq(kept.links.find((l) => l.joint === 'a'), L('a', 's9', { sign: -1, offset: 0.5, unit: 'deg' })), 'mapping by hand: another topic joint keeps the sign, offset and unit')
+  check(eq(T.relink(base, J('a'), null).links, [L('b', 's2')]) && eq(T.relink([], J('c', { slides: true }), 's').links, [L('c', 's', { unit: 'm' })]), 'mapping by hand: none removes the link; a new one starts in the unit of its joint')
+  check(eq(T.editLink(base, 'b', { sign: -1 }), [base[0], L('b', 's2', { sign: -1 })]) && eq(T.setUnit([L('a', 'x'), L('r', 'y', { unit: 'm' })], [J('a'), J('r', { slides: true })], 'deg').map((l) => l.unit), ['deg', 'm']), 'mapping by hand: one joint is changed alone; a unit for all leaves a joint that cannot have it')
+
+  // the pose
+  const sample = { names: ['s1', 's2', 's3', 's4'], positions: Float64Array.from([90, 0.25, NaN, 250]) }
+  const pose = T.poseFromSample([L('a', 's1', { sign: -1, offset: 0.1, unit: 'deg' }), L('b', 's2'), L('c', 's3'), L('d', 's9'), L('e', 's4', { unit: 'mm' })], sample)
+  check(near(pose.get('a'), 0.1 - Math.PI / 2) && pose.get('b') === 0.25 && near(pose.get('e'), 0.25), 'mapping: the sign, the offset and the unit (deg, mm) change the pose as computed')
+  check(!pose.has('c') && !pose.has('d') && pose.size === 3, 'mapping: a joint with no number, or one that is not in the topic, is left out, not set to 0')
+
+  // coverage
+  const joints = ['a', 'b', 'c', 'd'].map((id) => J(id))
+  const links4 = [L('a', 's1'), L('b', 's9'), L('c', 's3')]
+  const cov = T.coverageOf(joints, links4, sample)
+  check(eq(cov.rows.map((r) => r.why), ['', 'its topic joint is not in the topic', 'the topic sends no position for it', 'no topic joint is matched to it']) && cov.moving === 1, 'coverage: every joint that does not move has its own reason')
+  check(eq(cov.extra, ['s2', 's4']), 'coverage: the topic joints that move nothing are listed')
+  check(T.coverageNote(cov, sample) === '3 joints have no data from the topic and do not move: b, c, d.', `coverage: the line counts and names them (${T.coverageNote(cov, sample)})`)
+  const cov0 = T.coverageOf(joints, links4, null)
+  check(cov0.moving === 0 && cov0.rows.every((r) => r.why === 'the topic has no data yet' && r.value === null) && T.coverageNote(cov0, null) === 'The topic has no data yet.', 'coverage: before the first message no joint is said to move')
+  const g1Sample = { names: g1Names, positions: new Float64Array(29) }
+  check(T.coverageNote(T.coverageOf(G1, all29, g1Sample), g1Sample) === 'All 29 joints move with the topic.', 'coverage: all 29 joints of the G1')
+  check(T.coverageNote(T.coverageOf(joints, [], { names: [], positions: [] }), { names: [], positions: [] }).includes('name no joints'), 'coverage: messages that name no joints are not called missing data')
+
+  // the order audit (P6)
+  const plainOrder = T.auditOrder(G1, T.suggestJointStateMapping(g1Names, G1), g1Names)
+  check(plainOrder.moved.length === 0 && plainOrder.rows.every((r, i) => r.modelIndex === i && r.dataIndex === i && !r.moved) && plainOrder.summary === 'Same order in the model and in the topic.', 'order audit: the G1 order against itself is the same order')
+  const lowOrder = T.auditOrder(G1, lowMap, motors)
+  check(lowOrder.moved.length === 0 && lowOrder.rows.every((r) => r.dataIndex === r.modelIndex), 'order audit: the G1 mapping of a LowState is unchanged: joint i is motor i')
+  for (const [what, list] of [['one shuffle', shuffled(g1Names)], ['another shuffle', shuffled(shuffled(g1Names))]]) {
+    const a = T.auditOrder(G1, T.suggestJointStateMapping(list, G1), list)
+    const want = g1Names.filter((n, i) => list.indexOf(n) !== i)
+    check(eq(a.moved, want) && want.length > 20 && a.rows.every((r, i) => r.joint === g1Names[i] && r.modelIndex === i && r.dataIndex === list.indexOf(r.joint) && r.moved === want.includes(r.joint)), `order audit: ${what}: both places of every joint, and exactly the ${want.length} moved ones are named`)
+    check(a.summary === `Order differs: ${want.length} joints are at another place in the topic than in the model.`, `order audit: ${what}: the summary counts them`)
+  }
+  const short = g1Names.slice(1)
+  const sh = T.auditOrder(G1, T.suggestJointStateMapping(short, G1), short)
+  check(sh.moved.length === 0 && sh.rows[0].dataIndex === null && sh.rows[1].dataIndex === 0 && sh.summary.startsWith('Same order, but the numbers differ'), 'order audit: one joint missing at the front moves the numbers, not the order')
+  check(T.auditOrder(G1, [], g1Names).summary === 'No joints to compare.', 'order audit: with nothing matched there is nothing to compare')
+
+  // the file
+  const good = { version: 1, modelId: 'unitree_g1', topic: '/joint_states', joints: [L(g1Names[0], 's0', { sign: -1, offset: 0.25, unit: 'deg' }), L(g1Names[1], 's1')] }
+  const back = T.validateMapping(T.mappingToJson(good), 'unitree_g1', G1)
+  check(back.ok && eq(back.mapping, good), 'mapping file: export and import give the same mapping')
+  const change = (f) => {
+    const m = structuredClone(good)
+    f(m)
+    return JSON.stringify(m)
+  }
+  const refused = [
+    ['not JSON', '{', /not valid JSON/],
+    ['a list', '[]', /not a ROCO joint mapping/],
+    ['another file of ROCO', JSON.stringify({ version: 1, robotKey: 'unitree_g1', name: 'x', panels: [], shown: [] }), /not a ROCO joint mapping/],
+    ['one more key', change((m) => (m.publish = true)), /not a ROCO joint mapping/],
+    ['a missing key', change((m) => delete m.topic), /not a ROCO joint mapping/],
+    ['another version', change((m) => (m.version = 2)), /version/],
+    ['another model', change((m) => (m.modelId = 'other')), /another model/],
+    ['a topic with markup', change((m) => (m.topic = '<img>')), /angle bracket/],
+    ['joints that are no list', change((m) => (m.joints = {})), /not a list/],
+    ['too many joints', change((m) => (m.joints = Array.from({ length: 513 }, (_, i) => L(`j${i}`, `s${i}`)))), /more than 512/],
+    ['a joint with one more key', change((m) => (m.joints[0].command = 1)), /missing or unknown keys/],
+    ['a joint name that is no text', change((m) => (m.joints[0].joint = 5)), /joint name/],
+    ['an empty topic joint', change((m) => (m.joints[0].source = ' ')), /joint name/],
+    ['a sign of 0', change((m) => (m.joints[0].sign = 0)), /sign/],
+    ['an offset out of range', change((m) => (m.joints[0].offset = 1001)), /offset/],
+    ['an offset that is text', change((m) => (m.joints[0].offset = '0')), /offset/],
+    ['an unknown unit', change((m) => (m.joints[0].unit = 'turns')), /unit/],
+    ['a model joint twice', change((m) => (m.joints[1].joint = m.joints[0].joint)), /twice/],
+    ['a topic joint twice', change((m) => (m.joints[1].source = m.joints[0].source)), /topic joint twice/],
+    ['a joint this model does not have', change((m) => (m.joints[0].joint = 'tail')), /does not have/],
+    ['millimetres for a turning joint', change((m) => (m.joints[0].unit = 'mm')), /does not fit/],
+    ['a file over 256 kB', JSON.stringify(good) + ' '.repeat(257 * 1024), /larger than 256 kB/],
+  ]
+  for (const [what, text, why] of refused) {
+    const c = T.validateMapping(text, 'unitree_g1', G1)
+    check(!c.ok && why.test(c.message) && !c.message.includes('<img>'), `mapping file: ${what} is refused with its reason (${c.ok ? 'taken' : c.message})`)
+  }
+
+  // the browser's storage
+  const box = (opts = {}) => {
+    const data = new Map(opts.raw === undefined ? [] : [[T.MAPPING_STORAGE_KEY, opts.raw]])
+    return {
+      data,
+      getItem: (k) => {
+        if (opts.throwGet) throw new Error('blocked')
+        return data.get(k) ?? null
+      },
+      setItem: (k, v) => {
+        if (opts.throwSet) throw new Error('quota')
+        data.set(k, v)
+      },
+    }
+  }
+  const st = box()
+  check(T.loadMapping(st, 'unitree_g1', G1).mapping === null && T.saveMapping(st, good).ok && eq(T.loadMapping(st, 'unitree_g1', G1), { mapping: good, broken: false }), 'mapping storage: what was saved is loaded')
+  check(T.loadMapping(st, 'other', G1).mapping === null, 'mapping storage: a mapping of another model is not given')
+  check(T.loadMapping(st, 'unitree_g1', G1.slice(1)).mapping === null, 'mapping storage: a saved mapping that names a joint the model no longer has is not used')
+  T.saveMapping(st, { ...good, modelId: 'other', topic: '/b' })
+  T.saveMapping(st, { ...good, topic: '/c' })
+  check(T.loadMapping(st, 'unitree_g1', G1).mapping.topic === '/c' && T.loadMapping(st, 'other', G1).mapping.topic === '/b', 'mapping storage: a model has one mapping, the newest, and the others keep theirs')
+  check(T.deleteMapping(st, 'unitree_g1').ok && T.loadMapping(st, 'unitree_g1', G1).mapping === null && T.loadMapping(st, 'other', G1).mapping !== null, 'mapping storage: deleting one leaves the others')
+  const many = box()
+  for (let i = 0; i < 51; i++) T.saveMapping(many, { ...good, modelId: `m${i}` })
+  check(T.loadMapping(many, 'm0', G1).mapping === null && T.loadMapping(many, 'm1', G1).mapping !== null && T.loadMapping(many, 'm50', G1).mapping !== null, 'mapping storage: past 50 models the one saved longest ago goes')
+  for (const [what, raw] of [['not JSON', '{'], ['a list', '[]'], ['one bad mapping', JSON.stringify({ unitree_g1: good, x: { version: 9 } })], ['a mapping under the wrong name', JSON.stringify({ other: good })]]) {
+    const b2 = box({ raw })
+    const l = T.loadMapping(b2, 'unitree_g1', G1)
+    const r = T.saveMapping(b2, good)
+    const d = T.deleteMapping(b2, 'unitree_g1')
+    check(l.mapping === null && l.broken && !r.ok && !d.ok && b2.data.get(T.MAPPING_STORAGE_KEY) === raw, `mapping storage: a stored value that is ${what} is said to be unreadable and never overwritten`)
+  }
+  check(!T.saveMapping(box({ throwSet: true }), good).ok && T.loadMapping(box({ throwGet: true }), 'unitree_g1', G1).broken, 'mapping storage: a browser that refuses is reported, not thrown')
+  check(!T.saveMapping(box(), { ...good, joints: [L('a', 's'), L('b', 's')] }).ok, 'mapping storage: a bad mapping is not saved')
+  check(T.modelKey('imported_my_arm_mb3k2x9q') === 'imported_my_arm' && T.modelKey('unitree_g1') === 'unitree_g1', 'layout storage: an imported model keeps its name when the same file is imported again')
+  {
+    const arm = [J('shoulder'), J('lift', { slides: true })]
+    const key = (joints, id = 'imported_robot_mb3k2x9q') => T.mappingKey(id, joints)
+    const mine = key(arm)
+    check(/^imported_robot_[0-9a-f]{8}$/.test(mine) && key(arm.map((j) => ({ ...j, sdkMotorIndex: 7 })), 'imported_robot_zz9k2x00') === mine, `mapping storage: the same file imported again, or with other motor slots, has the same key (${mine})`)
+    const others = [[...arm, J('wrist')], [arm[1], arm[0]], [arm[0], J('lift')], [J('shoulder2'), arm[1]], []]
+    check(new Set([mine, ...others.map((o) => key(o))]).size === others.length + 1, 'mapping storage: a model of the same name with other joints has a key of its own')
+    check(T.mappingKey('unitree_g1', G1) === 'unitree_g1' && T.mappingKey('unitree_g1', G1.slice(1)) === 'unitree_g1', 'mapping storage: a built-in robot goes by its id')
+    const long = key(arm, `imported_${'r'.repeat(5000)}_mb3k2x9q`)
+    const two = box()
+    const first = { version: 1, modelId: mine, topic: '/a', joints: [L('shoulder', 's')] }
+    T.saveMapping(two, first)
+    T.saveMapping(two, { ...first, modelId: key(others[0]), topic: '/b' })
+    check(T.loadMapping(two, mine, arm).mapping.topic === '/a' && T.loadMapping(two, key(others[0]), others[0]).mapping.topic === '/b', 'mapping storage: two models called "robot" keep their own mappings')
+    check(T.saveMapping(two, { ...first, modelId: long }).ok && T.loadMapping(two, long, arm).mapping !== null, `mapping storage: a very long name still gives a key that can be stored (${long.length} characters)`)
+  }
+
+  // the pose the render loop applies
+  const robot = (at) => {
+    const r = { writes: 0, joints: {} }
+    for (const [name, v] of Object.entries(at))
+      r.joints[name] = {
+        jointValue: [v],
+        setJointValue(x) {
+          r.writes++
+          this.jointValue = [x]
+        },
+      }
+    return r
+  }
+  const at = (r) => Object.fromEntries(Object.entries(r.joints).map(([n, j]) => [n, j.jointValue[0]]))
+  const M = (o) => new Map(Object.entries(o))
+  {
+    let told = 0
+    const off = T.subscribeTopicPose(() => told++)
+    T.setTopicPose('p', '/t', M({ a: 1 }), 'live')
+    const v1 = T.getTopicPose().version
+    T.setTopicPose('p', '/t', M({ a: 1 }), 'live')
+    check(T.getTopicPose().version === v1 && told === 1, 'topic pose: the same values again are not a new version')
+    T.setTopicPose('p', '/t', M({ a: 1.1 }), 'live')
+    check(T.getTopicPose().version > v1 && told === 2, 'topic pose: another value is')
+    T.setTopicPose('p', '/t2', M({ a: 1.1 }), 'live')
+    check(T.getTopicPose().topic === '/t2' && told === 3, 'topic pose: another topic is, with its own name')
+    check(T.topicPoseNote('p') === 'From topic /t2' && T.topicPoseNote('q') === '', 'topic pose: the view names the topic, on its own robot only')
+    const v3 = T.getTopicPose().version
+    T.setTopicPose('p', '/t2', M({ a: 1.1 }), 'silent')
+    check(told === 4 && T.topicPoseNote('p') === 'Last values from topic /t2', `topic pose: a topic that stopped sending is not said to be the source now (${T.topicPoseNote('p')})`)
+    check(T.getTopicPose().version === v3, 'topic pose: falling silent is not a new version, so the render loop writes nothing')
+    T.setTopicPose('p', '/t2', M({ a: 1.1 }), 'silent')
+    check(told === 4, 'topic pose: silent twice is told once')
+    T.setTopicPose('p', '/t2', M({}), 'waiting')
+    check(T.topicPoseNote('p') === 'Waiting for topic /t2' && told === 5, 'topic pose: before the first message the view says it waits')
+    T.stopTopicPose()
+    T.stopTopicPose()
+    check(T.getTopicPose() === null && T.topicPoseNote('p') === '' && told === 6, 'topic pose: stopping ends it, once')
+    off()
+  }
+  {
+    const r = robot({ a: 0.1, b: 0.2, c: 0.3 })
+    const s = T.newPoseState()
+    const smooth = new Map()
+    const topic = { values: M({ a: 1, b: 2, zz: 9 }), version: 1 }
+    const frame = (hand, tp, dataBack = false) => T.applyPose(s, r, hand, tp, dataBack, smooth)
+    check(!frame(null, null) && r.writes === 0, 'render loop: with no pose nothing is written, and the data path keeps the joints')
+    for (let i = 0; i < 100; i++) frame(null, topic)
+    check(r.writes === 2 && eq(at(r), { a: 1, b: 2, c: 0.3 }), `render loop: 100 frames of one version write each joint once (${r.writes} writes for 2 joints)`)
+    frame(null, { values: M({ a: 1.5, b: 2 }), version: 2 })
+    check(at(r).a === 1.5 && smooth.get('a') === 1.5, 'render loop: a new version is applied')
+    frame(null, { values: M({ b: 2 }), version: 3 })
+    check(at(r).a === 0.1, 'render loop: a joint the topic no longer names goes back, instead of holding an old value')
+    const hand = { values: M({ a: 7, b: 8, c: 9 }), version: 3 }
+    check(frame(hand, { values: M({ a: 5, b: 5 }), version: 4 }) && eq(at(r), { a: 7, b: 8, c: 9 }), 'render loop: posing by hand wins when both are active, also with the same version number')
+    const w = r.writes
+    frame(hand, { values: M({ a: 6, b: 6 }), version: 5 })
+    check(r.writes === w && at(r).a === 7, 'render loop: new topic values do not touch a robot posed by hand')
+    frame(null, { values: M({ a: 6, b: 6 }), version: 5 })
+    check(eq(at(r), { a: 6, b: 6, c: 0.3 }), 'render loop: when posing by hand stops the topic has the joints again')
+    check(!frame(null, null) && eq(at(r), { a: 0.1, b: 0.2, c: 0.3 }), 'render loop: when the pose ends every joint is back where it was')
+  }
+  {
+    const r = robot({ a: 0.1 })
+    const s = T.newPoseState()
+    const smooth = new Map()
+    T.applyPose(s, r, null, { values: M({ a: 1 }), version: 1 }, true, smooth)
+    const w = r.writes
+    check(!T.applyPose(s, r, null, null, true, smooth) && r.writes === w && smooth.get('a') === 1, 'render loop: when live G1 data takes over, the joints are left to it, and it eases from the pose')
+  }
+  {
+    // a gripper: urdf-loader moves finger `b` along with `a` (a mimic joint), at twice its value
+    const gripper = () => {
+      const r = robot({ a: 0.1, b: 0.2 })
+      const own = r.joints.a.setJointValue
+      r.joints.a.setJointValue = function (x) {
+        own.call(this, x)
+        r.joints.b.jointValue = [2 * x]
+      }
+      return r
+    }
+    const back = (what, ...frames) => {
+      const r = gripper()
+      const s = T.newPoseState()
+      frames.forEach((values, i) => T.applyPose(s, r, null, { values: M(values), version: i + 1 }, false, new Map()))
+      T.applyPose(s, r, null, null, false, new Map())
+      check(eq(at(r), { a: 0.1, b: 0.2 }), `render loop: a joint that follows another goes back to its own place, not to where the other took it, ${what} (${JSON.stringify(at(r))})`)
+    }
+    back('when the topic has both', { a: 1, b: 2 })
+    back('when the topic names it later', { a: 1 }, { a: 1, b: 2 })
+    back('when it comes first in the topic', { b: 2, a: 1 })
   }
 }
 

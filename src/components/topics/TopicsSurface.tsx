@@ -6,7 +6,11 @@ import type { FieldEntry } from '../../topics/fieldIndex'
 import { MAX_FIELDS } from '../../topics/fieldRing'
 import { isAngleField, type SeriesOptions } from '../../topics/series'
 import { applyLayout, layoutFromState, type Layout } from '../../topics/layouts'
+import { modelKey } from '../../topics/mapping'
 import { HOSTED, telemetryService } from '../../services/telemetryStream'
+import type { ConnectionStatus } from '../../types/telemetry'
+import type { RobotProfile } from '../../config/robotRegistry'
+import type { SceneQuality } from '../DigitalTwin'
 import { TopicList } from './TopicList'
 import { TopicEntry } from './TopicEntry'
 import { FieldSearch } from './FieldSearch'
@@ -14,6 +18,7 @@ import { McapOpen } from './McapOpen'
 import { Inspector } from './Inspector'
 import { TopicPlot } from './TopicPlot'
 import { LayoutMenu } from './LayoutMenu'
+import { MappingPanel } from './MappingPanel'
 import { useRecording } from './useRecording'
 
 interface TopicsSurfaceProps {
@@ -22,9 +27,13 @@ interface TopicsSurfaceProps {
   wsUrl: string
   /** A recording chosen on the start screen. */
   initialFile: File | null
-  /** The robot the layouts are kept for (the active profile's id), and its name. */
-  robotKey: string
-  robotLabel: string
+  /** The robot whose layouts and joint mapping are kept, and whose 3D model a topic can move. */
+  profile: RobotProfile
+  // for the 3D view, passed on as they are
+  status: ConnectionStatus
+  quality: SceneQuality
+  canPose: boolean
+  onFilesDropped: (files: File[]) => void
   onBack: () => void
 }
 
@@ -38,7 +47,7 @@ const fmtSpan = (ns: bigint) => {
  * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens. It is a separate surface
  * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
  */
-export default function TopicsSurface({ sample, wsUrl, initialFile, robotKey, robotLabel, onBack }: TopicsSurfaceProps) {
+export default function TopicsSurface({ sample, wsUrl, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
   // one store (one second socket and one worker) per page address; the app keys this component by the address
   const store = useMemo(
     () =>
@@ -86,6 +95,8 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, robotKey, ro
   const inspected = snap.shown.some((s) => s.topic === picked) ? picked : (snap.shown[0]?.topic ?? null)
   const plottedHere = useMemo(() => new Set(snap.plotted.filter((p) => p.topic === inspected).map((p) => p.path)), [snap.plotted, inspected])
 
+  // an imported robot has a new id at each import: its layouts are kept under the part that stays
+  const robotKey = modelKey(profile.id)
   const capture = (name: string): Layout => {
     const now = store.liveState()
     const first = now.shown.some((s) => s.topic === picked) ? picked : (now.shown[0]?.topic ?? null)
@@ -96,6 +107,7 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, robotKey, ro
     if (r.windowS !== null) setWindowS(r.windowS)
     setOpts(r.opts)
     if (r.inspect) setPicked(r.inspect)
+    store.mapJoints(r.model)
     setPlotNote('')
     return r.notPlotted > 0 ? `${r.notPlotted} fields could not be plotted.` : ''
   }
@@ -149,7 +161,7 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, robotKey, ro
           )}
         </div>
 
-        {live && <LayoutMenu robotKey={robotKey} robotLabel={robotLabel} capture={capture} apply={applySaved} onBuiltIn={onBack} />}
+        {live && <LayoutMenu robotKey={robotKey} robotLabel={profile.name} capture={capture} apply={applySaved} onBuiltIn={onBack} />}
         {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
         <FieldSearch channels={recording ? recording.channels : snap.channels} onPlot={live ? plot : undefined} onInspect={live ? inspect : undefined} />
         {live && plotNote && <p role="status" className="text-sm text-warn-ink">{plotNote}</p>}
@@ -169,6 +181,7 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, robotKey, ro
         )}
         {live && inspected && <Inspector topic={inspected} message={snap.latest.get(inspected)} plotted={plottedHere} onPlot={(path) => plotField(inspected, path)} />}
         {live && snap.shown.length > 0 && <TopicPlot store={store} plotted={snap.plotted} windowS={windowS} onWindow={setWindowS} opts={opts} onOpts={setOpts} />}
+        {live && <MappingPanel key={profile.id} store={store} snap={snap} profile={profile} status={feed} quality={quality} canPose={canPose} onFilesDropped={onFilesDropped} />}
         <TopicList
           channels={recording ? recording.channels : snap.channels}
           shown={recording ? [] : snap.shown}

@@ -1,5 +1,5 @@
 // Saved layouts of the topic workbench: which topics are shown (and how often), which fields are plotted (and how drawn), the plot
-// window, and which topic the inspector shows. A layout is kept in this browser (localStorage, per robot) and can be exported to,
+// window, which topic the inspector shows, and which topic moves the 3D model. A layout is kept in this browser (localStorage, per robot) and can be exported to,
 // and imported from, a JSON file. Nothing here is sent anywhere, and a layout has no way to publish or command anything.
 //
 // An imported file is untrusted: it is checked in full (size, shape, every key, every string) before anything is kept, and the
@@ -33,7 +33,7 @@ export interface LayoutField {
 export type Panel =
   | { kind: 'inspector'; topic: string }
   | { kind: 'plot'; window: number; fields: LayoutField[] }
-  /** Kept for the 3D view of a topic (step 8); until then it is read and ignored. */
+  /** The topic whose joints move the 3D model. How they are matched is not here: that is the model's mapping (mapping.ts). */
   | { kind: 'model'; topic: string }
 
 export interface LayoutShown {
@@ -54,16 +54,16 @@ export type Checked = { ok: true; layout: Layout } | { ok: false; message: strin
 const MODES: readonly string[] = ['raw', 'rate', 'average']
 const refuse = (message: string): { ok: false; message: string } => ({ ok: false, message })
 
-const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
+export const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v)
 
 /** true when `o` has exactly the keys `keys` (no more, none missing). */
-const hasKeys = (o: Record<string, unknown>, keys: readonly string[]): boolean => {
+export const hasKeys = (o: Record<string, unknown>, keys: readonly string[]): boolean => {
   const own = Object.keys(o)
   return own.length === keys.length && keys.every((k) => Object.prototype.hasOwnProperty.call(o, k))
 }
 
 /** A string a layout may hold: not empty, short, and with no angle bracket, so it can never be read as markup. */
-const goodText = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= LAYOUT_LIMITS.text && !/[<>]/.test(v)
+export const goodText = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0 && v.length <= LAYOUT_LIMITS.text && !/[<>]/.test(v)
 
 const BAD_TEXT = 'A name or topic in the layout is empty, too long, or holds an angle bracket.'
 
@@ -131,7 +131,7 @@ export function checkLayoutObject(v: unknown, robotKey?: string): Checked {
   return { ok: true, layout: { version: 1, robotKey: v.robotKey, name: v.name, panels, shown } }
 }
 
-const byteLength = (s: string): number => new TextEncoder().encode(s).length
+export const byteLength = (s: string): number => new TextEncoder().encode(s).length
 
 /** Reads the text of a layout file. Checks the size first, so a huge file is never parsed. `robotKey`: the robot now open; a layout for another one is refused. */
 export function validateLayout(text: string, robotKey?: string): Checked {
@@ -250,6 +250,8 @@ export interface WorkbenchState {
   /** The options of each plotted field, by `topic|path`; a field with none is drawn raw. */
   opts: Record<string, SeriesOptions>
   inspected: string | null
+  /** The topic whose joints move the 3D model. */
+  jointTopic: string | null
 }
 
 /** A field with no options of its own is drawn as the plot draws it (raw; in degrees when the field is an angle): `fallback` gives that. */
@@ -266,6 +268,7 @@ export function layoutFromState(state: WorkbenchState, robotKey: string, name: s
       }),
     })
   }
+  if (state.jointTopic) panels.push({ kind: 'model', topic: state.jointTopic })
   return { version: 1, robotKey, name, panels, shown: state.shown.map((s) => ({ topic: s.topic, maxHz: s.maxHz })) }
 }
 
@@ -276,6 +279,7 @@ export interface Wanted {
   fields: LayoutField[]
   windowS: number | null
   inspect: string | null
+  model: string | null
 }
 
 export function stateFromLayout(layout: Layout): Wanted {
@@ -289,10 +293,14 @@ export function stateFromLayout(layout: Layout): Wanted {
   const fields: LayoutField[] = []
   let windowS: number | null = null
   let inspect: string | null = null
+  let model: string | null = null
   for (const p of layout.panels) {
     if (p.kind === 'inspector') {
       add(p.topic)
       inspect ??= p.topic
+    } else if (p.kind === 'model') {
+      add(p.topic)
+      model ??= p.topic
     } else if (p.kind === 'plot') {
       windowS ??= p.window
       for (const f of p.fields) {
@@ -301,7 +309,7 @@ export function stateFromLayout(layout: Layout): Wanted {
       }
     }
   }
-  return { shown, fields, windowS, inspect }
+  return { shown, fields, windowS, inspect, model }
 }
 
 /** The few calls applying a layout makes on the store. */
@@ -317,6 +325,8 @@ export interface LayoutTarget {
 export interface Applied {
   windowS: number | null
   inspect: string | null
+  /** The topic that moves the 3D model; null when the layout names none, or one past the cap of shown topics. */
+  model: string | null
   opts: Record<string, SeriesOptions>
   /** Fields that could not be plotted (the plot is full). */
   notPlotted: number
@@ -353,5 +363,5 @@ export function applyLayout(target: LayoutTarget, layout: Layout): Applied {
     }
     opts[key] = { mode: f.mode, degrees: f.degrees }
   }
-  return { windowS: want.windowS, inspect: want.inspect, opts, notPlotted }
+  return { windowS: want.windowS, inspect: want.inspect, model: want.model !== null && wantTopic.has(want.model) ? want.model : null, opts, notPlotted }
 }

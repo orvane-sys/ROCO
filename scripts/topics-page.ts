@@ -48,6 +48,7 @@ w.__snap = () => {
     latest: Object.fromEntries([...s.latest].map(([k, v]) => [k, { ns: String(v.receiveNs), text: JSON.stringify(v.value, plain) }])),
     notes: s.notes,
     g1: s.g1,
+    joints: s.joints && { topic: s.joints.topic, ns: String(s.joints.receiveNs), names: s.joints.names, positions: Array.from(s.joints.positions) },
   }
 }
 w.__ring = (key: string) => {

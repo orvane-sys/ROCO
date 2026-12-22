@@ -2,7 +2,7 @@
 // that survives means a rule has no check behind it.
 //
 //   node scripts/check-topics-live-mutants.mjs
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
 const script = fileURLToPath(new URL('check-topics-live.mjs', import.meta.url))
@@ -25,19 +25,37 @@ const MUTANTS = [
   ['one message per subscription is kept over the byte bound', 'pending.ts', 'if (l.length > 0 && (!worst', 'if (false && (!worst'],
   ['the worker is fed while it is busy', 'topicStore.ts', 'if (this.inFlight || !this.worker', 'if (!this.worker'],
   ['every inspected message is decoded, not the newest', 'liveDecoder.ts', 'lastOf.get(r.channelId) === i', 'true'],
+  ['only the newest message moves the 3D model', 'liveDecoder.ts', 'const joints = r.channelId === this.jointChannel', 'const joints = r.channelId === this.jointChannel && lastOf.get(r.channelId) === i'],
+  ['joints that are no longer sent stay for ever', 'liveDecoder.ts', 'if (ns - j.ns > JOINT_GONE_NS)', 'if (false)'],
+  ['the number of joints has no bound', 'liveDecoder.ts', '|| this.joints.size < MAPPING_LIMITS.joints', '|| true'],
+  ['joints read with an old schema are kept', 'liveDecoder.ts', 'if (id === this.jointChannel) this.forgetJoints()', ''],
+  ['an id handed to another topic still moves the model', 'liveDecoder.ts', 'if (id === this.jointChannel) this.setJoints(null)', ''],
+  ['choosing another topic keeps the joints of the old one', 'topicStore.ts', 'this.jointTopic = topic\n    this.joints = null', 'this.jointTopic = topic'],
+  ['a topic that left the list keeps its joints', 'topicStore.ts', 'if (!list.some((c) => c.topic === this.jointTopic)) this.joints = null', ''],
+  ['a decoder that died keeps the joints', 'topicStore.ts', 'this.joints = null\n        this.note(', 'this.note('],
 ]
 
+/** One run of the checks with a broken page. */
+function run(env) {
+  return new Promise((resolve) => {
+    const p = spawn(process.execPath, [script], { env, timeout: 120000 })
+    let text = ''
+    p.stdout.on('data', (d) => (text += d))
+    p.stderr.on('data', (d) => (text += d))
+    p.on('close', (status) => resolve({ status, text }))
+  })
+}
+
 let survivors = 0
-for (const [what, file, from, to] of MUTANTS) {
+async function tryMutant([what, file, from, to]) {
   // the Node layer is quick and catches most; the send guard also has to be caught in the browser, where the page itself tries to publish
   const guard = from === '!allowed.has(message.type)'
   const env = { ...process.env, TOPICS_MUTANT: JSON.stringify({ file, from, to }), TOPICS_LAYER: guard ? '' : 'node' }
-  const r = spawnSync(process.execPath, [script], { env, encoding: 'utf8', timeout: 120000 })
-  const text = (r.stdout ?? '') + (r.stderr ?? '')
+  const { status, text } = await run(env)
   if (/the mutant does not apply/.test(text)) {
     console.error(`MUTANT DOES NOT APPLY: ${what}`)
     survivors++
-  } else if (r.status === 0) {
+  } else if (status === 0) {
     console.error(`SURVIVED: ${what}`)
     survivors++
   } else if (guard && !/^FAIL: browser:/m.test(text)) {
@@ -48,5 +66,12 @@ for (const [what, file, from, to] of MUTANTS) {
     console.log(`caught (${fails || 'crash'}): ${what}`)
   }
 }
+// a run mostly waits, so a few go side by side
+const queue = [...MUTANTS]
+await Promise.all(
+  Array.from({ length: 4 }, async () => {
+    for (let m = queue.shift(); m; m = queue.shift()) await tryMutant(m)
+  }),
+)
 console.log(`topics-live mutants: ${MUTANTS.length - survivors} of ${MUTANTS.length} caught`)
 if (survivors) process.exit(1)

@@ -127,6 +127,7 @@ export function buildProfileFromParsedRobot(
       maxEffort,
       defaultPos,
       sdkMotorIndex: idx < MOTOR_COUNT ? idx : -1,
+      ...(joint.jointType === 'prismatic' ? { slides: true } : {}),
     })
   })
 
