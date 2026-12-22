@@ -10,15 +10,18 @@
 //      1600 px, nothing off the side at 320 px, and the keyboard reaches each of its controls
 //   7. the topic workbench: axe on the start screen, the live topic list, a recording's list, the inspector, the layout menu
 //      and the joint mapping in all three themes at 320, 768 and 1600 px, the keyboard walk on each, and the topic-name box as a combobox
+//   8. reduced motion, asked for by the system: nothing on the page animates
+//   9. a state is never told by colour alone
 // It needs a screen reader for the rest; docs/screen-reader-test.md is the script for that.
 //
 //   npm run build && npm run check:a11y
 import { readFileSync } from 'node:fs'
-import { PAGE_READY_MS, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
+import { PAGE_READY_MS, drawCheaply, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
 import { topicsA11yCases } from './lib-topics-ui.mjs'
 
 const axeSource = readFileSync(new URL('../node_modules/axe-core/axe.min.js', import.meta.url), 'utf8')
 const { url, browser, close } = await startBrowser('check-a11y')
+drawCheaply(browser)
 const { check, finish } = tally()
 
 /** Each keyboard stop: what it is, whether it has a name, is on screen and uncovered, and shows a focus mark. */
@@ -349,6 +352,118 @@ try {
 
   // 7. The topic workbench (scripts/lib-topics-ui.mjs): axe, the keyboard walk and the topic-name combobox
   await topicsA11yCases({ browser, url, check, axeSource, tags: TAGS, stopOf })
+
+  // 8. "Reduce motion" in the system settings: every class in the page's CSS that animates stands still, nothing on the page loops, and
+  // the tour jumps to its target instead of gliding. Negative: without the setting the same classes move and the tour glides.
+  for (const motion of ['reduce', 'no-preference']) {
+    const page = await browser.newPage({ viewport: { width: 1366, height: 768 }, reducedMotion: motion })
+    await guardCsp(page)
+    await page.addInitScript(() => {
+      window.__scrolls = []
+      const scroll = Element.prototype.scrollIntoView
+      Element.prototype.scrollIntoView = function (o) {
+        window.__scrolls.push(o?.behavior ?? 'auto')
+        return scroll.call(this, o)
+      }
+    })
+    await page.goto(url)
+    await page.getByRole('dialog').getByRole('button', { name: 'Next' }).click({ timeout: PAGE_READY_MS })
+    await page.waitForTimeout(500)
+    const seen = await page.evaluate(() => {
+      const classes = new Set()
+      const read = (rules) => {
+        for (const r of rules) {
+          if (r.selectorText && /animation(-name)?:/.test(r.cssText)) for (const [c] of r.selectorText.matchAll(/\.(?:[\w-]|\\.)+/g)) classes.add(c.slice(1).replace(/\\/g, ''))
+          if (r.cssRules) read(r.cssRules)
+        }
+      }
+      for (const s of document.styleSheets) read(s.cssRules)
+      const probe = document.body.appendChild(document.createElement('div'))
+      const moving = [...classes].filter((c) => {
+        probe.className = c
+        return getComputedStyle(probe).animationName !== 'none'
+      })
+      probe.remove()
+      const loops = document.getAnimations().filter((a) => a.playState === 'running' && a.effect?.getComputedTiming().iterations === Infinity).length
+      return { classes: [...classes], moving, loops, glides: window.__scrolls.filter((b) => b === 'smooth').length, scrolls: window.__scrolls.length }
+    })
+    const at = `reduced motion, ${motion}`
+    check(seen.classes.length >= 4 && seen.scrolls > 0, `${at}: the animated classes and the tour's scrolling were found (${seen.classes.join(', ')}; ${seen.scrolls})`)
+    if (motion === 'reduce') {
+      check(seen.moving.length === 0, `${at}: no class animates (${seen.moving.join(', ')})`)
+      check(seen.loops === 0, `${at}: nothing on the page loops (${seen.loops})`)
+      check(seen.glides === 0, `${at}: the tour does not glide (${seen.glides})`)
+    } else {
+      check(seen.moving.includes('animate-spin') && seen.moving.length >= 2, `${at}: the page's animated classes move (${seen.moving.join(', ')})`)
+      check(seen.glides > 0, `${at}: the tour glides (${seen.glides})`)
+    }
+    await page.close()
+  }
+
+  // 9. No warning or fault by colour alone (WCAG 1.4.1): an icon or a dot in a warning or critical colour stands beside words, and a
+  // number in one has a word for its state in its own table row or card. Read on the sample and on a JSON bridge that sends a warm, a
+  // critical and an overloaded joint.
+  {
+    /** The visible elements in a warning or critical colour whose state is not said in words. */
+    const wordless = () => {
+      const words = (s) => /\p{L}{3,}/u.test(s)
+      const state = /warm|critical|high|elevated|locked|no data|tripped|above|fault/i
+      const toned = [...document.querySelectorAll('body *')].filter((e) => e.getClientRects().length > 0 && /(^|\s)(bg|text|border)-(warn|crit)(-[a-z]+)?(\/\d+)?(\s|$)/.test(e.getAttribute('class') ?? ''))
+      const bad = toned.filter((e) => {
+        const own = e.textContent.trim()
+        if (words(own)) return false
+        if (/\d/.test(own)) return !state.test(e.closest('tr, li, [class*=rounded-xl]')?.textContent ?? '')
+        let up = e.parentElement
+        while (up && up.textContent.trim() === '') up = up.parentElement
+        return !words(up?.textContent ?? '')
+      })
+      return { toned: toned.length, bad: bad.map((e) => `${e.tagName.toLowerCase()} "${e.textContent.trim().slice(0, 30)}" ${e.getAttribute('class').slice(0, 60)}`) }
+    }
+    const look = async (page, at) => {
+      const r = await page.evaluate(wordless)
+      check(r.bad.length === 0, `colour alone, ${at}: ${r.bad.join(' | ')}`)
+      return r.toned
+    }
+    const sample = await open(1600, 900)
+    for (const ws of ['Run', 'Analyze', 'Review']) {
+      await tab(sample, ws)
+      await look(sample, `sample, ${ws}`)
+    }
+    await sample.close()
+
+    const page = await browser.newPage({ viewport: { width: 1600, height: 900 } })
+    await guardCsp(page)
+    await page.addInitScript(() => localStorage.setItem('roco.tour.v1', '1'))
+    let timer = 0
+    const joints = [
+      { id: 'left_hip_pitch_joint', position: 0, temperature: 55, torque: 45 },
+      { id: 'left_knee_joint', position: 0, temperature: 90, torque: 139 },
+    ]
+    await page.routeWebSocket(/:18797\//, (ws) => {
+      timer = setInterval(() => ws.send(JSON.stringify({ timestamp: Date.now(), joints, pingLatency: 400, batteryPercentage: 5 })), 50)
+    })
+    try {
+      await page.goto(url.replace('?demo=1', '?ws=' + encodeURIComponent('ws://127.0.0.1:18797/')))
+      const grid = page.locator('section[aria-labelledby=actuators-heading]')
+      await grid.getByText('Critical').first().waitFor({ timeout: PAGE_READY_MS })
+      const toggle = grid.getByRole('button', { name: /^(Detailed cards|Compact list)$/ })
+      const first = await look(page, 'hot joints, first view')
+      await toggle.click()
+      await page.waitForTimeout(400)
+      const second = await look(page, 'hot joints, other view')
+      check(first >= 4 && second >= 4, `colour alone: both views showed joints in warning colours (${first}, ${second})`)
+      // negative: a number in red with only its name beside it is found, one with its state in words is not
+      await page.evaluate(() => {
+        const list = document.body.appendChild(document.createElement('ul'))
+        list.innerHTML = '<li>Temperature <span class="text-crit-ink">91 °C</span></li><li>Temperature <span class="text-warn-ink">56 °C</span> (Warm)</li>'
+      })
+      const planted = await page.evaluate(wordless)
+      check(planted.bad.length === 1 && planted.bad[0].includes('91'), `colour alone, negative: only the number in red without a word is found (${planted.bad.join(' | ')})`)
+    } finally {
+      clearInterval(timer)
+      await page.close()
+    }
+  }
 } finally {
   await close()
 }

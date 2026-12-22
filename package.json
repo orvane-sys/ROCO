@@ -13,6 +13,7 @@
     "check:topics-hosted": "node scripts/check-topics-hosted.mjs",
     "check:import": "node scripts/check-import.mjs && node scripts/check-hostile-files.mjs && node scripts/check-import-corpus.mjs",
     "perf:load": "node scripts/perf-load.mjs",
+    "perf:workbench": "node scripts/perf-workbench.mjs",
     "soak": "node scripts/soak.mjs",
     "preview": "vite preview"
   },

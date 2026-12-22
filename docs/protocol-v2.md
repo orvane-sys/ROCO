@@ -167,6 +167,11 @@ page can lower `maxHz` and try again.
 allows about 4 such images a second. Stage 1.3 adds throttled image preview and point clouds. It measures those before
 the byte cap is frozen.
 
+**What the page takes in (measured 2026-12-22).** Chrome on a 14-core laptop, one shown topic, a local WebSocket: raw 640×480 `rgb8`
+images and 1 MB point clouds arrived at 100 MB/s with none lost, and 99 of 100 frames were drawn within 17 ms. Asked for 200 MB/s,
+the page got 171 MB/s and took 573 of 585 images. So up to 100 MB/s the page is not the limit. The bridge and the network are not measured
+yet, and the cap stays provisional until they are.
+
 **Measured cost at the caps.**
 - S1, native cyclonedds 0.10.2 bridge, 2000 messages/s: 15% of one core with no clients, 28% with two. Latency from
   stamp to client was p50 0.2 ms and p99 about 0.4 ms.

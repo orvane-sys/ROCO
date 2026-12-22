@@ -3,15 +3,17 @@
 // workspace's note shows once, and every palette command has a visible control. It uses the Chrome or Chromium on this PC (playwright-core downloads no browser).
 //
 //   npm run build && npm run check:layout        (CHROME_PATH=/path/to/chrome to choose a browser)
+//   node scripts/check-layout.mjs 9 15           only the sections whose names start with these; CHECK_JOBS=1 runs them one at a time
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
-import { PAGE_READY_MS, REPORT_XACRO, guardCsp, openImportReport, startBrowser, tally } from './lib-browser.mjs'
+import { PAGE_READY_MS, REPORT_XACRO, drawCheaply, guardCsp, openImportReport, runSections, startBrowser, tally } from './lib-browser.mjs'
 import { topicsLayoutCases, topicsMappingCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
+drawCheaply(browser)
 const { check, finish } = tally()
 
 const SEEN_ALL = { intros: ['run', 'analyze', 'review'] }
@@ -60,6 +62,10 @@ const measure = (page) =>
     }
   })
 
+// The sections below each open pages of their own, so several run at the same time (runSections in lib-browser.mjs).
+const sections = []
+const section = (name, run) => sections.push({ name, run })
+
 try {
   // 1. From xl: the page does not scroll, the dock is on screen below the workspace, the header and nav keep their size.
   for (const [w, h, cockpit] of [
@@ -67,7 +73,7 @@ try {
     [1600, 900, 420],
     [1366, 768, 340],
     [1280, 800, 370],
-  ]) {
+  ]) section(`1 ${w}x${h}`, async () => {
     const page = await open(w, h)
     for (const ws of ['Run', 'Analyze', 'Review']) {
       await tab(page, ws)
@@ -84,7 +90,7 @@ try {
     }
     check(page.errors.length === 0, `${w}x${h}: no page errors (${page.errors[0] ?? ''})`)
     await page.close()
-  }
+  })
 
   // 2. Below xl: one scroll, the replay row sticks to the bottom edge, header and bar keep their size down to 640.
   for (const [w, h] of [
@@ -92,7 +98,7 @@ try {
     [768, 900],
     [640, 900],
     [390, 844],
-  ]) {
+  ]) section(`2 ${w}x${h}`, async () => {
     const page = await open(w, h)
     for (const ws of ['Run', 'Review']) {
       await tab(page, ws)
@@ -113,10 +119,10 @@ try {
       check(m.timeline.bottom <= m.vh + 0.5, `${at}: the end of the page shows the whole timeline`)
     }
     await page.close()
-  }
+  })
 
   // 3. B10: the header and the workspace do not move while the recording plays (fastest speed, so the whole recording goes by).
-  {
+  section('3', async () => {
     const page = await open(1280, 800)
     const speed = page.getByRole('combobox', { name: 'Speed' })
     await speed.selectOption(await speed.evaluate((el) => el.options[el.options.length - 1].value))
@@ -140,7 +146,7 @@ try {
     )
     check(seen.length === 1, `while playing, the header and workspace keep one size and place (saw ${seen.join(', ')})`)
     await page.close()
-  }
+  })
 
   // 4. The worst the header can say, injected into the page: it stays one row and the bar stays one row.
   for (const [w, h] of [
@@ -149,7 +155,7 @@ try {
     [1024, 768],
     [768, 900],
     [640, 900],
-  ]) {
+  ]) section(`4 ${w}x${h}`, async () => {
     const page = await open(w, h)
     await page.evaluate(() => {
       const group = document.querySelector('[role=group][aria-label="Robot state and alert status"]')
@@ -182,10 +188,10 @@ try {
     check(Math.round(m.nav.height) === 57, `${at}: workspace bar is 57 px (${m.nav.height})`)
     check(!m.hscroll, `${at}: no sideways scroll`)
     await page.close()
-  }
+  })
 
   // 5. Every stage tab is in view in the right column of Run, at the top and at the end of its scroll.
-  {
+  section('5', async () => {
     const page = await open(1366, 768)
     await tab(page, 'Run')
     const inView = () =>
@@ -217,10 +223,10 @@ try {
     }
     check(covered >= 4, `stage tabs: checked at ${covered} scroll positions with the card showing`)
     await page.close()
-  }
+  })
 
   // 6. The workspace notes: shown once per workspace, kept after a reload, back when the saved value is damaged.
-  {
+  section('6', async () => {
     const page = await open(1366, 768, null)
     const note = () => page.locator('[role=note]:has(button[aria-label^="Dismiss the note about"])')
     const noteText = async () => ((await note().count()) ? await note().innerText() : null)
@@ -246,11 +252,11 @@ try {
     await bad.waitForSelector('section[aria-labelledby=replay-heading]', { timeout: PAGE_READY_MS })
     check((await bad.locator('[role=note]:has(button[aria-label^="Dismiss the note about"])').count()) === 1, 'a damaged saved value: the note shows again and the page works')
     await bad.close()
-  }
+  })
 
   // 6b. A jump while paused shows the target of the new moment: the joint table's target column after a jump to a moment is the same
   // whichever moment the jump came from (it once kept the old target, because the page did not draw the frame that carries it).
-  {
+  section('6b', async () => {
     const page = await open(1600, 900)
     await tab(page, 'Analyze')
     const play = page.locator('section[aria-labelledby=replay-heading] button').first()
@@ -273,11 +279,11 @@ try {
     check(back === first, 'paused: the target at 10 s is the same after a jump from 40 s as after a jump from the start')
     check(page.errors.length === 0, `no page errors during the jumps (${page.errors.join('; ')})`)
     await page.close()
-  }
+  })
 
   // 6c. The 3D view's badge while paused (its longest text): the replay position is shown whole and inside the badge, at the widths
   // the operator test uses (it once ran past the badge's edge at 1440 px).
-  for (const [w, h] of [[1440, 900], [1366, 768]]) {
+  for (const [w, h] of [[1440, 900], [1366, 768]]) section(`6c ${w}x${h}`, async () => {
     const page = await open(w, h)
     const play = page.locator('section[aria-labelledby=replay-heading] button').first()
     if ((await play.textContent())?.includes('Pause')) await play.click()
@@ -290,14 +296,14 @@ try {
     })
     check(fit !== null && fit.whole && fit.inside, `${w}x${h}: the paused replay position is whole and inside the 3D view's badge (${JSON.stringify(fit)})`)
     await page.close()
-  }
+  })
 
   // 7a. Phones: every button in the bar is on screen (none cut off at the edge), the header is short, and the tone, voice and battery
   // menu works: opens, switches, closes on Escape (focus back on its button), on a click outside, and when Tab leaves it.
   for (const [w, h] of [
     [320, 700],
     [390, 844],
-  ]) {
+  ]) section(`7a ${w}x${h}`, async () => {
     const page = await open(w, h)
     const at = `${w}x${h}`
     const buttons = await page.evaluate(() =>
@@ -336,19 +342,19 @@ try {
     for (let i = 0; i < 6; i++) await page.keyboard.press('Tab')
     check((await trigger.getAttribute('aria-expanded')) === 'false', `${at}: Tab out of the menu closes it`)
     await page.close()
-  }
+  })
 
   // 7. Larger text (reported, not a pass mark: the page may scroll here, that is its safety net).
-  {
+  section('7', async () => {
     const page = await open(1366, 768, { ...SEEN_ALL, textScale: 130 })
     const m = await measure(page)
     console.log(`check-layout: text at 130 % on 1366x768: header ${Math.round(m.header.height)} px, workspace ${Math.round(m.panel.height)} px, page scrolls ${Math.max(0, Math.round(m.overflow))} px`)
     check(!m.hscroll, 'text at 130 %: no sideways scroll')
     await page.close()
-  }
+  })
 
   // 8. Every palette command has a control on screen (src/config/actions.ts says where): visible on its workspace, or in its dialog.
-  {
+  section('8', async () => {
     const src = readFileSync(new URL('../src/config/actions.ts', import.meta.url), 'utf8')
     const actions = [...src.matchAll(/\{ id: '([a-z0-9-]+)'.*?place: '([a-z-]+)'/g)].map((m) => ({ id: m[1], place: m[2] }))
     const page = await open(1600, 900)
@@ -383,9 +389,9 @@ try {
     await page.keyboard.press('Escape')
     check(page.errors.length === 0, `actions: no page errors (${page.errors[0] ?? ''})`)
     await page.close()
-  }
+  })
 
-  {
+  section('8.2', async () => {
     // the Content Security Policy is on and lets the page work: nothing is blocked while the sample plays and the robot's meshes
     // load (WebAssembly), and a script added afterwards does not run and is reported, which shows the guard sees what it blocks
     const page = await open(1366, 768)
@@ -404,7 +410,7 @@ try {
     await page.waitForTimeout(200)
     check(!ran && page.errors.length === 1 && /CSP blocked inline \(script-src/.test(page.errors[0]), `CSP: a script added later does not run and is reported (ran: ${ran}; ${page.errors.join('; ')})`)
     await page.close()
-  }
+  })
 
   // 9. The import dialog's report and xacro arguments: inside the window at every width, the report downloads as text, and the
   // arguments form imports the same file again with the value typed in.
@@ -413,7 +419,7 @@ try {
     [390, 844],
     [768, 1024],
     [1366, 768],
-  ]) {
+  ]) section(`9 ${w}x${h}`, async () => {
     const page = await open(w, h)
     const at = `import dialog ${w}x${h}`
     const removeFile = await openImportReport(page)
@@ -451,11 +457,11 @@ try {
     check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
     await page.close()
     removeFile()
-  }
+  })
 
   // arguments named like Object.prototype's members are needed like any other, the report is not a live region (a screen
   // reader would read all of it at each change), and Import again on a file changed since it was chosen says so in words
-  {
+  section('9.2', async () => {
     const page = await open(1366, 768)
     const at = 'import dialog, odd names'
     const dir = mkdtempSync(join(tmpdir(), 'roco-dialog-'))
@@ -496,11 +502,11 @@ try {
       await page.close()
       rmSync(dir, { recursive: true, force: true })
     }
-  }
+  })
 
   // the first visit does not load the importer: its chunk is fetched only when the import dialog opens. Checked by chunk name
   // and by a word only the MJCF converter has, so a converter merged into another chunk is caught too.
-  {
+  section('9.3', async () => {
     const at = 'cold load'
     const page = await browser.newPage({ viewport: { width: 1366, height: 768 } })
     const errors = []
@@ -538,10 +544,10 @@ try {
     } finally {
       await page.close()
     }
-  }
+  })
 
   // files dropped on the 3D view open the import dialog, so its report is seen; a drop that carries no files opens nothing
-  {
+  section('9.4', async () => {
     const page = await open(1366, 768)
     const at = 'drop'
     const drop = (withFile) =>
@@ -601,11 +607,11 @@ try {
     } finally {
       await page.close()
     }
-  }
+  })
 
   // a GitHub link (src/utils/githubSource.ts): a shared link only fills the field; Look up and Fetch and import ask the two hosts
   // the CSP allows, answered here by fakes (nothing reaches GitHub); any other host is blocked by the CSP before a request is made
-  {
+  section('9.5', async () => {
     const at = 'github'
     const SHA = 'c'.repeat(40)
     const STL = 'solid arm\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 0.1 0 0\nvertex 0 0.1 0\nendloop\nendfacet\nendsolid arm\n'
@@ -839,10 +845,10 @@ try {
     } finally {
       await page.close()
     }
-  }
+  })
 
   // a robot with no movable joints (a drone) imports as one rigid body: its joint table says so, not "Waiting for telemetry…"
-  {
+  section('9.6', async () => {
     const page = await open(1366, 768)
     const at = 'rigid robot'
     const dir = mkdtempSync(join(tmpdir(), 'roco-rigid-'))
@@ -883,7 +889,7 @@ try {
       await page.close()
       rmSync(dir, { recursive: true, force: true })
     }
-  }
+  })
 
   // 10. Posing by hand (sample paused, so only the sliders move the robot): the joint panel and its badge fit the 3D view with no
   // sideways scroll on a phone and on a desktop; a slider changes the picture; Stop posing gives back the exact picture of the data.
@@ -915,7 +921,7 @@ try {
   for (const [w, h] of [
     [390, 844],
     [1366, 768],
-  ]) {
+  ]) section(`10 ${w}x${h}`, async () => {
     const page = await open(w, h)
     const at = `posing ${w}x${h}`
     try {
@@ -1017,10 +1023,10 @@ try {
     } finally {
       await page.close()
     }
-  }
+  })
   // The robot switched while posing and while its model still loads (a slow mesh route stands in for a slow network): posing stops,
   // the loader shows and there is no Pose joints button until the new model has loaded, then the sliders are the new robot's own.
-  {
+  section('10.2', async () => {
     const page = await open(1366, 768)
     const at = 'switching the robot during its load'
     try {
@@ -1065,8 +1071,8 @@ try {
     } finally {
       await page.close()
     }
-  }
-  {
+  })
+  section('10.3', async () => {
     const page = await open(1366, 768)
     const at = 'posing an imported robot'
     const dir = mkdtempSync(join(tmpdir(), 'roco-pose-'))
@@ -1142,8 +1148,8 @@ try {
       await page.close()
       rmSync(dir, { recursive: true, force: true })
     }
-  }
-  {
+  })
+  section('10.4', async () => {
     const page = await open(390, 844)
     const at = 'a robot with nothing to pose'
     const dir = mkdtempSync(join(tmpdir(), 'roco-pose-'))
@@ -1184,12 +1190,12 @@ try {
       await page.close()
       rmSync(dir, { recursive: true, force: true })
     }
-  }
+  })
 
   // 11. Nothing goes to a bridge before its first message. A read-only bridge says so in its hello, always its first message;
   // the drive panel's 50 Hz loop must not reach it in the gap after the socket opens (the fake bridge waits 1 s before it speaks).
   // A drive bridge (tools/sim-drive: no hello) still gets the drive commands once its first robot frame has come.
-  {
+  section('11', async () => {
     const b = await rolldown({ input: new URL('../src/services/recordedBridge.ts', import.meta.url).pathname, logLevel: 'silent' })
     const { output } = await b.generate({ format: 'esm' })
     await b.close()
@@ -1256,12 +1262,12 @@ try {
         await page.close()
       }
     }
-  }
+  })
 
   // 12. A value the bridge does not send is shown as not sent, never invented: a JSON bridge that leaves out the ping, the battery
   // and every joint temperature gives "Ping —", "Battery: no data" and "—" / "No data" (it used to show 18 ms, 85% and 38 °C).
   // Negative: the same bridge sending them shows them.
-  {
+  section('12', async () => {
     const bridgeUrl = url.replace('?demo=1', '?ws=' + encodeURIComponent('ws://127.0.0.1:18798/'))
     for (const [kind, frame] of [
       ['nothing sent', () => ({ timestamp: Date.now(), joints: [] })],
@@ -1329,18 +1335,20 @@ try {
         await page.close()
       }
     }
-  }
+  })
 
   // 13. The topic workbench (scripts/lib-topics-ui.mjs): the start screen's four routes, the topic list from a recording and from a fake
   // v2 bridge at a phone, a tablet and a desktop width, and the cold load: the sample page and the start screen fetch none of the
   // workbench's code, and the sample opens no socket.
-  await topicsLayoutCases({ browser, url, check })
+  section('13', () => topicsLayoutCases({ browser, url, check }))
 
   // 14. Saved layouts of the workbench: save, reload, apply, export, import, refusals, the built-in choice (scripts/lib-topics-ui.mjs).
-  await topicsSavedLayoutCases({ browser, url, check })
+  section('14', () => topicsSavedLayoutCases({ browser, url, check }))
 
   // 15. A topic that moves the 3D model: the match, the order audit, use, change, save, export, import, posing by hand (scripts/lib-topics-ui.mjs).
-  await topicsMappingCases({ browser, url, check })
+  section('15', () => topicsMappingCases({ browser, url, check }))
+
+  await runSections('check-layout', sections, check)
 } finally {
   await close()
 }
