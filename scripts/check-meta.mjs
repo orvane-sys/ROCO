@@ -192,6 +192,9 @@ check(/- dependency-name: "@types\/node"\n\s+update-types: \["version-update:sem
 const ci = read('.github/workflows/ci.yml')
 check(/^on:\n  push:\n(?:\s*#.*\n)*    branches-ignore: \["dependabot\/\*\*"\]\n    tags: \["\*\*"\]\n  pull_request:\n/m.test(ci),
   'ci.yml: a push runs CI on every branch but Dependabot\'s, and on every tag; pull requests run it')
+const ciJobs = [...ci.split(/^jobs:\n/m)[1].matchAll(/^  ([\w-]+):\n/gm)].map((m) => m[1]).filter((name) => name !== 'checks')
+const gate = /^  checks:\n    if: always\(\)\n    needs: \[([^\]]*)\]\n/m.exec(ci)?.[1].split(', ') ?? []
+check(ciJobs.length > 0 && ciJobs.join() === gate.join(), `ci.yml: the job "checks", which main requires, always runs and waits for every other job (${ciJobs.join(', ')})`)
 
 // CodeQL scans the page, the Python scripts and the workflows, and may only write its results
 const codeql = existsSync(join(root, '.github/workflows/codeql.yml')) ? read('.github/workflows/codeql.yml') : ''
