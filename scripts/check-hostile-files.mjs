@@ -17,7 +17,7 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { crc32, deflateRawSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
-import { guardCsp, PAGE_READY_MS, startBrowser, tally } from './lib-browser.mjs'
+import { drawCheaply, guardCsp, PAGE_READY_MS, startBrowser, tally } from './lib-browser.mjs'
 
 const root = new URL('..', import.meta.url)
 const memory = process.argv.includes('--memory')
@@ -421,6 +421,7 @@ try {
 
   // --- 2. the built page ---------------------------------------------------------------------------------------------
   const { url, browser, close } = await startBrowser('check-hostile-files')
+  drawCheaply(browser)
   try {
     const page = await browser.newPage()
     await guardCsp(page)
@@ -475,6 +476,11 @@ try {
       }
       if (rss0) console.log(`near-limit zip: ${(c.bytes.length / 2 ** 20).toFixed(0)} MiB zip, ${(Object.values(c.want.files).reduce((s, d) => s + d.length, 0) / 2 ** 20).toFixed(0)} MiB unpacked; ${ms} ms in the page; peak memory growth of one browser process ${(peak / 1024).toFixed(0)} MiB`)
       console.log(`  ${c.name}: node ${c.ms.toFixed(0)} ms, page ${ms} ms`)
+      if (c.want.ok && c.bytes.length > 2 ** 20) {
+        // a model this heavy stays in the 3D view, and drawn without a graphics card it held up every case after it for 12 s, then past the limit
+        await page.goto(url)
+        await page.locator('[data-action="settings"]').first().waitFor({ timeout: PAGE_READY_MS })
+      }
     }
 
     for (let i = 1; i < xmlCases.length; i++) {
