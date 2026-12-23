@@ -157,7 +157,7 @@ export function StatusBar({
         <span className="sr-only">ROCO</span>
       </h1>
 
-      <div role="status" aria-live="polite" title={src.detail ? `${src.word} ${src.detail}` : undefined} className={cn(chip, TONE[src.tone], 'font-mono font-bold min-w-0')}>
+      <div role="status" aria-live="polite" title={src.detail ? `${src.word} ${src.detail}` : undefined} className={cn(chip, TONE[src.tone], 'font-mono font-bold max-lg:shrink-0 lg:min-w-0')}>
         <SrcIcon className={cn('w-4 h-4 shrink-0', status === 'CONNECTING' && 'motion-safe:animate-spin')} aria-hidden="true" />
         <span className="shrink-0">{src.word}</span>
         {src.detail && <span className="font-normal opacity-90 hidden lg:inline min-w-0 truncate">{src.detail}</span>}
@@ -167,7 +167,8 @@ export function StatusBar({
         <>
           {/* Frame round the two things to read first: the state and the abort status. */}
           <div role="group" aria-label="Robot state and alert status" className="flex items-center gap-2 rounded-xl border-2 border-accent p-1 min-w-0">
-          <div className={cn(chip, TONE.neutral, 'gap-3 shrink-0')}>
+          {/* Below lg the alert button takes the room the state leaves: its text shortens first, then the state's name, and its icon always stays. */}
+          <div className={cn(chip, TONE.neutral, 'gap-3 max-lg:min-w-0 lg:shrink-0')}>
             <span className="text-xs text-ink-muted max-lg:sr-only">Controller state</span>
             <span className="text-lg font-semibold leading-tight truncate max-w-[12rem]" title={fsm.state ?? undefined}>
               {fsm.state ?? 'Unknown'}
@@ -180,10 +181,10 @@ export function StatusBar({
             type="button"
             onClick={onShowAlerts}
             title={`${alertsText}${firstTitle && parts.length ? `, first: ${firstTitle}` : ''}${extra.length ? ` (${extra.join(', ')})` : ''}`}
-            className={cn(chip, 'cursor-pointer hover:border-line-hot font-semibold min-w-0', crit ? TONE.crit : warn ? TONE.warn : TONE.neutral)}
+            className={cn(chip, 'cursor-pointer hover:border-line-hot font-semibold max-lg:min-w-10 max-lg:basis-10 max-lg:grow max-lg:shrink-0 max-lg:max-w-max lg:min-w-0', crit ? TONE.crit : warn ? TONE.warn : TONE.neutral)}
             aria-label={`${alertsText}${firstTitle && parts.length ? ` first: ${firstTitle}` : ''}${extra.length ? ` (${extra.join(', ')})` : ''}, ${stageStops && !counts.critical && !counts.warn && !abortTrips ? 'show guided checks' : 'show alerts'}`}
           >
-            {crit ? <AlertOctagon className="w-4 h-4 shrink-0" aria-hidden="true" /> : warn ? <AlertTriangle className="w-4 h-4" aria-hidden="true" /> : <CheckCircle2 className={cn('w-4 h-4', aux ? 'text-ok' : 'text-ink-muted')} aria-hidden="true" />}
+            {crit ? <AlertOctagon className="w-4 h-4 shrink-0" aria-hidden="true" /> : warn ? <AlertTriangle className="w-4 h-4 max-lg:shrink-0" aria-hidden="true" /> : <CheckCircle2 className={cn('w-4 h-4 max-lg:shrink-0', aux ? 'text-ok' : 'text-ink-muted')} aria-hidden="true" />}
             <span className="min-w-0 truncate" aria-hidden="true">
               {alertsText}
               {firstTitle && parts.length > 0 && <span className="font-normal hidden lg:inline"> first: {firstTitle}</span>}
@@ -205,14 +206,14 @@ export function StatusBar({
           <button
             type="button"
             onClick={onOpenRobotSettings}
-            className={cn(chip, TONE.neutral, 'cursor-pointer hover:border-line-hot')}
+            className={cn(chip, TONE.neutral, 'min-w-0 cursor-pointer hover:border-line-hot')}
             aria-label={`Robot: ${profile.name} ${profile.joints.length} DOF. Change in settings`}
           >
-            <Bot className="w-4 h-4 text-accent" aria-hidden="true" />
-            <span className="font-semibold" aria-hidden="true">{profile.name}</span>
-            <span className="text-xs font-mono text-ink-soft" aria-hidden="true">{profile.joints.length} DOF</span>
+            <Bot className="w-4 h-4 shrink-0 text-accent" aria-hidden="true" />
+            <span className="min-w-0 truncate font-semibold" aria-hidden="true">{profile.name}</span>
+            <span className="shrink-0 text-xs font-mono text-ink-soft" aria-hidden="true">{profile.joints.length} DOF</span>
           </button>
-          <div className={cn(chip, TONE.neutral, 'font-mono tabular-nums')} role="group" aria-label={pingLatency === null ? 'Ping: no data' : `Ping ${pingLatency} milliseconds`}>
+          <div className={cn(chip, TONE.neutral, 'shrink-0 font-mono tabular-nums')} role="group" aria-label={pingLatency === null ? 'Ping: no data' : `Ping ${pingLatency} milliseconds`}>
             <Wifi className={cn('w-4 h-4', pingLatency === null ? 'text-ink-muted' : pingLatency < 30 ? 'text-ok' : pingLatency < 80 ? 'text-warn' : 'text-crit')} aria-hidden="true" />
             <span aria-hidden="true">{pingLatency === null ? 'Ping —' : `Ping ${pingLatency} ms`}</span>
           </div>

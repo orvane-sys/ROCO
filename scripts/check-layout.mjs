@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, drawCheaply, guardCsp, openImportReport, runSections, startBrowser, tally } from './lib-browser.mjs'
-import { topicsLayoutCases, topicsMappingCases, topicsPlaybackCases, topicsPlaybackPoseCases, topicsPlaybackPoseEndCases, topicsPlaybackReadingCases, topicsPlaybackSizeCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
+import { newBridge, openLive, openRecording, openStart, playable, topicsLayoutCases, topicsMappingCases, topicsPlaybackCases, topicsPlaybackPoseCases, topicsPlaybackPoseEndCases, topicsPlaybackReadingCases, topicsPlaybackSizeCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
 drawCheaply(browser)
@@ -351,6 +351,81 @@ try {
     console.log(`check-layout: text at 130 % on 1366x768: header ${Math.round(m.header.height)} px, workspace ${Math.round(m.panel.height)} px, page scrolls ${Math.max(0, Math.round(m.overflow))} px`)
     check(!m.hscroll, 'text at 130 %: no sideways scroll')
     await page.close()
+  })
+
+  // 7b. The header with text at 130 %, on a phone and at 640 px: the connection word is readable whatever it says, the robot button and
+  // the ping are on screen, and on the G1 monitor so are the controller state and the alert button, also with a long state name;
+  // a short state name is not cut.
+  section('7b', async () => {
+    const source = readFileSync(new URL('../src/components/StatusBar.tsx', import.meta.url), 'utf8')
+    const words = [...new Set([...source.matchAll(/\bword: '([^']+)'/g)].map((m) => m[1]))]
+    check(['OFFLINE', 'CONNECTING', 'HALT', 'LIVE', 'SAMPLE', 'REPLAY', 'ROBOT', 'SIM'].every((w) => words.includes(w)), `the connection words are read from StatusBar.tsx (${words.join(', ')})`)
+    const views = [
+      ['start screen', false, () => openStart(browser, url, 1440, 900)],
+      ['workbench with a recording', false, async () => openRecording(browser, url, 1440, 900, await playable())],
+      ['workbench on a live bridge', true, async () => openLive(browser, url, 1440, 900, await newBridge([{ id: 1, topic: '/one', encoding: 'cdr', schemaName: 'std_msgs/msg/String', schema: 'string data', schemaEncoding: 'ros2msg' }]))],
+      ['G1 monitor', true, () => open(1440, 900)],
+    ]
+    for (const [view, monitor, load] of views) {
+      const page = await load()
+      // what the text size setting does (services/uiPrefs.ts)
+      await page.evaluate(() => (document.documentElement.style.fontSize = '130%'))
+      for (const w of [320, 640]) {
+        await page.setViewportSize({ width: w, height: 800 })
+        for (const state of monitor ? ['Velocity', 'Mimic_Dance_102'] : [null]) {
+          await page.waitForTimeout(150)
+          const seen = await page.evaluate(({ words, state }) => {
+            const header = document.querySelector('header')
+            const chip = header.querySelector('[role=status]')
+            const word = chip.querySelector('span')
+            const group = header.querySelector('[role=group][aria-label="Robot state and alert status"]')
+            const [chipOfState, alerts] = group ? group.children : []
+            if (state) {
+              chipOfState.children[1].textContent = state
+              if (chipOfState.children[2]) chipOfState.children[2].textContent = '20.2 s'
+            }
+            const style = getComputedStyle(header)
+            const box = header.getBoundingClientRect()
+            const [left, right] = [box.left + parseFloat(style.paddingLeft), box.right - parseFloat(style.paddingRight)]
+            const hidden = new Set()
+            const off = new Set()
+            const own = word.textContent
+            for (const text of words) {
+              word.textContent = text
+              const r = word.getBoundingClientRect()
+              const c = chip.getBoundingClientRect()
+              // every ninth of the word is inside its box, and nothing else is drawn over it
+              const covered = Array.from({ length: 9 }, (_, i) => document.elementFromPoint(r.left + (r.width * (i + 0.5)) / 9, r.top + r.height / 2)).some((e) => !e || !chip.contains(e))
+              if (covered || r.width < 1 || r.left < c.left || r.right > c.right || word.scrollWidth > word.clientWidth + 1) hidden.add(text)
+              const parts = [...header.children, ...(group ? group.children : [])].filter((e) => e.getClientRects().length > 0)
+              for (const e of parts) {
+                const b = e.getBoundingClientRect()
+                if (b.left < left - 0.5 || b.right > right + 0.5) off.add(`${e.getAttribute('aria-label') ?? e.textContent} (${Math.round(b.right)} of ${Math.round(right)})`)
+              }
+            }
+            word.textContent = own
+            const name = chipOfState?.children[1]
+            const icon = alerts?.querySelector('svg').getBoundingClientRect()
+            const button = alerts?.getBoundingClientRect()
+            return {
+              monitor: group !== null,
+              hidden: [...hidden],
+              off: [...off],
+              nameCut: name ? name.scrollWidth > name.clientWidth : false,
+              icon: !alerts || (icon.width >= 16 && icon.left >= button.left && icon.right <= button.right),
+            }
+          }, { words, state })
+          const at = `${view} at ${w}, text at 130 %${state ? `, state ${state}` : ''}`
+          check(seen.monitor === monitor, `${at}: the header is the ${monitor ? "monitor's" : "start screen's"}`)
+          check(seen.hidden.length === 0, `${at}: every connection word is readable (not: ${seen.hidden.join(', ') || 'none'})`)
+          if (monitor) check(seen.icon, `${at}: the alert button shows its whole icon`)
+          if (state === 'Velocity') check(!seen.nameCut, `${at}: the state's name is not cut`)
+          check(seen.off.length === 0, `${at}: everything in the header is on screen (off: ${seen.off.join(', ') || 'none'})`)
+        }
+      }
+      check((page.errors ?? []).length === 0, `${view}: no page errors (${page.errors?.[0] ?? ''})`)
+      await page.close()
+    }
   })
 
   // 8. Every palette command has a control on screen (src/config/actions.ts says where): visible on its workspace, or in its dialog.
