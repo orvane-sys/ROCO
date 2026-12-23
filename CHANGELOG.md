@@ -3,6 +3,25 @@
 All notable changes to ROCO. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+A topic workbench in the page: open a recording from any robot, read its messages, plot its fields and move the 3D model from
+them. [docs/workbench.md](docs/workbench.md) describes it. It is ready for a bridge that speaks
+[protocol v2](docs/protocol-v2.md); no ROCO bridge does yet. ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
+
+### Added
+- A start screen that asks what you want to look at: a model file, a ROS 2 robot (planned), a Unitree robot or a recording.
+- The topic workbench, from the start screen, the **Topics** button or the command palette. The G1 monitor stays the default.
+- `.mcap` recordings up to 2 GB, read in the browser tab with nothing uploaded: play at 0.25 to 8×, jump, and look back. Files
+  with no index, a cut-off end or damage show what could be read, with a warning.
+- A topic list with filters, and an inspector that shows the newest message as a tree, with **Copy** and
+  **Copy ros2 topic echo**.
+- Plots of up to 64 numeric fields over 5 to 60 s, raw, as a rate of change or as a moving average, with a field search and
+  **Export CSV**.
+- **Move the 3D model with a topic:** a joint mapping from JointState or Unitree LowState messages, suggested by name or motor
+  number, with direction, unit and offset for each joint.
+- Layouts and joint mappings, kept in the browser for each robot, with export and import as files.
+
 ## [0.2.0] - 2026-12-17
 
 Robot import takes SDFormat and zips, reads xacro and MuJoCo files the way their own tools do, and reports what it changed. A
