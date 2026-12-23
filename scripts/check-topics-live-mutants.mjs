@@ -80,7 +80,7 @@ const MUTANTS = [
   ['playback: the listeners hear of every tick', 'recordingSource.ts', 'this.now() - this.toldMs < PLAYBACK.notifyMs', 'false'],
   ['playback: the listeners hear of a jump late', 'recordingSource.ts', 'this.changed(true)', 'this.changed()'],
   ['playback: a jump is allowed while the file is scanned', 'recordingSource.ts', 'this.closed || this.scanning !== null) return', 'this.closed) return'],
-  ['playback: the end of a scan does not read the window again', 'recordingSource.ts', 'if (finished || this.wantedIds()', 'if (this.wantedIds()'],
+  ['playback: the end of a scan does not read the window again', 'recordingSource.ts', 'if (finished || untouched', 'if (untouched'],
   ['playback: slowness is not noticed', 'recordingSource.ts', 'overMs * this.clock.speed * SLOW_BELOW', '-1'],
   ['playback: play at the end does not start again', 'recordingSource.ts', 'if (again) this.jump(this.startNs)', ''],
   ['playback: a dead decoder does not stop it', 'recordingSource.ts', 'this.stopped = true\n      this.halt()', 'this.halt()'],
@@ -88,7 +88,16 @@ const MUTANTS = [
   ['playback: channels of another type are mixed in', 'recordingSource.ts', 'const joined = all.filter((c) => sameKind(c, best))', 'const joined = all'],
   ['playback: a longer window is not read', 'recordingSource.ts', 'if (longer) this.refresh()', ''],
   ['playback: a read error leaves the note after Play', 'recordingSource.ts', 'if (this.failed) this.note = null\n', ''],
-  ['playback: a read error leaves the store waiting', 'recordingSource.ts', 'this.o.hooks.settle()\n    this.note = message', 'this.note = message'],
+  ['playback: a read error leaves the store waiting', 'recordingSource.ts', 'this.o.hooks.settle()\n    }\n    this.note = message', '}\n    this.note = message'],
+  ['playback: a read error throws away the good part of the window', 'recordingSource.ts', 'if (parts?.length) {', 'if (false) {'],
+  ['playback: a read error inside the window leaves it playing', 'recordingSource.ts', 'this.playing = false\n      this.stopTimer()\n      this.windowRead', 'this.windowRead'],
+  ['playback: hiding a topic does not try a refused read again', 'recordingSource.ts', 'if (this.wanted.delete(topic) && this.failed) this.refresh()', 'this.wanted.delete(topic)'],
+  ['playback: hiding any topic reads the window again', 'recordingSource.ts', 'if (this.wanted.delete(topic) && this.failed)', 'if (this.wanted.delete(topic))'],
+  ['playback: an earlier beginning is not shown', 'recordingSource.ts', 'finished || untouched ||', 'finished ||'],
+  ['playback: the same beginning again reads the window again', 'recordingSource.ts', ' && startNs !== this.startNs)', ')'],
+  ['worker: an error throws away the messages before it', 'topicWorker.ts', 'if (messages.length === 0) throw error', 'throw error'],
+  ['worker: asking for more after an error starts the file over', 'topicWorker.ts', 'if (r.fromNs === undefined && broken) throw broken.error', ''],
+  ['worker: an error is for ever', 'topicWorker.ts', 'ended = null\n      broken = null', 'ended = null\n      if (broken) throw broken.error'],
 ]
 
 /** One run of the checks with a broken page. */

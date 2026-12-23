@@ -158,6 +158,9 @@ export function remembering(limits: McapLimits, h: McapTypes.DecompressHandlers)
   return Object.fromEntries(Object.entries(h).map(([name, unpack]) => [name, wrap(unpack)]))
 }
 
+/** What a chunk takes while it is read. The unpacked size is only a claim of the file; the bytes it has in the file are certain. */
+const held = (unpacked: bigint, inFile: bigint): number => Number(unpacked > inFile ? unpacked : inFile)
+
 /** Refuses a read whose chunks overlap in time so much that holding them all would take more than the limit. */
 function checkOverlap(limits: McapLimits, spans: { startNs: bigint; endNs: bigint; size: number }[], hint: string): void {
   // chunks that only touch count as overlapping: both can be open for that moment
@@ -215,12 +218,19 @@ export async function openMcap(readable: McapReadable, options: OpenOptions = {}
   const head = await readable.read(0, 8)
   if (head.length < 8 || !hasMcapPrefix(new DataView(head.buffer, head.byteOffset, head.byteLength))) throw new McapError('magic', 'This file is not an MCAP recording: it does not start with the MCAP signature.')
   const decompressHandlers = handlers(limits)
+  /** What each chunk unpacks to, as the index says, by its place in the file. The overlap limit counts with it, so no chunk may be larger. */
+  const claimed = new Map<bigint, bigint>()
   const bounded = {
     size: async () => BigInt(readable.size),
     read: async (offset: bigint, size: bigint) => {
       if (offset < 0n || size < 0n || offset + size > BigInt(readable.size)) throw new McapError('truncated', 'The recording refers to bytes beyond its end: the file is cut short or damaged.')
       if (size > BigInt(limits.chunk) * 2n) throw new McapError('chunk-too-large', 'The recording asks for a single block larger than ROCO reads.')
-      return readable.read(Number(offset), Number(size))
+      const bytes = await readable.read(Number(offset), Number(size))
+      const most = claimed.get(offset)
+      // in a chunk record its own unpacked size comes after the opcode, the length and two times; one over the limit is refused when it is unpacked
+      const own = most !== undefined && bytes.length >= 33 ? new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(25, true) : 0n
+      if (most !== undefined && own > most && own <= BigInt(limits.chunk)) throw new McapError('corrupt', 'A chunk of this recording is larger than the recording\'s index says: the file is damaged.')
+      return bytes
     },
   }
   let reader: McapIndexedReader | null = null
@@ -231,7 +241,10 @@ export async function openMcap(readable: McapReadable, options: OpenOptions = {}
   }
   // A summary with no chunk index (a file written without one, or with unchunked messages) would read as empty, one whose chunks have no
   // message index would too, and one with no Statistics record would report no messages: scan these instead.
-  if (reader && reader.chunkIndexes.length > 0 && reader.statistics && reader.chunkIndexes.every((c) => c.messageIndexLength > 0n)) return openIndexed(reader, limits, readable.size)
+  if (reader && reader.chunkIndexes.length > 0 && reader.statistics && reader.chunkIndexes.every((c) => c.messageIndexLength > 0n)) {
+    for (const c of reader.chunkIndexes) claimed.set(c.chunkStartOffset, c.uncompressedSize)
+    return openIndexed(reader, limits, readable.size)
+  }
   return openScanned(readable, limits, decompressHandlers, y, options)
 }
 
@@ -266,7 +279,7 @@ function openIndexed(reader: McapIndexedReader, limits: McapLimits, fileSize: nu
       const wanted = channelIds && new Set(channelIds)
       const spans = reader.chunkIndexes
         .filter((c) => c.messageStartTime <= toNs && c.messageEndTime >= fromNs && (!wanted || [...c.messageIndexOffsets.keys()].some((id) => wanted.has(id))))
-        .map((c) => ({ startNs: c.messageStartTime, endNs: c.messageEndTime, size: Number(c.uncompressedSize) }))
+        .map((c) => ({ startNs: c.messageStartTime, endNs: c.messageEndTime, size: held(c.uncompressedSize, c.chunkLength) }))
       checkOverlap(limits, spans, wanted && wanted.size > 1 ? ' Showing fewer topics may help.' : '')
       // the library filters by topic name, and two channels can share one
       const topics = wanted && [...wanted].flatMap((id) => reader.channelsById.get(id)?.topic ?? [])
@@ -284,7 +297,7 @@ function openIndexed(reader: McapIndexedReader, limits: McapLimits, fileSize: nu
   }
 }
 
-/** A place in a scanned file: one chunk, or up to 256 messages in a row that are in none. Its times are those of its messages. */
+/** A place in a scanned file: one chunk, or up to 256 messages (about 1 MB) in a row that are in none. Its times are those of its messages. */
 interface Entry {
   offset: number
   /** Where it ends in the file. */
@@ -407,7 +420,7 @@ async function openScanned(readable: McapReadable, limits: McapLimits, decompres
           channels.set(rec.id, rec)
           if (channels.size > limits.channels) throw new McapError('channels', `This recording has more than ${limits.channels} topics; ROCO reads up to ${limits.channels}.`)
         } else if (rec.type === 'Chunk') {
-          last = add({ offset: pos, end: after, startNs: 0n, endNs: 0n, count: 0, size: Number(rec.uncompressedSize) })
+          last = add({ offset: pos, end: after, startNs: 0n, endNs: 0n, count: 0, size: held(rec.uncompressedSize, BigInt(after - pos)) })
         } else if (rec.type === 'Message') {
           if (rec.data.length > limits.record) throw new McapError('record-too-large', 'A message in this recording is larger than ROCO reads (16 MB).')
           if (startNs === null || rec.logTime < startNs) startNs = rec.logTime
@@ -415,7 +428,7 @@ async function openScanned(readable: McapReadable, limits: McapLimits, decompres
           total++
           counts.set(rec.channelId, (counts.get(rec.channelId) ?? 0n) + 1n)
           if (topLevel) {
-            if (!group || group.count >= GROUP) last = group = add({ offset: pos, end: after, startNs: 0n, endNs: 0n, count: 0, size: 0 })
+            if (!group || group.count >= GROUP || group.size >= SLICE) last = group = add({ offset: pos, end: after, startNs: 0n, endNs: 0n, count: 0, size: 0 })
             group.end = after
             group.size += after - pos
           }

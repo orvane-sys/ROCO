@@ -59,6 +59,8 @@ let scanning = false
 let cursor: { messages: AsyncGenerator<McapMessage>; back: boolean; endNs: bigint } | null = null
 /** The read reached its end: a continue-read (no `fromNs`) then answers the end again instead of starting over. */
 let ended: bigint | null = null
+/** The read failed: a continue-read then fails the same way instead of starting over. */
+let broken: { error: unknown } | null = null
 /** Goes up as soon as a new read is asked for, so the read in progress sees that it is no longer wanted. */
 let newest = 0
 /** Opens, closes, and the reads: each runs one at a time. A read may run beside an open once `readable` is settled. */
@@ -77,6 +79,7 @@ async function open(blob: Blob, ready: () => void): Promise<void> {
     file = null
     cursor = null
     ended = null
+    broken = null
     scanning = true
     const f = await openMcap(blobReadable(blob), {
       onProgress: (fraction) => scope.postMessage({ type: 'progress', fraction }),
@@ -107,9 +110,11 @@ async function read(r: ReadRequest, turn: number): Promise<void> {
       scope.postMessage({ type: 'batch', id: r.id, messages: [], end: true, reachedNs: ended })
       return
     }
+    if (r.fromNs === undefined && broken) throw broken.error
     if (r.fromNs !== undefined || !cursor) {
       await cursor?.messages.return(undefined)
       ended = null
+      broken = null
       const { fromNs = file.startNs, back = false } = r
       let toNs = r.toNs ?? file.endNs
       if (scanning && toNs > file.endNs) toNs = file.endNs
@@ -121,7 +126,16 @@ async function read(r: ReadRequest, turn: number): Promise<void> {
     let end = false
     const y = makeYielder()
     while (messages.length < r.maxMessages && bytes < r.maxBytes) {
-      const next = await gen.messages.next()
+      let next: IteratorResult<McapMessage>
+      try {
+        next = await gen.messages.next()
+      } catch (error) {
+        cursor = null
+        broken = { error }
+        // what came before the error is good and goes first; the next continue-read tells of the error
+        if (messages.length === 0) throw error
+        break
+      }
       if (old()) return
       if (next.done) {
         end = true
@@ -156,6 +170,7 @@ async function close(): Promise<void> {
   file = null
   cursor = null
   ended = null
+  broken = null
   try {
     await c?.messages.return(undefined)
   } catch {

@@ -56,6 +56,13 @@ const b = await rolldown({ input: fileURLToPath(new URL('scripts/topics-harness.
 const { output } = await b.generate({ format: 'esm' })
 await b.close()
 const T = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
+/** One module with all it imports, as the browser gets it. */
+const bundle = async (input) => {
+  const bb = await rolldown({ input: fileURLToPath(new URL(input, root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } }, plugins: mutate })
+  const code = (await bb.generate({ format: 'esm' })).output[0].code
+  await bb.close()
+  return code
+}
 
 const SCHEMA = T.FIXTURE_SCHEMA // float64 x
 const X = (x) => T.encode(SCHEMA, { x })
@@ -1051,7 +1058,7 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
 }
 const START = 1_700_000_000n * 1_000_000_000n
 /** A recording of `msgs` ({s, ch, size}) with a file worker, a store and timers that are only as fast as the check says. */
-function player({ msgs, channels = [chan(1, '/x'), chan(2, '/y')], windowS = 1, busyMs = 0, readMs = 1, scannedTo = null, want = ['/x'], fail = null }) {
+function player({ msgs, channels = [chan(1, '/x'), chan(2, '/y')], windowS = 1, busyMs = 0, readMs = 1, scannedTo = null, want = ['/x'], fail = null, first = {} }) {
   let ms = 0
   let timers = []
   const p = { got: [], batches: [], resets: 0, settles: 0, sent: [], notes: [], lists: [], states: [], told: 0, early: 0, busyMs, readMs, fail, scannedTo, dead: false }
@@ -1164,7 +1171,7 @@ function player({ msgs, channels = [chan(1, '/x'), chan(2, '/y')], windowS = 1, 
   p.times = (ch) => p.got.filter((g) => ch === undefined || g.ch === ch).map((g) => g.s).join()
   p.inFile = (a, b, chs = [1]) => all.filter((m) => m.ns >= START + NS(a) && m.ns <= START + NS(b) && chs.includes(m.ch)).map((m) => Number(m.ns - START) / 1e9).join()
   for (const topic of want) source.want(topic, 50)
-  p.file()
+  p.file(first)
   source.open()
   return p
 }
@@ -1407,6 +1414,50 @@ const steady = (hz, seconds, ch = 1, over = {}) => Array.from({ length: Math.rou
   check(p.pos() > 5.4 && p.times() === p.inFile(5.01, p.pos()) && p.t().note === null, 'read error: Play tries again')
 }
 {
+  // part of the window was read before the damage; the answers are given by hand
+  for (const busyMs of [0, 30]) {
+    const p = player({ msgs: steady(20, 10), busyMs })
+    await p.run(100)
+    p.source.play()
+    await p.run(100)
+    p.readMs = 1e9
+    p.seek(5)
+    const ask = p.sent[p.sent.length - 1]
+    const messages = [5, 4.95, 4.9].map((s) => ({ channelId: 1, logNs: START + NS(s), data: new Uint8Array(8) }))
+    p.source.onReply({ type: 'batch', id: ask.id, messages, end: false, reachedNs: START + NS(4.9) + 1n })
+    p.source.onReply({ type: 'failed', id: p.sent[p.sent.length - 1].id, code: 'corrupt', message: 'damaged' })
+    await p.run(200)
+    const t = p.t()
+    check(p.times() === '4.9,4.95,5' && p.settledAt === 3 && !t.seeking && p.pos() === 5, `read error inside the window (decoder busy ${busyMs} ms): what was read after the damage is shown (${p.times()})`)
+    check(!t.playing && t.note === 'damaged' && p.ticks() === 0, 'read error inside the window: playback stops with the message')
+    p.readMs = 1
+    p.source.play()
+    await p.run(500)
+    check(p.times() === `4.9,4.95,5,${p.inFile(5.01, p.pos())}` && p.pos() > 5.3 && p.t().note === null, 'read error inside the window: Play goes on after it')
+    p.source.close()
+  }
+}
+{
+  // refused with two topics, and the note says that fewer may help
+  const p = player({ msgs: [...steady(10, 4), ...steady(10, 4, 2)], want: ['/x', '/y'] })
+  await p.run(100)
+  p.source.unwant('/z')
+  p.fail = 'Showing fewer topics may help.'
+  p.seek(2)
+  await p.run(100)
+  const reads = p.sent.length
+  p.fail = null
+  p.source.unwant('/z')
+  await p.run(100)
+  check(p.sent.length === reads && p.t().note !== null, 'refused read: hiding a topic that is not shown reads nothing')
+  p.source.unwant('/y')
+  await p.run(100)
+  check(p.sent.length === reads + 1 && p.times() === p.inFile(1, 2) && p.t().note === null, `refused read: hiding a topic tries again (${p.times()})`)
+  p.source.unwant('/x')
+  await p.run(100)
+  check(p.sent.length === reads + 1, 'without an error, hiding a topic reads nothing')
+}
+{
   // one topic, several channels
   const other = 'float32 y\n'
   const channels = [chan(1, '/x', { rateHz: 1 }), chan(3, '/x', { rateHz: 2 }), chan(4, '/x', { type: 'check/Y', schema: other, rateHz: 2.5 }), chan(2, '/y')]
@@ -1467,6 +1518,24 @@ const steady = (hz, seconds, ch = 1, over = {}) => Array.from({ length: Math.rou
   p.source.close()
 }
 {
+  const p = player({ msgs: steady(10, 5).map((m) => ({ ...m, s: m.s - 1 })), scannedTo: 1, first: { startNs: START } })
+  await p.run(100)
+  p.got = []
+  p.source.refresh()
+  await p.run(100)
+  const { resets } = p
+  p.file({ startNs: START })
+  await p.run(100)
+  check(p.resets === resets && p.pos() === 0, 'scanning: the same beginning again reads nothing')
+  p.file({ startNs: START - NS(1) })
+  await p.run(100)
+  check(p.resets === resets + 1 && p.pos() === -1 && p.times() === '-1', `scanning: an earlier beginning is shown at once, without what was there before (${p.times()})`)
+  p.source.play()
+  await p.run(1500)
+  check(p.pos() > 0.3 && p.times() === p.inFile(-1, p.pos()), `scanning: playing from there hands every message on once (${p.times()})`)
+  p.source.close()
+}
+{
   // together: a real file, the real store and the real decoder
   const bytes = await T.makeMcap({ count: 3000, stepNs: 2_000_000n, chunkSize: 5000 })
   const file = await T.openMcap(T.blobReadable(new Blob([bytes])))
@@ -1505,6 +1574,63 @@ const steady = (hz, seconds, ch = 1, over = {}) => Array.from({ length: Math.rou
   check(await until(() => xs().length === 167 + 499), `together: every message reached the plot (${xs().length})`)
   check([...store.pending.droppedByPage.values()].every((n) => n === 0) && store.rings.peek('/a|x').newest - t0 > 5.99, 'together: none was dropped on the way')
   store.dispose()
+}
+{
+  // the real file worker and a file with one damaged chunk: a jump to 3 s with 1 s before it
+  const good = await T.makeMcap({ count: 3000, stepNs: 2_000_000n, chunkSize: 5000 })
+  const dv = new DataView(good.buffer)
+  const bad = good.slice()
+  let damagedTo = 0
+  for (let at = 8; good[at] !== 0x02; at += 9 + Number(dv.getBigUint64(at + 1, true))) {
+    const from = Number(dv.getBigUint64(at + 9, true) - START) / 1e9
+    const to = Number(dv.getBigUint64(at + 17, true) - START) / 1e9
+    if (good[at] !== 0x06 || from > 2.5 || to < 2.5) continue
+    bad[at + 9 + Number(dv.getBigUint64(at + 1, true)) - 1] ^= 0xff
+    damagedTo = to
+  }
+  const code = await bundle('src/workers/topicWorker.ts')
+  for (const [name, bytes] of Object.entries({ good, bad })) {
+    let source
+    const answers = []
+    const got = []
+    globalThis.self = {
+      postMessage: (m) => {
+        if (m.type === 'batch' || m.type === 'failed') answers.push(m)
+        setTimeout(() => source.onReply(m))
+      },
+    }
+    const worker = globalThis.self
+    await import('data:text/javascript;base64,' + Buffer.from(`${code}\n// ${name}`).toString('base64'))
+    delete globalThis.self
+    const send = (data) => worker.onmessage({ data })
+    source = new T.RecordingSource({
+      windowS: 1,
+      send,
+      events: { state() {}, channels() {}, stats() {}, note() {}, records: (r) => got.push(...r.map((x) => Number(x.receiveNs - START) / 1e9)) },
+      hooks: { idle: () => true, onIdle() {}, onDecoderStopped() {}, reset: () => (got.length = 0), settle() {} },
+    })
+    send({ type: 'open', file: new Blob([bytes]) })
+    await until(() => source.getTransport().endNs > 0n)
+    source.want('/a', 1000)
+    source.open()
+    await until(() => got.length === 1)
+    answers.length = 0
+    source.seek(START + NS(3))
+    await until(() => !source.getTransport().seeking)
+    const { note } = source.getTransport()
+    if (name === 'good') {
+      check(got.length === 167 && note === null, `damaged chunk, control: without damage the whole second is shown (${got.length})`)
+      continue
+    }
+    check(damagedTo > 2.5 && damagedTo < 2.8 && got.length > 60 && got[0] > damagedTo && got[0] < damagedTo + 0.01 && got[got.length - 1] === 3, `damaged chunk: everything after it is shown (${got.length} messages, from ${got[0]} s; damaged up to ${damagedTo} s)`)
+    check(/checksum/.test(note) && answers.map((a) => a.type).join() === 'batch,failed' && answers[0].end === false && answers[0].reachedNs === START + NS(got[0]) + 1n, `damaged chunk: the worker says how far the good part reaches, then why it ends (${answers.map((a) => a.type)}; ${note})`)
+    send({ type: 'read', id: 900, maxMessages: 10, maxBytes: 1000 })
+    await until(() => answers.length === 3)
+    check(answers[2]?.type === 'failed' && answers[2].id === 900, `damaged chunk: asking for more fails again, and does not start the file over (${answers[2]?.type})`)
+    send({ type: 'read', id: 901, fromNs: START, maxMessages: 10, maxBytes: 1000 })
+    await until(() => answers.length === 4)
+    check(answers[3]?.type === 'batch' && answers[3].messages.length === 10, 'damaged chunk: a new read elsewhere works')
+  }
 }
 // the decoder forgets what it was told before a jump, and keeps what it compiled
 {
@@ -1552,12 +1678,6 @@ if (process.env.TOPICS_LAYER !== 'node') {
   const { createServer } = await import('node:http')
   const { launchChrome, guardCsp } = await import('./lib-browser.mjs')
   const { attachRoute } = await import('./lib-fake-v2.mjs')
-  const bundle = async (input) => {
-    const bb = await rolldown({ input: fileURLToPath(new URL(input, root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } }, plugins: mutate })
-    const code = (await bb.generate({ format: 'esm' })).output[0].code
-    await bb.close()
-    return code
-  }
   const workerCode = await bundle('src/workers/topicWorker.ts')
   const pageCode = await bundle('scripts/topics-page.ts')
   const policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws: wss: blob: data:"

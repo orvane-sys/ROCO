@@ -207,7 +207,7 @@ export class RecordingSource implements StoreSource {
     const first = this.topics.size === 0
     const finished = this.scanning !== null && scanning === null
     // the scan can find an earlier beginning; a recording that was not played yet still starts there
-    const untouched = first || (!this.playing && this.clock.positionNs === this.startNs)
+    const untouched = first || (!this.playing && this.clock.positionNs === this.startNs && startNs !== this.startNs)
     this.startNs = startNs
     this.endNs = endNs < startNs ? startNs : endNs
     this.scanning = scanning
@@ -217,7 +217,7 @@ export class RecordingSource implements StoreSource {
     if (this.opened) {
       this.o.events.channels(this.list())
       // the scan may have found, later in the file, messages of the time that was already played
-      if (finished || this.wantedIds().join() !== before) this.refresh()
+      if (finished || untouched || this.wantedIds().join() !== before) this.refresh()
     }
     this.pump()
   }
@@ -281,7 +281,8 @@ export class RecordingSource implements StoreSource {
   }
 
   unwant(topic: string): void {
-    this.wanted.delete(topic)
+    // with fewer topics a read that failed may work
+    if (this.wanted.delete(topic) && this.failed) this.refresh()
   }
 
   subscriptions(): { id: number; topic: string; channelId: number; maxHz: number }[] {
@@ -461,12 +462,21 @@ export class RecordingSource implements StoreSource {
   }
 
   private onFailed(message: string): void {
-    this.halt()
-    // what the jump held back is given free; there is nothing newer to show
-    this.o.hooks.settle()
+    const parts = this.jumping?.parts
+    if (parts?.length) {
+      // what was read of the window before the error is good: it is shown, and playback stops there
+      this.pending = null
+      this.playing = false
+      this.stopTimer()
+      this.windowRead(parts, null)
+    } else {
+      this.halt()
+      // what the jump held back is given free; there is nothing newer to show
+      this.o.hooks.settle()
+    }
     this.note = message
     this.failed = true
-    this.changed()
+    this.pump()
   }
 
   /** Does whatever can be done now. Called at every tick, and whenever the store is free or the file worker answered. */

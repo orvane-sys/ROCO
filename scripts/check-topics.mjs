@@ -421,6 +421,45 @@ const expect = (what, code, fn) => {
     await fails('chunks of three topics at once', 'overlap', () => part(f, undefined, { channelIds: f.channels.map((c) => c.id) }))
     check((await part(f, undefined, { channelIds: [f.channels[0].id] }).catch(() => [])).length === 200, 'chunks of three topics at once: one topic alone can still be read')
   }
+  {
+    // 40 messages of 100 kB in no chunk: read in pieces of about 1 MB, not all at once
+    const big = new Uint8Array(100_000)
+    const f = await open(await T.makeMcap({ chunks: false, summary: false, count: 40, pad: () => big }), { limits: { overlap: 3 * 1024 * 1024 } })
+    check((await part(f).catch(() => [])).length === 40, 'large messages in no chunk: a recording in time order is not refused for overlapping')
+  }
+  {
+    // sizes the file only claims: every chunk (or its index) says it unpacks to nothing
+    const lie = (bytes) => {
+      const c = bytes.slice()
+      const dv = new DataView(c.buffer)
+      let n = 0
+      for (const r of topLevel(c)) {
+        if (r.opcode === 0x08) {
+          dv.setBigUint64(r.at + 9 + r.len - 8, 0n, true)
+          n++
+        }
+        // the footer's checksum of the summary: 0 is "none"
+        if (r.opcode === 0x02) dv.setUint32(r.at + 9 + 16, 0, true)
+      }
+      return [c, n]
+    }
+    const low = { limits: { overlap: 3000 } }
+    const [over, n] = lie(await T.makeMcap({ compression: 'lz4', at: (i) => i % 50 }))
+    const f = await open(over, low)
+    check(f.indexed && n > 5, `an index that claims empty chunks: the file is read through it (${n} chunks)`)
+    await fails('overlapping chunks whose index claims they are empty', 'overlap', () => part(f))
+    const [row] = lie(await T.makeMcap({ compression: 'lz4' }))
+    await fails('a chunk that is larger than its index says', 'corrupt', async () => part(await open(row)))
+    const plain = await T.makeMcap({ summary: false, at: (i) => i % 50 })
+    const dv = new DataView(plain.buffer)
+    for (const r of topLevel(plain).filter((x) => x.opcode === 0x06)) {
+      dv.setBigUint64(r.at + 9 + 16, 0n, true)
+      dv.setUint32(r.at + 9 + 24, 0, true)
+    }
+    const scanned = await open(plain, low)
+    check(scanned.messageCount === 500n, 'scanned chunks that claim to be empty: the messages in them are found')
+    await fails('overlapping scanned chunks that claim to be empty', 'overlap', () => part(scanned))
+  }
   for (const name of ['plain, no summary', 'no chunks, no summary']) {
     const f = await open(fixtures[name], { limits: { timeIndex: 1 } })
     check(eq(await part(f, at(400), { toNs: at(450), back: true }), range(400, 450).reverse()), `${name}: a part read backwards is right when the time index is capped at one entry`)
