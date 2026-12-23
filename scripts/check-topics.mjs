@@ -498,6 +498,10 @@ const expect = (what, code, fn) => {
   await fails('an empty file', 'magic', () => open(new Uint8Array(0)))
   await fails('a damaged signature', 'magic', () => open(flip(fixtures['plain, indexed'], 2, 0)))
   await fails('a file over the size cap', 'size', () => open(fixtures['plain, indexed'], { limits: { file: 1000 } }))
+  const large = (bytes) => T.openMcap({ size: bytes, read: async () => new Uint8Array(8) }).then(() => '', (e) => `${e.code}: ${e.message}`)
+  const said = await large(2.04 * 1024 ** 3)
+  check(/^size: This recording is 2\.04 GB; ROCO reads files up to 2 GB\. Cut it into shorter recordings/.test(said) && said.includes('mcap filter long.mcap --start <time> --end <time> -o part.mcap'), `a file over the size cap: the message names the size, the cap and what to do (${said})`)
+  check(/^magic: /.test(await large(2 * 1024 ** 3)), 'a file of exactly the size cap is looked at')
   for (const name of ['plain, indexed', 'plain, no summary']) {
     await fails(`${name}, more topics than the cap`, 'channels', () => open(fixtures[name], { limits: { channels: 2 } }))
     await fails(`${name}, a message over the record cap`, 'record-too-large', async () => {

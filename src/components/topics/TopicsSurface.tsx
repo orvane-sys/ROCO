@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import { useEffect, useMemo, useState, useSyncExternalStore, type DragEvent } from 'react'
 import { ArrowLeft, Layers, X } from 'lucide-react'
 import { TopicStore, type WorkerLike } from '../../topics/topicStore'
 import { bridgeSocketAllowed } from '../../topics/bridgeV2'
 import type { FieldEntry } from '../../topics/fieldIndex'
+import type { RecordingSource } from '../../topics/recordingSource'
 import { MAX_FIELDS } from '../../topics/fieldRing'
 import { isAngleField, type SeriesOptions } from '../../topics/series'
 import { applyLayout, layoutFromState, type Layout } from '../../topics/layouts'
 import { modelKey } from '../../topics/mapping'
 import { HOSTED, telemetryService } from '../../services/telemetryStream'
 import type { ConnectionStatus } from '../../types/telemetry'
+import { collectDroppedFiles } from '../../utils/droppedFiles'
 import type { RobotProfile } from '../../config/robotRegistry'
 import type { SceneQuality } from '../DigitalTwin'
 import { TopicList } from './TopicList'
@@ -19,6 +21,7 @@ import { Inspector } from './Inspector'
 import { TopicPlot } from './TopicPlot'
 import { LayoutMenu } from './LayoutMenu'
 import { MappingPanel } from './MappingPanel'
+import { RecordingControls } from './RecordingControls'
 import { useRecording } from './useRecording'
 
 interface TopicsSurfaceProps {
@@ -43,8 +46,24 @@ const fmtSpan = (ns: bigint) => {
   return s >= 3600 ? `${(s / 3600).toFixed(1)} h` : s >= 60 ? `${(s / 60).toFixed(1)} min` : `${s.toFixed(1)} s`
 }
 
+/** What the person chose to look at. The bridge keeps its own while a recording is open; every recording starts with a new one. */
+interface View {
+  picked: string | null
+  // the plot's window and how each field is drawn live here (not in the plot), so a saved layout can set them
+  windowS: number
+  opts: Record<string, SeriesOptions>
+  note: string
+}
+const NEW_VIEW: View = { picked: null, windowS: 10, opts: {}, note: '' }
+/** Names listed when a layout asks for topics that the recording does not have; more are counted. */
+const MISSING_NAMED = 5
+
+const isMcap = (f: File) => /\.mcap$/i.test(f.name)
+const noSubscription = () => () => {}
+const noTransport = () => null
+
 /**
- * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens. It is a separate surface
+ * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens and plays. It is a separate surface
  * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
  */
 export default function TopicsSurface({ sample, wsUrl, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
@@ -57,9 +76,13 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
       }),
     [wsUrl]
   )
-  const snap = useSyncExternalStore(store.subscribe, store.getSnapshot)
   const rec = useRecording(initialFile)
   const recording = rec.state.phase === 'open' ? rec.state.recording : null
+  const source = recording?.source ?? null
+  // everything below shows this one: the recording while one is open, else the bridge, which goes on in the background
+  const active = recording?.store ?? store
+  const snap = useSyncExternalStore(active.subscribe, active.getSnapshot)
+  const transport = useSyncExternalStore(source?.subscribe ?? noSubscription, source?.getTransport ?? noTransport)
 
   // while the sample plays there is no bridge: no socket. When the sample ends (Settings, Reconnect) the socket opens by itself.
   useEffect(() => {
@@ -68,27 +91,33 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
   }, [store, sample])
   useEffect(() => () => store.dispose(), [store])
 
-  const [picked, setPicked] = useState<string | null>(null)
-  const [plotNote, setPlotNote] = useState('')
-  // the plot's window and how each field is drawn live here (not in the plot), so a saved layout can set them
-  const [windowS, setWindowS] = useState(10)
-  const [opts, setOpts] = useState<Record<string, SeriesOptions>>({})
+  const [bridgeView, setBridgeView] = useState(NEW_VIEW)
+  const [fileView, setFileView] = useState<{ of: RecordingSource | null; view: View }>({ of: null, view: NEW_VIEW })
+  const { picked, windowS, opts, note } = !source ? bridgeView : fileView.of === source ? fileView.view : NEW_VIEW
+  const setView = (part: Partial<View>) => {
+    if (source) setFileView((f) => ({ of: source, view: { ...(f.of === source ? f.view : NEW_VIEW), ...part } }))
+    else setBridgeView((v) => ({ ...v, ...part }))
+  }
+  const setPicked = (topic: string) => setView({ picked: topic })
+  const setWindowS = (s: number) => {
+    setView({ windowS: s })
+    source?.setWindow(s)
+  }
   const names = useMemo(() => snap.channels.map((c) => c.topic), [snap.channels])
   const plotField = (topic: string, path: string) => {
-    if (store.plot(topic, path)) setPlotNote('')
-    else setPlotNote(`${MAX_FIELDS} fields are plotted already. Remove one to plot another.`)
+    setView({ note: active.plot(topic, path) ? '' : `${MAX_FIELDS} fields are plotted already. Remove one to plot another.` })
   }
   const plot = (e: FieldEntry) => {
-    store.show(e.topic)
+    active.show(e.topic)
     if (!e.dynamic) plotField(e.topic, e.path)
     setPicked(e.topic)
   }
   const showTopic = (topic: string) => {
-    store.show(topic)
+    active.show(topic)
     setPicked(topic)
   }
   const inspect = (e: FieldEntry) => {
-    store.show(e.topic)
+    active.show(e.topic)
     setPicked(e.topic)
   }
   // the topic the inspector shows: the one chosen last, while it is still shown; else the first shown
@@ -98,23 +127,51 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
   // an imported robot has a new id at each import: its layouts are kept under the part that stays
   const robotKey = modelKey(profile.id)
   const capture = (name: string): Layout => {
-    const now = store.liveState()
+    const now = active.liveState()
     const first = now.shown.some((s) => s.topic === picked) ? picked : (now.shown[0]?.topic ?? null)
     return layoutFromState({ ...now, windowS, opts, inspected: first }, robotKey, name, (path) => ({ mode: 'raw', degrees: isAngleField(path) }))
   }
   const applySaved = (layout: Layout): string => {
-    const r = applyLayout(store, layout)
+    const r = applyLayout(active, layout)
     if (r.windowS !== null) setWindowS(r.windowS)
-    setOpts(r.opts)
-    if (r.inspect) setPicked(r.inspect)
-    store.mapJoints(r.model)
-    setPlotNote('')
-    return r.notPlotted > 0 ? `${r.notPlotted} fields could not be plotted.` : ''
+    setView({ opts: r.opts, note: '', ...(r.inspect ? { picked: r.inspect } : {}) })
+    active.mapJoints(r.model)
+    const left = r.notPlotted > 0 ? [`${r.notPlotted} fields could not be plotted.`] : []
+    if (recording) {
+      const has = new Set(active.getSnapshot().channels.map((c) => c.topic))
+      const missing = active.liveState().shown.flatMap((s) => (has.has(s.topic) ? [] : [s.topic]))
+      const more = missing.length - MISSING_NAMED
+      if (missing.length) left.push(`Not in this recording${transport?.scanning != null ? ' so far' : ''}: ${missing.slice(0, MISSING_NAMED).join(', ')}${more > 0 ? ` and ${more} more` : ''}.`)
+    }
+    return left.join(' ')
+  }
+
+  /** Files dropped on this page, or on its 3D view: a recording is opened here, a robot model goes to the import dialog. */
+  const takeFiles = (files: File[]) => {
+    const mcap = files.find(isMcap)
+    if (mcap) rec.open(mcap)
+    else if (files.length) onFilesDropped(files)
+  }
+  const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes('Files')
+  const onDrop = async (e: DragEvent) => {
+    // the 3D view takes what is dropped on it, and hands it to takeFiles too
+    if (e.defaultPrevented || !hasFiles(e)) return
+    e.preventDefault()
+    try {
+      takeFiles(await collectDroppedFiles(e.dataTransfer))
+    } catch {
+      setView({ note: 'The dropped files could not be read.' })
+    }
   }
 
   const live = recording === null
   let status: string
-  if (recording) status = `${recording.name}: ${recording.channels.length} topics, ${recording.messageCount.toString()} messages over ${fmtSpan(recording.endNs - recording.startNs)} (${fmtBytes(recording.size)}).`
+  if (recording && snap.state !== 'ready') status = `Reading ${recording.name}…`
+  else if (recording && transport)
+    status =
+      recording.messageCount === null
+        ? `${recording.name}: reading the file; ${snap.channels.length} topics so far.`
+        : `${recording.name}: ${snap.channels.length} topics, ${recording.messageCount} messages over ${fmtSpan(transport.endNs - transport.startNs)} (${fmtBytes(recording.size)}).`
   else if (rec.state.phase === 'opening') status = `Reading ${rec.state.name}… ${Math.round(rec.state.fraction * 100)} %`
   else if (rec.state.phase === 'failed') status = `${rec.state.name} could not be opened. ${rec.state.message}`
   else if (sample) status = 'The sample recording is playing, so there is no bridge to ask for topics. Open a recording here, or leave the sample (Settings, Reconnect) to list a bridge\'s topics.'
@@ -124,7 +181,15 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
   else status = `Connecting to ${wsUrl}…`
 
   return (
-    <main id="topics" tabIndex={-1} className="flex-1 min-h-0 overflow-y-auto p-4 outline-none">
+    <main
+      id="topics"
+      tabIndex={-1}
+      onDragOver={(e) => {
+        if (hasFiles(e)) e.preventDefault()
+      }}
+      onDrop={(e) => void onDrop(e)}
+      className={`flex-1 min-h-0 overflow-y-auto p-4 outline-none ${recording ? 'md:scroll-pt-24' : ''}`}
+    >
       <div className="mx-auto max-w-5xl flex flex-col gap-4 py-2">
         <div className="flex flex-wrap items-center gap-3">
           <Layers className="w-6 h-6 text-accent" aria-hidden="true" />
@@ -152,8 +217,8 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
               </button>
             )}
           </div>
-          {live && snap.notes.length > 0 && (
-            <ul aria-label="Notes from the bridge" className="text-xs text-ink-muted list-disc pl-5">
+          {snap.notes.length > 0 && (
+            <ul aria-label={live ? 'Notes from the bridge' : 'Notes from the recording'} className="text-xs text-ink-muted list-disc pl-5">
               {snap.notes.map((n, i) => (
                 <li key={`${i}-${n}`}>{n}</li>
               ))}
@@ -161,11 +226,12 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
           )}
         </div>
 
-        {live && <LayoutMenu robotKey={robotKey} robotLabel={profile.name} capture={capture} apply={applySaved} onBuiltIn={onBack} />}
+        {source && transport && <RecordingControls source={source} transport={transport} />}
+        <LayoutMenu key={live ? 'bridge' : 'recording'} robotKey={robotKey} robotLabel={profile.name} capture={capture} apply={applySaved} onBuiltIn={onBack} />
         {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
-        <FieldSearch channels={recording ? recording.channels : snap.channels} onPlot={live ? plot : undefined} onInspect={live ? inspect : undefined} />
-        {live && plotNote && <p role="status" className="text-sm text-warn-ink">{plotNote}</p>}
-        {live && snap.shown.length > 1 && (
+        <FieldSearch channels={snap.channels} onPlot={plot} onInspect={inspect} />
+        {note && <p role="status" className="text-sm text-warn-ink">{note}</p>}
+        {snap.shown.length > 1 && (
           <label className="flex flex-wrap items-center gap-2 text-sm text-ink-soft">
             Inspect topic
             <select
@@ -179,15 +245,44 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
             </select>
           </label>
         )}
-        {live && inspected && <Inspector topic={inspected} message={snap.latest.get(inspected)} plotted={plottedHere} onPlot={(path) => plotField(inspected, path)} />}
-        {live && snap.shown.length > 0 && <TopicPlot store={store} plotted={snap.plotted} windowS={windowS} onWindow={setWindowS} opts={opts} onOpts={setOpts} />}
-        {live && <MappingPanel key={profile.id} store={store} snap={snap} profile={profile} status={feed} quality={quality} canPose={canPose} onFilesDropped={onFilesDropped} />}
+        {inspected && (
+          <Inspector
+            key={live ? 'inspector-bridge' : 'inspector-recording'}
+            topic={inspected}
+            message={snap.latest.get(inspected)}
+            plotted={plottedHere}
+            onPlot={(path) => plotField(inspected, path)}
+            recording={transport ? { startNs: transport.startNs, windowS } : undefined}
+          />
+        )}
+        {snap.shown.length > 0 && (
+          <TopicPlot
+            store={active}
+            plotted={snap.plotted}
+            windowS={windowS}
+            onWindow={setWindowS}
+            opts={opts}
+            onOpts={(next) => setView({ opts: next })}
+            recording={transport ? { startS: Number(transport.startNs) / 1e9, endS: Number(transport.positionNs) / 1e9 } : undefined}
+          />
+        )}
+        <MappingPanel
+          key={profile.id}
+          store={active}
+          snap={snap}
+          profile={profile}
+          status={feed}
+          quality={quality}
+          canPose={canPose}
+          onFilesDropped={takeFiles}
+          positionNs={transport?.positionNs}
+        />
         <TopicList
-          channels={recording ? recording.channels : snap.channels}
-          shown={recording ? [] : snap.shown}
+          channels={snap.channels}
+          shown={snap.shown}
           live={live}
           onShow={showTopic}
-          onHide={(t) => store.hide(t)}
+          onHide={(t) => active.hide(t)}
         />
       </div>
     </main>

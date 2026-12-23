@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, drawCheaply, guardCsp, openImportReport, runSections, startBrowser, tally } from './lib-browser.mjs'
-import { topicsLayoutCases, topicsMappingCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
+import { topicsLayoutCases, topicsMappingCases, topicsPlaybackCases, topicsPlaybackPoseCases, topicsPlaybackPoseEndCases, topicsPlaybackReadingCases, topicsPlaybackSizeCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
 drawCheaply(browser)
@@ -1347,6 +1347,14 @@ try {
 
   // 15. A topic that moves the 3D model: the match, the order audit, use, change, save, export, import, posing by hand (scripts/lib-topics-ui.mjs).
   section('15', () => topicsMappingCases({ browser, url, check }))
+
+  // 16 to 19. Playing a recording: the controls, the panels it feeds, the bridge's page after it; a file without an index, dropped files; the 3D model; the row's sizes
+  // (scripts/lib-topics-ui.mjs).
+  section('16', () => topicsPlaybackCases({ browser, url, check }))
+  section('17', () => topicsPlaybackReadingCases({ browser, url, check }))
+  section('18', () => topicsPlaybackPoseCases({ browser, url, check }))
+  section('18.2', () => topicsPlaybackPoseEndCases({ browser, url, check }))
+  section('19', () => topicsPlaybackSizeCases({ browser, url, check }))
 
   await runSections('check-layout', sections, check)
 } finally {

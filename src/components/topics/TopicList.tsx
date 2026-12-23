@@ -9,10 +9,10 @@ export const MAX_ROWS = 400
 interface TopicListProps {
   channels: ChannelInfo[]
   shown: ShownTopic[]
-  /** A live source: it has bandwidth and age, and topics can be shown. A recording has neither. */
+  /** A live source: it has bandwidth and age. A recording has neither. */
   live: boolean
-  onShow?: (topic: string) => void
-  onHide?: (topic: string) => void
+  onShow: (topic: string) => void
+  onHide: (topic: string) => void
 }
 
 const fmtRate = (hz: number | undefined) => (hz === undefined ? '' : hz >= 100 ? hz.toFixed(0) : hz >= 10 ? hz.toFixed(1) : hz.toFixed(2))
@@ -65,12 +65,12 @@ export function TopicList({ channels, shown, live, onShow, onHide }: TopicListPr
     return channels.filter((c) => {
       if (type && c.type !== type) return false
       const s = shownBy.get(c.topic)
-      if (subscribed && !s) return false
+      if (live && subscribed && !s) return false
       if (hasData && !((c.rateHz ?? 0) > 0 || (s?.forwarded ?? 0) > 0)) return false
       const hay = `${c.topic} ${c.type}`.toLowerCase()
       return words.every((w) => hay.includes(w))
     })
-  }, [channels, shownBy, query, type, hasData, subscribed])
+  }, [channels, shownBy, live, query, type, hasData, subscribed])
   const drawn = rows.slice(0, MAX_ROWS)
   const field = 'bg-surface border border-line-strong rounded-lg px-2 py-1 text-sm text-ink focus:border-accent focus:outline-none'
 
@@ -92,9 +92,9 @@ export function TopicList({ channels, shown, live, onShow, onHide }: TopicListPr
             className={`${field} w-full pl-8`}
           />
         </div>
-        <label className="flex items-center gap-2 text-sm text-ink-soft">
+        <label className="flex items-center gap-2 text-sm text-ink-soft min-w-0 max-w-full">
           Type
-          <select value={type} onChange={(e) => setType(e.target.value)} className={`${field} max-w-[14rem]`}>
+          <select value={type} onChange={(e) => setType(e.target.value)} className={`${field} min-w-0 max-w-[14rem]`}>
             <option value="">All types</option>
             {types.map((t) => (
               <option key={t} value={t}>{t}</option>
@@ -129,7 +129,7 @@ export function TopicList({ channels, shown, live, onShow, onHide }: TopicListPr
                 <th scope="col" className="px-2 py-1.5 font-medium text-right">Rate (Hz)</th>
                 {live && <th scope="col" className="px-2 py-1.5 font-medium text-right">Bandwidth</th>}
                 {live && <th scope="col" className="px-2 py-1.5 font-medium text-right">Age</th>}
-                {live && <th scope="col" className="px-2 py-1.5 font-medium"><span className="sr-only">Subscription</span></th>}
+                <th scope="col" className="px-2 py-1.5 font-medium"><span className="sr-only">{live ? 'Subscription' : 'Shown'}</span></th>
               </tr>
             </thead>
             <tbody>
@@ -144,15 +144,13 @@ export function TopicList({ channels, shown, live, onShow, onHide }: TopicListPr
                     <td className="px-2 py-1.5 text-right">{fmtRate(s?.rateHz ?? c.rateHz)}</td>
                     {live && <td className="px-2 py-1.5 text-right">{s ? fmtBandwidth(t?.bps) : ''}</td>}
                     {live && <td className="px-2 py-1.5 text-right">{s ? fmtAge(t?.ageMs) : ''}</td>}
-                    {live && (
-                      <td className="px-2 py-1.5 text-right">
-                        {s ? (
-                          <button type="button" onClick={() => onHide?.(c.topic)} aria-label={`Stop showing ${c.topic}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">Stop</button>
-                        ) : (
-                          <button type="button" onClick={() => onShow?.(c.topic)} aria-label={`Show ${c.topic}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">Show</button>
-                        )}
-                      </td>
-                    )}
+                    <td className="px-2 py-1.5 text-right">
+                      {s ? (
+                        <button type="button" onClick={() => onHide(c.topic)} aria-label={`Stop showing ${c.topic}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">Stop</button>
+                      ) : (
+                        <button type="button" onClick={() => onShow(c.topic)} aria-label={`Show ${c.topic}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">Show</button>
+                      )}
+                    </td>
                   </tr>
                 )
               })}

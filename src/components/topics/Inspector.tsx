@@ -15,6 +15,8 @@ interface InspectorProps {
   /** Paths of this topic that are plotted now. */
   plotted: ReadonlySet<string>
   onPlot: (path: string) => void
+  /** For a recording: its start, and how many seconds before the position are read. */
+  recording?: { startNs: bigint; windowS: number }
 }
 
 const isFolded = (v: unknown): v is Folded => {
@@ -87,7 +89,7 @@ const small = 'inline-flex items-center gap-1 rounded-md border border-line-bold
  * The newest message of one topic as a tree. Lists over 32 items arrive folded (count, range, first 8). A number can be plotted, any
  * value can be copied, and the command that shows the topic in a ROS 2 terminal can be copied. It updates 10 times a second at most.
  */
-export function Inspector({ topic, message, plotted, onPlot }: InspectorProps) {
+export function Inspector({ topic, message, plotted, onPlot, recording }: InspectorProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
   const [copied, setCopied] = useState('')
   const value = useThrottled(message, INSPECT_EVERY_MS)
@@ -123,10 +125,14 @@ export function Inspector({ topic, message, plotted, onPlot }: InspectorProps) {
       </div>
       <p role="status" className="text-xs text-ink-muted min-h-4">{copied}</p>
       {!value ? (
-        <p className="text-sm text-ink-soft">No message yet. Messages are shown here as they arrive.</p>
+        <p className="text-sm text-ink-soft">{recording ? `No message in the last ${recording.windowS} s before this position.` : 'No message yet. Messages are shown here as they arrive.'}</p>
       ) : (
         <>
-          <p className="text-xs text-ink-muted">Newest message, received at {(Number(value.receiveNs) / 1e9).toFixed(3)} s on the bridge clock.</p>
+          <p className="text-xs text-ink-muted">
+            {recording
+              ? `Newest message before this position, at ${(Number(value.receiveNs - recording.startNs) / 1e9).toFixed(3)} s of the recording.`
+              : `Newest message, received at ${(Number(value.receiveNs) / 1e9).toFixed(3)} s on the bridge clock.`}
+          </p>
           <ul aria-label={`Fields of ${topic}`} className="text-sm font-mono flex flex-col">
             {view.list.map((r) => (
               <li key={r.path} style={{ paddingLeft: `${r.depth * 1.1}rem` }} className="flex flex-wrap items-center gap-x-2 gap-y-1 py-0.5 border-t border-line first:border-t-0">

@@ -211,7 +211,7 @@ function describe(channels: Iterable<McapTypes.TypedMcapRecords['Channel']>, sch
 export async function openMcap(readable: McapReadable, options: OpenOptions = {}): Promise<McapFile> {
   const limits: McapLimits = { ...MCAP_LIMITS, ...options.limits }
   const y = options.yielder ?? makeYielder()
-  if (readable.size > limits.file) throw new McapError('size', `This recording is ${(readable.size / 1024 ** 3).toFixed(1)} GB; ROCO reads files up to ${(limits.file / 1024 ** 3).toFixed(0)} GB.`)
+  if (readable.size > limits.file) throw new McapError('size', `This recording is ${(readable.size / 1024 ** 3).toFixed(2)} GB; ROCO reads files up to ${(limits.file / 1024 ** 3).toFixed(0)} GB. Cut it into shorter recordings, for example with the MCAP tool: mcap filter long.mcap --start <time> --end <time> -o part.mcap`)
   const head = await readable.read(0, 8)
   if (head.length < 8 || !hasMcapPrefix(new DataView(head.buffer, head.byteOffset, head.byteLength))) throw new McapError('magic', 'This file is not an MCAP recording: it does not start with the MCAP signature.')
   const decompressHandlers = handlers(limits)

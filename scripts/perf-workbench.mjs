@@ -8,17 +8,18 @@
 //   model     the 3D model moved by the JointState topic
 //   throttle  plots again with the CPU slowed 4 times
 //   ceiling   image-sized and point-cloud-sized messages at rising rates: the MB/s taken with nothing lost
-//   mcap      opens a generated large recording (--mcap-mb N, default 512), made in the temporary folder and deleted again
+//   mcap      a generated large recording (--mcap-mb N, default 512; --no-summary leaves out its index), made in the temporary folder and
+//             deleted again: first plot, jumps, then --seconds of playing at 1x and at 8x with the heap of the page and its workers
 // --gpu uses this PC's graphics instead of software drawing (the 3D numbers mean something only then). --ci runs the plots part and fails when it is over the BUDGET.
 // The numbers depend on the PC and on what else runs, so the load average is printed with them.
 import { createHash } from 'node:crypto'
-import { createWriteStream, mkdtempSync, rmSync, statSync } from 'node:fs'
+import { createWriteStream, mkdtempSync, rmSync, statSync, statfsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PAGE_READY_MS, guardCsp, startBrowser, tally } from './lib-browser.mjs'
 import { FakeV2Bridge, encodeBatch } from './lib-fake-v2.mjs'
-import { JOINT_SCHEMA, JOINT_TOPIC, fixtures, openStart, sleep } from './lib-topics-ui.mjs'
+import { JOINT_SCHEMA, JOINT_TOPIC, fixtures, openStart, playerOf, sleep } from './lib-topics-ui.mjs'
 
 const argv = process.argv.slice(2)
 const option = (name, fallback) => {
@@ -30,6 +31,7 @@ const seconds = option('--seconds', 60)
 const mcapMb = option('--mcap-mb', 512)
 const gpu = flag('--gpu')
 const ci = flag('--ci')
+const summary = !flag('--no-summary')
 const parts = argv.length ? argv : ci ? ['plots'] : ['plots', 'model', 'throttle']
 const unknown = parts.filter((p) => !['plots', 'model', 'throttle', 'ceiling', 'mcap'].includes(p))
 if (unknown.length || !(seconds >= 20) || !(mcapMb > 0)) {
@@ -40,6 +42,9 @@ if (unknown.length || !(seconds >= 20) || !(mcapMb > 0)) {
 // Limits for --ci: the plots part, drawn in software. Measured 2026-12-22 on 4 cores of a 14-core laptop, twice: p99 16.8 ms, main thread
 // 178 ms/s, worker 7.8 ms/s, click p95 82 ms, heap growth 0.4 MB (1.8 MB on all cores). The room is for a slower, shared CI machine.
 const BUDGET = { p99: 50, busy: 450, worker: 40, click: 250, growth: 5 }
+
+// Limits for the mcap part: seconds until the first plot, and MB held by the page and its three workers together.
+const MCAP = { firstPlot: 10, heap: 500 }
 
 // --- the bridge ---------------------------------------------------------------------------------------------------------------
 
@@ -456,21 +461,106 @@ async function ceiling() {
   }
 }
 
+/** What the page and its workers hold now, in MB, by name. Nothing is collected first, so a peak of these includes what is not yet freed. */
+async function heaps(page, cdp) {
+  const usage = async (send) => {
+    const u = await send('Runtime.getHeapUsage')
+    return (u.usedSize + (u.backingStorageSize ?? 0)) / 1048576
+  }
+  return { page: await usage((m) => cdp.send(m)), ...Object.fromEntries(await Promise.all([...page.workerSends].map(async ([id, send]) => [id, await usage(send)]))) }
+}
+
+/** Lets the page's workers answer DevTools commands: Playwright has no session of its own for a worker. */
+async function watchWorkers(page, cdp) {
+  page.workerSends = new Map()
+  const waiting = new Map()
+  let next = 1
+  cdp.on('Target.attachedToTarget', ({ sessionId, targetInfo }) => {
+    if (targetInfo.type !== 'worker') return
+    page.workerSends.set(`worker ${page.workerSends.size + 1}`, (method) => {
+      const id = next++
+      return new Promise((resolve, reject) => {
+        waiting.set(id, (m) => (m.error ? reject(new Error(m.error.message)) : resolve(m.result)))
+        cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method }) }).catch(reject)
+      })
+    })
+  })
+  cdp.on('Target.receivedMessageFromTarget', ({ message }) => {
+    const m = JSON.parse(message)
+    waiting.get(m.id)?.(m)
+    waiting.delete(m.id)
+  })
+  await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: false })
+}
+
+/** Opens a large recording the way a person does, plots `/x`, jumps to random places, then plays for --seconds at 1x and at 8x. */
 async function mcap() {
   const dir = mkdtempSync(join(tmpdir(), 'roco-perf-'))
   try {
+    const free = statfsSync(dir)
+    if (free.bavail * free.bsize < mcapMb * 1048576 * 2) throw new Error('mcap: not enough free disk for the recording')
     const file = join(dir, 'large.mcap')
-    const messages = await writeMcap(file, mcapMb * 1048576)
+    const messages = await writeMcap(file, mcapMb * 1048576, summary)
     const size = statSync(file).size
     const page = await openStart(browser, url, 1440, 900, 'dark')
     const cdp = await page.context().newCDPSession(page)
+    await watchWorkers(page, cdp)
+    const p = playerOf(page)
     const at = performance.now()
+    const since = () => (performance.now() - at) / 1000
     await page.locator('input[type=file][accept=".mcap"]').setInputFiles(file)
     await page.waitForSelector('table tbody tr', { timeout: 120000 })
-    const ms = performance.now() - at
-    const mb = await heap({ cdp })
-    results.mcap = { ms, mb }
-    console.log(`mcap: ${f1(size / 1048576)} MB with ${messages} messages: topics listed after ${f1(ms)} ms, page heap ${f1(mb)} MB`)
+    const list = since()
+    const plotX = page.getByRole('button', { name: 'Plot /x x', exact: true })
+    await page.locator('#field-search').fill('/x x')
+    await plotX.click({ timeout: 60000 })
+    await p.btn('Play').click()
+    if (!(await p.until(async () => (await p.plot('/x'))?.points >= 2, 60000))) throw new Error('mcap: the plot of /x stayed empty')
+    const first = since()
+    console.log(`mcap: ${f1(size / 1048576)} MB${summary ? '' : ' without a summary'}, ${messages} messages: topics listed after ${f1(list)} s, first plot after ${f1(first)} s`)
+    check(first <= MCAP.firstPlot, `mcap: the first plot took ${f1(first)} s, at most ${MCAP.firstPlot} s`)
+
+    if (!(await p.until(() => p.slider.isEnabled(), 180000))) throw new Error('mcap: the position slider stayed off')
+    const ready = since()
+    if (await p.btn('Pause').isVisible()) await p.btn('Pause').click()
+    const seeks = []
+    let to = 0
+    while (seeks.length < 20) {
+      const next = Math.random()
+      if (Math.abs(next - to) < 0.03) continue // a press on the thumb itself takes hold of it and moves nothing
+      seeks.push(await seekTo(page, p, (to = next)))
+    }
+    console.log(`mcap: jumping possible after ${f1(ready)} s; 20 random positions: p50 ${f1(quantile(seeks, 0.5))} ms, p95 ${f1(quantile(seeks, 0.95))} ms, longest ${f1(Math.max(...seeks))} ms`)
+
+    const peaks = {}
+    for (const speed of [1, 8]) {
+      await p.slider.press('Home')
+      if (!(await p.until(async () => (await p.at()) === 0 && !/Seeking/.test(await p.doing())))) throw new Error('mcap: the Home key did not go to the start')
+      await p.speed.selectOption(String(speed))
+      const peak = { all: 0 }
+      let slow = 0
+      let looks = 0
+      let played = 0
+      let last = await p.at()
+      for (const end = performance.now() + seconds * 1000; performance.now() < end; await sleep(500)) {
+        for (const name of ['Play', 'Play again']) if (await p.btn(name).isVisible()) await p.btn(name).click()
+        const h = await heaps(page, cdp)
+        const all = Object.values(h).reduce((a, b) => a + b, 0)
+        for (const [name, mb] of [...Object.entries(h), ['all', all]]) peak[name] = Math.max(peak[name] ?? 0, mb)
+        const now = await p.at()
+        if (now > last) played += now - last
+        last = now
+        looks++
+        if (/slower/.test(await p.doing())) slow++
+      }
+      if (await p.btn('Pause').isVisible()) await p.btn('Pause').click()
+      peaks[speed] = peak
+      console.log(`mcap: ${seconds} s at ${speed}x: ${f1(played)} s of the recording played, "slower than asked" in ${slow} of ${looks} looks; heap peak ${f1(peak.all)} MB (${Object.entries(peak).filter(([n]) => n !== 'all').map(([n, mb]) => `${n} ${f1(mb)}`).join(', ')})`)
+      check(Object.keys(peak).length === 5, `mcap: the heap of the page and of its three workers (the file, the recording's messages, the bridge's) is measured (${Object.keys(peak).join(', ')})`)
+      check(played > seconds * 0.5, `mcap: only ${f1(played)} s were played at ${speed}x in ${seconds} s`)
+      check(peak.all <= MCAP.heap, `mcap: the heap reached ${f1(peak.all)} MB at ${speed}x, at most ${MCAP.heap} MB`)
+    }
+    results.mcap = { list, first, ready, seeks, peaks }
     check(page.errors.length === 0, `mcap: page errors: ${page.errors.slice(0, 2).join(' | ')}`)
     await page.context().close()
   } finally {
@@ -478,8 +568,41 @@ async function mcap() {
   }
 }
 
-/** Writes an indexed recording of about `bytes` straight to disk: one 1 MB message per 100 small ones. */
-async function writeMcap(path, bytes) {
+/** Clicks on the position slider at this fraction. Times it in the page, from the release to the plot that ends at the new position. */
+async function seekTo(page, p, fraction) {
+  await p.row.scrollIntoViewIfNeeded()
+  const b = await p.slider.boundingBox()
+  // the listener is in place before the click: both go to the page on their own way, and the click could arrive first
+  await p.row.evaluate((row) => {
+    const before = row.dataset.position
+    window.__seek = new Promise((resolve, reject) => {
+      setTimeout(() => reject(new Error('the jump did not end within 15 s')), 15000)
+      row.querySelector('input[type=range]').addEventListener(
+        'pointerup',
+        () => {
+          const from = performance.now()
+          const look = () => {
+            const ms = performance.now() - from
+            const seeking = /Seeking/.test(row.querySelector('span[role=status]').textContent)
+            const latest = Number(document.querySelector('li[data-series="/x|x"] [data-held]')?.dataset.latest ?? NaN)
+            const right = Math.abs(latest - Number(row.dataset.position)) < 0.05
+            const moved = row.dataset.position !== before
+            if (moved && !seeking && right) resolve(ms)
+            else if (ms > 10000) reject(new Error(`a jump from ${before} s did not end: at ${row.dataset.position} s, the plot at ${latest} s, ${seeking ? '' : 'not '}seeking`))
+            else requestAnimationFrame(look)
+          }
+          requestAnimationFrame(look)
+        },
+        { once: true, capture: true },
+      )
+    })
+  })
+  await page.mouse.click(b.x + 8 + (b.width - 16) * fraction, b.y + b.height / 2)
+  return page.evaluate(() => window.__seek)
+}
+
+/** Writes a recording of about `bytes` straight to disk: one 1 MB message per 100 small ones, 10 MB a second. `x` is the time in seconds. */
+async function writeMcap(path, bytes, summary) {
   const out = createWriteStream(path)
   let at = 0n
   const { McapWriter } = await import('@mcap/core')
@@ -492,18 +615,21 @@ async function writeMcap(path, bytes) {
       },
     },
     chunkSize: 4 * 1048576,
+    useStatistics: summary,
+    useSummaryOffsets: summary,
+    useChunkIndex: summary,
+    useMessageIndex: summary,
   })
   await w.start({ profile: 'ros2', library: 'perf-workbench' })
   const channel = async (topic, name, schema) => w.registerChannel({ topic, schemaId: await w.registerSchema({ name, encoding: 'ros2msg', data: new TextEncoder().encode(schema) }), messageEncoding: 'cdr', metadata: new Map() })
   const small = await channel('/x', 'check/X', T.FIXTURE_SCHEMA)
   const big = await channel('/big', 'check/Big', 'uint8[] data\n')
-  const x = T.encode(T.FIXTURE_SCHEMA, { x: 1 })
   const data = T.encode('uint8[] data\n', { data: new Uint8Array(1048576).fill(3) })
   let n = 0
   while (at < BigInt(bytes)) {
     const isBig = n % 101 === 100
     const time = 1_700_000_000_000_000_000n + BigInt(n) * 1_000_000n
-    await w.addMessage({ channelId: isBig ? big : small, sequence: n, logTime: time, publishTime: time, data: isBig ? data : x })
+    await w.addMessage({ channelId: isBig ? big : small, sequence: n, logTime: time, publishTime: time, data: isBig ? data : T.encode(T.FIXTURE_SCHEMA, { x: n / 1000 }) })
     n++
   }
   await w.end()

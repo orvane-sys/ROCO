@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import type { TopicReply, TopicRequest } from '../../workers/topicWorker'
-import type { ChannelInfo } from '../../topics/types'
+import { RecordingSource } from '../../topics/recordingSource'
+import { TopicStore, type WorkerLike } from '../../topics/topicStore'
 
 export interface OpenedRecording {
   name: string
   size: number
-  channels: ChannelInfo[]
-  startNs: bigint
-  endNs: bigint
-  messageCount: bigint
-  indexed: boolean
+  /** Null while a file without an index is still being read. */
+  messageCount: bigint | null
   warning?: string
+  /** The recording's own topics, plots and messages, and what plays them. */
+  store: TopicStore
+  source: RecordingSource
 }
 
 export type RecordingState =
@@ -19,38 +20,52 @@ export type RecordingState =
   | { phase: 'failed'; name: string; message: string }
   | { phase: 'open'; recording: OpenedRecording }
 
+const newWorker = () => new Worker(new URL('../../workers/topicWorker.ts', import.meta.url), { type: 'module' })
+
 /**
- * Reads a recording's index in a worker (a file worker, never a blob: the page's policy forbids that) and says what is in it. The
- * worker is stopped when another file is chosen, the recording is closed, or the page leaves the workbench. Nothing is sent anywhere.
+ * Reads a recording in a worker (a file worker, never a blob: the page's policy forbids that) and plays it into a store of its own, beside the
+ * bridge's. The worker is kept while the recording is open, because playing reads on. Both are stopped when another file is chosen, the
+ * recording is closed, or the page leaves the workbench. Nothing is sent anywhere.
  */
 export function useRecording(initial: File | null): { state: RecordingState; open: (file: File) => void; close: () => void } {
   const [state, setState] = useState<RecordingState>({ phase: 'none' })
   const worker = useRef<Worker | null>(null)
+  const player = useRef<{ store: TopicStore; source: RecordingSource } | null>(null)
+  const mounted = useRef(false)
 
   const stop = () => {
     worker.current?.terminate()
     worker.current = null
+    player.current?.store.dispose()
+    player.current = null
   }
   const open = (file: File) => {
+    if (!mounted.current) return // a dropped file can be read only after the page was left; nobody would stop its workers
     stop()
     setState({ phase: 'opening', name: file.name, fraction: 0 })
-    const w = new Worker(new URL('../../workers/topicWorker.ts', import.meta.url), { type: 'module' })
+    const w = newWorker()
     worker.current = w
+    const fail = (message: string) => {
+      setState({ phase: 'failed', name: file.name, message })
+      stop()
+    }
     w.onmessage = (e: MessageEvent<TopicReply>) => {
       if (worker.current !== w) return
       const m = e.data
-      if (m.type === 'progress') setState({ phase: 'opening', name: file.name, fraction: m.fraction })
-      else if (m.type === 'failed') {
-        setState({ phase: 'failed', name: file.name, message: m.message })
-        stop()
-      } else if (m.type === 'opened') {
-        setState({ phase: 'open', recording: { name: file.name, size: file.size, channels: m.channels, startNs: m.startNs, endNs: m.endNs, messageCount: m.messageCount, indexed: m.indexed, warning: m.warning } })
+      if (m.type === 'progress') {
+        if (!player.current) setState({ phase: 'opening', name: file.name, fraction: m.fraction })
+      } else if (m.type === 'failed' && m.id === undefined) fail(m.message)
+      else {
+        const p = (player.current ??= newPlayer((request) => w.postMessage(request)))
+        p.source.onReply(m)
+        if (m.type !== 'opened' && m.type !== 'scanning') return
+        p.store.open()
+        const done = m.type === 'opened'
+        setState({ phase: 'open', recording: { name: file.name, size: file.size, messageCount: done ? m.messageCount : null, warning: done ? m.warning : undefined, ...p } })
       }
     }
     w.onerror = () => {
-      if (worker.current !== w) return
-      setState({ phase: 'failed', name: file.name, message: 'The reader for recordings could not start.' })
-      stop()
+      if (worker.current === w) fail(player.current ? 'The reader for recordings stopped.' : 'The reader for recordings could not start.')
     }
     const request: TopicRequest = { type: 'open', file }
     w.postMessage(request)
@@ -62,9 +77,22 @@ export function useRecording(initial: File | null): { state: RecordingState; ope
 
   const first = useRef(initial)
   useEffect(() => {
+    mounted.current = true
     if (first.current) open(first.current)
-    return stop
+    return () => {
+      mounted.current = false
+      stop()
+    }
   }, [])
 
   return { state, open, close }
+}
+
+function newPlayer(send: (request: TopicRequest) => void): { store: TopicStore; source: RecordingSource } {
+  let source!: RecordingSource
+  const store = new TopicStore({
+    makeSource: (events, hooks) => (source = new RecordingSource({ events, hooks, send })),
+    makeWorker: () => newWorker() as unknown as WorkerLike,
+  })
+  return { store, source }
 }

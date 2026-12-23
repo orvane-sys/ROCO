@@ -59,6 +59,8 @@ interface MappingPanelProps {
   quality: SceneQuality
   canPose: boolean
   onFilesDropped: (files: File[]) => void
+  /** For a recording: its position. The topic is then silent by the time of the recording, not by the clock on the wall. */
+  positionNs?: bigint
 }
 
 /** What the person changed since the page opened: the links for one topic, and whether they move the model. */
@@ -87,18 +89,24 @@ const label = 'flex min-w-0 max-w-full items-center gap-2 text-sm text-ink-soft'
  * Moves the 3D model with the joints of a topic: choose the topic, look at which topic joint was matched to which joint of the
  * model, correct it, use it. The mapping is kept in this browser for the model. Only the view on this page moves; nothing is sent.
  */
-export function MappingPanel({ store, snap, profile, status, quality, canPose, onFilesDropped }: MappingPanelProps) {
+export function MappingPanel({ store, snap, profile, status, quality, canPose, onFilesDropped, positionNs }: MappingPanelProps) {
   const headingId = useId()
   const joints: readonly ModelJoint[] = profile.joints
   const model = useMemo(() => mappingKey(profile.id, joints), [profile.id, joints])
 
   const [version, setVersion] = useState(0)
-  const [edit, setEdit] = useState<Edit | null>(null)
-  const [message, setMessage] = useState('')
+  // the changes made for the bridge wait while a recording is open; those for a recording go with it
+  const inFile = positionNs !== undefined
+  const [bridgeEdit, setBridgeEdit] = useState<Edit | null>(null)
+  const [fileEdit, setFileEdit] = useState<{ store: TopicStore; edit: Edit | null } | null>(null)
+  const edit = !inFile ? bridgeEdit : fileEdit?.store === store ? fileEdit.edit : null
+  const setEdit = (next: Edit | null) => (inFile ? setFileEdit({ store, edit: next }) : setBridgeEdit(next))
+  const [saidOf, setSaidOf] = useState({ text: '', store })
+  const message = saidOf.store === store ? saidOf.text : ''
   // the same sentence said twice is not announced twice by a screen reader, so every other one ends in a no-break space
   const [said, setSaid] = useState(0)
   const say = (text: string) => {
-    setMessage(text)
+    setSaidOf({ text, store })
     setSaid((n) => n + 1)
   }
   const file = useRef<HTMLInputElement>(null)
@@ -133,7 +141,8 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
 
   // the sample that was still the newest after SILENT_MS
   const [stale, setStale] = useState<JointSample | null>(null)
-  const state = sample === null ? 'waiting' : sample === stale ? 'silent' : 'live'
+  const silent = sample !== null && (inFile ? positionNs - sample.receiveNs > BigInt(SILENT_MS) * 1_000_000n : sample === stale)
+  const state = sample === null ? 'waiting' : silent ? 'silent' : 'live'
   const pose = useMemo(() => (inUse ? (sample ? poseFromSample(links, sample) : NO_VALUES) : null), [inUse, links, sample])
   useEffect(() => {
     if (pose && topic !== null) setTopicPose(profile.id, topic, pose, state)
@@ -141,10 +150,10 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
   }, [pose, topic, profile.id, state])
   useEffect(() => stopTopicPose, [])
   useEffect(() => {
-    if (!sample) return
+    if (!sample || inFile) return
     const id = setTimeout(() => setStale(sample), SILENT_MS)
     return () => clearTimeout(id)
-  }, [sample])
+  }, [sample, inFile])
 
   /** Keeps the mapping in this browser. Returns a sentence when it could not be kept, or ''. */
   const keep = (mapping: Mapping): string => {
@@ -169,7 +178,7 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
   }
   const pick = (next: string) => {
     // what was said was about the topic before
-    setMessage('')
+    setSaidOf({ text: '', store })
     store.mapJoints(next || null)
   }
   const stop = () => {
@@ -314,7 +323,7 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
               </ErrorBoundary>
             </div>
           )}
-          <JointTable key={topic} joints={joints} links={links} sample={sample} silent={state === 'silent'} />
+          <JointTable key={`${inFile ? 'file' : 'bridge'}|${topic}`} joints={joints} links={links} sample={sample} silent={silent} inFile={inFile} />
           <LinkEditor joints={joints} links={links} names={names} onChange={change} />
         </>
       )}
@@ -326,14 +335,22 @@ const cell = 'py-1 pr-3'
 const fmt = (v: number, slides: boolean | undefined) => (slides ? `${v.toFixed(4)} m` : `${v.toFixed(3)} rad`)
 
 /** Which joints move and why the others do not, and the order of the joints in the model against their order in the topic. */
-function JointTable({ joints, links, sample, silent }: { joints: readonly ModelJoint[]; links: readonly JointLink[]; sample: JointSample | null; silent: boolean }) {
+function JointTable({ joints, links, sample, silent, inFile }: { joints: readonly ModelJoint[]; links: readonly JointLink[]; sample: JointSample | null; silent: boolean; inFile: boolean }) {
   const shown = useThrottled(sample, TABLE_EVERY_MS)
   const names = shown?.names ?? NO_NAMES
   const coverage = useMemo(() => coverageOf(joints, links, shown), [joints, links, shown])
   const order = useMemo(() => auditOrder(joints, links, names), [joints, links, names])
   return (
     <div className="flex flex-col gap-1 text-sm text-ink-soft">
-      <p>{silent ? `The topic has sent nothing for over ${SILENT_MS / 1000} s. These are its last values, not the robot now.` : coverageNote(coverage, shown)}</p>
+      <p>
+        {!silent
+          ? inFile && !shown
+            ? 'The topic has no message in the seconds before this position.'
+            : coverageNote(coverage, shown)
+          : inFile
+            ? `The topic sent nothing for over ${SILENT_MS / 1000} s before this position. These are its last values.`
+            : `The topic has sent nothing for over ${SILENT_MS / 1000} s. These are its last values, not the robot now.`}
+      </p>
       {names.length > 0 && (
         <p className="break-words">
           {order.summary}

@@ -145,9 +145,11 @@ interface PanelProps {
   onOptions: (o: SeriesOptions) => void
   onRemove: () => void
   theme: string
+  /** Set when the plot holds too few points for the window: the second of the recording it starts at. */
+  startsAtS?: number
 }
 
-function SeriesPanel({ index, plotRef, ring, options, t0, t1, windowS, onOptions, onRemove, theme }: PanelProps) {
+function SeriesPanel({ index, plotRef, ring, options, t0, t1, windowS, onOptions, onRemove, theme, startsAtS }: PanelProps) {
   const ref = useRef<HTMLCanvasElement>(null)
   const box = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(600)
@@ -202,6 +204,7 @@ function SeriesPanel({ index, plotRef, ring, options, t0, t1, windowS, onOptions
       <div ref={box} className="w-full">
         <canvas ref={ref} role="img" aria-label={summary} id={idBase} style={{ width: '100%', height: PANEL_H }} className="block rounded-md" />
       </div>
+      {startsAtS !== undefined && <p className="text-xs text-ink-muted">Starts at {startsAtS.toFixed(1)} s: a plot holds {ring.capacity} points.</p>}
     </li>
   )
 }
@@ -214,14 +217,17 @@ interface TopicPlotProps {
   onWindow: (s: number) => void
   opts: Record<string, SeriesOptions>
   onOpts: (next: Record<string, SeriesOptions>) => void
+  /** For a recording: its start and its position, in seconds of its own clock. The window ends at the position. */
+  recording?: { startS: number; endS: number }
 }
 
 /**
- * The plotted fields of the live topics, one small plot each on a shared time window. The window ends at the newest point (the bridge's
- * clock, not this page's). Pause freezes the end while the rings keep filling; the slider then moves back through what is held.
+ * The plotted fields of the shown topics, one small plot each on a shared time window. The window ends at the newest point (the bridge's
+ * clock, not this page's). Pause freezes the end while the rings keep filling; the slider then moves back through what is held. A recording
+ * has its own controls for that (RecordingControls), so there the window ends at the position and both are left out.
  * Rate of change and the moving average are worked out here, on the plotted points. A CSV of the window as drawn can be saved.
  */
-export function TopicPlot({ store, plotted, windowS, onWindow, opts, onOpts }: TopicPlotProps) {
+export function TopicPlot({ store, plotted, windowS, onWindow, opts, onOpts, recording }: TopicPlotProps) {
   const [frozenEnd, setFrozenEnd] = useState<number | null>(null)
   const [back, setBack] = useState(0)
   const [note, setNote] = useState('')
@@ -230,11 +236,11 @@ export function TopicPlot({ store, plotted, windowS, onWindow, opts, onOpts }: T
   const rings = plotted.map((p) => ({ p, ring: store.rings.peek(p.key) })).filter((x): x is { p: PlotRef; ring: FieldRing } => x.ring !== null)
   const newest = rings.reduce((m, x) => Math.max(m, x.ring.newest), -Infinity)
   const oldest = rings.reduce((m, x) => Math.min(m, x.ring.oldest), Infinity)
-  const paused = frozenEnd !== null
+  const paused = !recording && frozenEnd !== null
   // the rings keep evicting while paused, so how far back one can look shrinks; the window, the slider and the text all use the same clamped value
   const reach = paused && Number.isFinite(oldest) ? Math.max(0, (frozenEnd as number) - oldest) : 0
   const backNow = Math.min(back, reach)
-  const end = paused ? (frozenEnd as number) - backNow : newest
+  const end = recording ? recording.endS : paused ? (frozenEnd as number) - backNow : newest
   const t1 = Number.isFinite(end) ? end : 0
   const t0 = t1 - windowS
 
@@ -277,15 +283,17 @@ export function TopicPlot({ store, plotted, windowS, onWindow, opts, onOpts }: T
             ))}
           </select>
         </label>
-        <button
-          type="button"
-          onClick={paused ? resume : pause}
-          aria-pressed={paused}
-          className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
-        >
-          {paused ? <Play className="w-4 h-4" aria-hidden="true" /> : <Pause className="w-4 h-4" aria-hidden="true" />}
-          {paused ? 'Resume' : 'Pause'}
-        </button>
+        {!recording && (
+          <button
+            type="button"
+            onClick={paused ? resume : pause}
+            aria-pressed={paused}
+            className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
+          >
+            {paused ? <Play className="w-4 h-4" aria-hidden="true" /> : <Pause className="w-4 h-4" aria-hidden="true" />}
+            {paused ? 'Resume' : 'Pause'}
+          </button>
+        )}
         <button type="button" onClick={exportCsv} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
           <Download className="w-4 h-4" aria-hidden="true" />
           Export CSV
@@ -320,6 +328,7 @@ export function TopicPlot({ store, plotted, windowS, onWindow, opts, onOpts }: T
             t1={t1}
             windowS={windowS}
             theme={resolvedTheme}
+            startsAtS={recording && ring.length === ring.capacity && ring.oldest > Math.max(t0, recording.startS) ? ring.oldest - recording.startS : undefined}
             onOptions={(o) => onOpts({ ...opts, [p.key]: o })}
             onRemove={() => {
               store.unplot(p.topic, p.path)

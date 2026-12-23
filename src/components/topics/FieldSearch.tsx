@@ -5,9 +5,8 @@ import type { ChannelInfo } from '../../topics/types'
 
 interface FieldSearchProps {
   channels: ChannelInfo[]
-  /** Both actions are only offered for a live source; a recording's fields are listed and not yet drawn. */
-  onPlot?: (entry: FieldEntry) => void
-  onInspect?: (entry: FieldEntry) => void
+  onPlot: (entry: FieldEntry) => void
+  onInspect: (entry: FieldEntry) => void
 }
 
 const SHOWN = 12
@@ -21,7 +20,6 @@ export function FieldSearch({ channels, onPlot, onInspect }: FieldSearchProps) {
   const index = useMemo(() => buildFieldIndex(channels), [channels])
   const q = useDeferredValue(query.trim())
   const results = useMemo(() => (q ? searchFields(index, q, SHOWN) : []), [index, q])
-  const act = onPlot !== undefined || onInspect !== undefined
   const at = Math.min(active, Math.max(0, results.length - 1))
 
   return (
@@ -46,7 +44,7 @@ export function FieldSearch({ channels, onPlot, onInspect }: FieldSearchProps) {
               setActive(Math.max(0, at - 1))
             } else if (e.key === 'Enter' && results[at]) {
               e.preventDefault()
-              onPlot?.(results[at])
+              onPlot(results[at])
             }
           }}
           aria-label="Search every field of every topic"
@@ -57,7 +55,7 @@ export function FieldSearch({ channels, onPlot, onInspect }: FieldSearchProps) {
           className="w-full bg-surface border border-line-strong rounded-lg pl-8 pr-3 py-1.5 text-sm text-ink placeholder-ink-muted focus:border-accent focus:outline-none"
         />
       </div>
-      <p role="status" className="sr-only">{q ? `${results.length} fields found${results[at] ? `. Selected ${at + 1}: ${results[at].topic} ${results[at].path}${onPlot ? '. Enter plots it' : ''}` : ''}` : ''}</p>
+      <p role="status" className="sr-only">{q ? `${results.length} fields found${results[at] ? `. Selected ${at + 1}: ${results[at].topic} ${results[at].path}. Enter plots it` : ''}` : ''}</p>
       <div id={listId} className="text-sm">
         {q && results.length === 0 && <p className="text-ink-soft">No field matches “{q}”. Only numeric fields are listed.</p>}
         {results.length > 0 && (
@@ -70,16 +68,10 @@ export function FieldSearch({ channels, onPlot, onInspect }: FieldSearchProps) {
                 <span className="font-mono text-ink break-all">{r.path}</span>
                 <span aria-hidden="true" className="text-ink-muted">·</span>
                 <span className="font-mono text-xs text-ink-soft">{r.fieldType}</span>
-                {act && (
-                  <span className="ml-auto flex gap-2">
-                    {onPlot && (
-                      <button type="button" disabled={r.dynamic} title={r.dynamic ? 'This list has no fixed length: give it an index, for example [0].' : undefined} onClick={() => onPlot(r)} aria-label={`Plot ${r.topic} ${r.path}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot disabled:opacity-60">Plot</button>
-                    )}
-                    {onInspect && (
-                      <button type="button" onClick={() => onInspect(r)} aria-label={`Inspect ${r.topic}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">Inspect</button>
-                    )}
-                  </span>
-                )}
+                <span className="ml-auto flex gap-2">
+                  <button type="button" disabled={r.dynamic} title={r.dynamic ? 'This list has no fixed length: give it an index, for example [0].' : undefined} onClick={() => onPlot(r)} aria-label={`Plot ${r.topic} ${r.path}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot disabled:opacity-60">Plot</button>
+                  <button type="button" onClick={() => onInspect(r)} aria-label={`Inspect ${r.topic}`} className="rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">Inspect</button>
+                </span>
               </li>
             ))}
           </ul>

@@ -3,9 +3,10 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
+import { McapWriter } from '@mcap/core'
 import { rolldown } from 'rolldown'
 import { FakeV2Bridge, attachRoute } from './lib-fake-v2.mjs'
-import { PAGE_READY_MS, guardCsp } from './lib-browser.mjs'
+import { PAGE_READY_MS, REPORT_XACRO, guardCsp } from './lib-browser.mjs'
 
 export const BRIDGE = 'ws://bridge.test:8765/'
 
@@ -186,11 +187,59 @@ export async function openMapping(browser, url, width, height, theme, { choose =
   return rig
 }
 
-const sideways = (page) =>
-  page.evaluate(() => {
-    const off = [...document.querySelectorAll('body *')].filter((e) => e.getClientRects().length > 0 && e.getBoundingClientRect().right > innerWidth + 1 && !e.closest('[class*=overflow-x]') && !e.closest('canvas') && getComputedStyle(e).position !== 'absolute')
-    return { page: document.documentElement.scrollWidth > innerWidth, main: (document.querySelector('main')?.scrollWidth ?? 0) > (document.querySelector('main')?.clientWidth ?? 0), first: off[0] ? `${off[0].tagName}.${String(off[0].className).slice(0, 50)}` : '' }
-  })
+const PLAY_START_NS = 1_700_000_000n * 1000000000n
+/** The recording of `playable`: 20 s. `x` of /fast and /slow is the second of the recording, so a value on the page says which moment it shows. */
+export const PLAY = { seconds: 20, gapFrom: 10, gapTo: 13, fast: '/fast', slow: '/slow', bend: 0.1 }
+const playables = new Map()
+/**
+ * A recording to play: joint states at 50 Hz (left knee = 0.1 rad per second, silent from 10 to 13 s), /fast at 200 Hz and /slow every 2 s.
+ * `summary: false` leaves out the index, so the page has to read the whole file; `padMb` adds that much of a topic of raw bytes.
+ */
+export async function playable({ summary = true, padMb = 0 } = {}) {
+  const key = `${summary} ${padMb}`
+  if (playables.has(key)) return playables.get(key)
+  const { T } = await fixtures()
+  const parts = []
+  let at = 0n
+  const writable = {
+    position: () => at,
+    write: async (b) => {
+      parts.push(Buffer.from(b))
+      at += BigInt(b.length)
+    },
+  }
+  const w = new McapWriter({ writable, useStatistics: summary, useSummaryOffsets: summary, useChunkIndex: summary, useMessageIndex: summary, chunkSize: 65536 })
+  await w.start({ profile: 'ros2', library: 'check-topics-ui' })
+  const channel = async (topic, name, schema) => w.registerChannel({ topic, schemaId: await w.registerSchema({ name, encoding: 'ros2msg', data: new TextEncoder().encode(schema) }), messageEncoding: 'cdr', metadata: new Map() })
+  const joints = await channel(JOINT_TOPIC, 'sensor_msgs/msg/JointState', JOINT_SCHEMA)
+  const fast = await channel(PLAY.fast, 'check/X', T.FIXTURE_SCHEMA)
+  const slow = await channel(PLAY.slow, 'check/X', T.FIXTURE_SCHEMA)
+  const pad = padMb ? await channel('/pad', 'check/Raw', 'uint8[] data\n') : null
+  const block = pad && T.encode('uint8[] data\n', { data: new Uint8Array(Math.round((padMb * 1048576) / (PLAY.seconds * 10))).fill(3) })
+  const names = T.G1_29DOF_PROFILE.joints.map((j) => j.id)
+  const add = (channelId, i, data) => w.addMessage({ channelId, sequence: i, logTime: PLAY_START_NS + BigInt(i) * 5000000n, publishTime: PLAY_START_NS + BigInt(i) * 5000000n, data })
+  for (let i = 0; i <= PLAY.seconds * 200; i++) {
+    const t = i / 200
+    if (i % 4 === 0 && !(t > PLAY.gapFrom && t < PLAY.gapTo)) {
+      const position = names.map((n) => (n === 'left_knee_joint' ? t * PLAY.bend : 0))
+      await add(joints, i, T.encode(JOINT_SCHEMA, { header: HEADER_NOW, name: names, position, velocity: [], effort: [] }))
+    }
+    const x = T.encode(T.FIXTURE_SCHEMA, { x: t })
+    await add(fast, i, x)
+    if (i % 400 === 0) await add(slow, i, x)
+    if (pad && i % 20 === 0) await add(pad, i, block)
+  }
+  await w.end()
+  const file = Buffer.concat(parts)
+  playables.set(key, file)
+  return file
+}
+
+const sideways = (page, root = 'body') =>
+  page.evaluate((root) => {
+    const off = [...document.querySelectorAll(`${root} *`)].filter((e) => e.getClientRects().length > 0 && e.getBoundingClientRect().right > innerWidth + 1 && !e.closest('[class*=overflow-x]') && !e.closest('canvas') && getComputedStyle(e).position !== 'absolute')
+    return { page: document.documentElement.scrollWidth > innerWidth, main: (document.querySelector('main')?.scrollWidth ?? 0) > (document.querySelector('main')?.clientWidth ?? 0), first: off[0] ? `${off[0].tagName} "${off[0].textContent.slice(0, 30)}" .${String(off[0].className).slice(0, 50)}` : '' }
+  }, root)
 
 /** check-layout, section 13: the start screen, the workbench's list (live and from a recording), the cold load, and the sample. */
 export async function topicsLayoutCases({ browser, url, check }) {
@@ -793,9 +842,59 @@ export async function topicsSavedLayoutCases({ browser, url, check }) {
  * reason a joint stands still are said; the 3D view says which topic moves it, and posing by hand wins over the topic; the mapping is
  * saved, exported and imported whole; a bad file changes nothing; a silent topic is not shown as moving; nothing runs off the side.
  */
+const STORE = 'roco.mapping.v1'
+/** The 3D view without its lowest strip: the badge there has its own checks, and its text changes while the robot stands still. */
+const picture = async (view) => {
+  await view.scrollIntoViewIfNeeded()
+  const { x, y, width, height } = await view.boundingBox()
+  return view.page().screenshot({ clip: { x, y, width, height: height - 48 } })
+}
+/** A picture that has settled: the same one twice, 250 ms apart. A software renderer under load can be late by more than a fixed wait. */
+const settled = async (view) => {
+  await sleep(400)
+  let last = await picture(view)
+  for (const end = Date.now() + 8000; Date.now() < end; ) {
+    await sleep(250)
+    const next = await picture(view)
+    if (next.equals(last)) return next
+    last = next
+  }
+  return last
+}
+/** The controls of the mapping section on a page. */
+const partsOf = (page) => {
+  const box = page.locator('section', { has: page.getByRole('heading', { name: 'Move the 3D model with a topic' }) })
+  const label = (re) => box.locator('label', { hasText: re })
+  const rowOf = (joint) => box.locator('tbody tr', { has: page.getByRole('rowheader', { name: joint, exact: true, includeHidden: true }) })
+  return {
+    box,
+    btn: (name) => box.getByRole('button', { name, exact: true }),
+    joint: label(/^Joint(?! topic)/).locator('select'),
+    reads: label(/^reads/).locator('select'),
+    reversed: label(/^Reversed/).locator('input'),
+    offset: label(/^Offset/).locator('input'),
+    view: box.getByRole('img', { name: /^3D view/ }),
+    badge: async () => (await box.locator('[role=status] span').allInnerTexts()).join('|'),
+    /** Waits until the badge says exactly this. A topic counts as silent after 2 s, so for "From topic" send a message first. */
+    says: (text) => box.locator('[role=status] span').getByText(text, { exact: true }).waitFor({ timeout: 5000 }).then(() => true, () => false),
+    say: () => box.locator(':scope > p[role=status]').innerText({ timeout: 3000 }).catch(() => ''),
+    /** Waits for a text in the section; false when it does not come. */
+    sees: (text, timeout = 8000) => box.getByText(text).first().waitFor({ timeout }).then(() => true, () => false),
+    row: (joint) => rowOf(joint).locator('td').allTextContents(),
+    /** Waits until the table has this value for the joint (the table is closed, so it is not "visible"). */
+    shows: (joint, value) => rowOf(joint).locator('td', { hasText: value }).waitFor({ state: 'attached', timeout: 5000 }).then(() => true, () => false),
+    stored: () => page.evaluate((k) => localStorage.getItem(k), STORE),
+    importFile: (name, text) => box.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) }),
+    loaded: async () => {
+      const ok = await page.waitForFunction(() => /Loading/.test(document.querySelector('#topics')?.textContent ?? '') === false && !!document.querySelector('#topics canvas'), null, { timeout: 30000 }).then(() => true, () => false)
+      await sleep(700) // the pose reaches the view in two steps of 50 ms, and the light settles
+      return ok
+    },
+  }
+}
+
 export async function topicsMappingCases({ browser, url, check }) {
   const F = await fixtures()
-  const STORE = 'roco.mapping.v1'
   const ALL = 'All 29 joints move with the topic.'
   const FROM = `From topic ${JOINT_TOPIC}`
   const LAST = `Last values from topic ${JOINT_TOPIC}`
@@ -807,56 +906,6 @@ export async function topicsMappingCases({ browser, url, check }) {
       await sleep(15)
     }
   }
-  /** The 3D view without its lowest strip: the badge there has its own checks, and its text changes while the robot stands still. */
-  const picture = async (view) => {
-    await view.scrollIntoViewIfNeeded()
-    const { x, y, width, height } = await view.boundingBox()
-    return view.page().screenshot({ clip: { x, y, width, height: height - 48 } })
-  }
-  /** A picture that has settled: the same one twice, 250 ms apart. A software renderer under load can be late by more than a fixed wait. */
-  const settled = async (view) => {
-    await sleep(400)
-    let last = await picture(view)
-    for (const end = Date.now() + 8000; Date.now() < end; ) {
-      await sleep(250)
-      const next = await picture(view)
-      if (next.equals(last)) return next
-      last = next
-    }
-    return last
-  }
-  /** The controls of the mapping section on a page. */
-  const partsOf = (page) => {
-    const box = page.locator('section', { has: page.getByRole('heading', { name: 'Move the 3D model with a topic' }) })
-    const label = (re) => box.locator('label', { hasText: re })
-    const rowOf = (joint) => box.locator('tbody tr', { has: page.getByRole('rowheader', { name: joint, exact: true, includeHidden: true }) })
-    return {
-      box,
-      btn: (name) => box.getByRole('button', { name, exact: true }),
-      joint: label(/^Joint(?! topic)/).locator('select'),
-      reads: label(/^reads/).locator('select'),
-      reversed: label(/^Reversed/).locator('input'),
-      offset: label(/^Offset/).locator('input'),
-      view: box.getByRole('img', { name: /^3D view/ }),
-      badge: async () => (await box.locator('[role=status] span').allInnerTexts()).join('|'),
-      /** Waits until the badge says exactly this. A topic counts as silent after 2 s, so for "From topic" send a message first. */
-      says: (text) => box.locator('[role=status] span').getByText(text, { exact: true }).waitFor({ timeout: 5000 }).then(() => true, () => false),
-      say: () => box.locator(':scope > p[role=status]').innerText({ timeout: 3000 }).catch(() => ''),
-      /** Waits for a text in the section; false when it does not come. */
-      sees: (text, timeout = 8000) => box.getByText(text).first().waitFor({ timeout }).then(() => true, () => false),
-      row: (joint) => rowOf(joint).locator('td').allTextContents(),
-      /** Waits until the table has this value for the joint (the table is closed, so it is not "visible"). */
-      shows: (joint, value) => rowOf(joint).locator('td', { hasText: value }).waitFor({ state: 'attached', timeout: 5000 }).then(() => true, () => false),
-      stored: () => page.evaluate((k) => localStorage.getItem(k), STORE),
-      importFile: (name, text) => box.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) }),
-      loaded: async () => {
-        const ok = await page.waitForFunction(() => /Loading/.test(document.querySelector('#topics')?.textContent ?? '') === false && !!document.querySelector('#topics canvas'), null, { timeout: 30000 }).then(() => true, () => false)
-        await sleep(700) // the pose reaches the view in two steps of 50 ms, and the light settles
-        return ok
-      },
-    }
-  }
-
   // a to l. the whole way on one page
   const flow = async () => {
     const rig = await openMapping(browser, url, 1440, 900, 'dark', { choose: false })
@@ -1234,6 +1283,416 @@ export async function topicsMappingCases({ browser, url, check }) {
   check(F.T.MAPPING_STORAGE_KEY === STORE, 'mapping: (the storage key the checks read is the one the page uses)')
 }
 
+/** The playback row of an open recording, read and moved the way a person does. */
+export function playerOf(page) {
+  const row = page.getByRole('region', { name: 'Playback of the recording' })
+  const slider = row.getByRole('slider', { name: 'Recording position, seconds' })
+  const until = async (test, timeout = 8000) => {
+    for (const end = Date.now() + timeout; Date.now() < end; await sleep(40)) if (await test()) return true
+    return false
+  }
+  const p = {
+    row,
+    slider,
+    speed: row.getByRole('combobox', { name: 'Speed' }),
+    until,
+    btn: (name) => row.getByRole('button', { name, exact: true }),
+    at: async () => Number(await row.getAttribute('data-position')),
+    doing: () => row.locator('span[role=status]').innerText(),
+    is: (text, timeout) => until(async () => (await p.doing()) === text, timeout),
+    /** Drags the thumb to this second and lets go. Returns the position the recording then stands at. */
+    drag: async (second) => {
+      await row.scrollIntoViewIfNeeded()
+      const b = await slider.boundingBox()
+      const x = (s) => b.x + 8 + ((b.width - 16) * s) / PLAY.seconds // the thumb is 16 px wide
+      const y = b.y + b.height / 2
+      await page.mouse.move(x(await p.at()), y)
+      await page.mouse.down()
+      await page.mouse.move(x(second), y, { steps: 4 })
+      await page.mouse.up()
+      await until(async () => Math.abs((await p.at()) - second) < 0.3 && !/Seeking/.test(await p.doing()))
+      return p.at()
+    },
+    /** What the plot of `x` holds: its newest and oldest value in the window (seconds of the recording) and how many points. */
+    plot: async (topic) => {
+      const d = page.locator(`li[data-series="${topic}|x"] [data-held]`)
+      if ((await d.count()) === 0) return null
+      const { latest, min, points } = await d.evaluate((e) => ({ ...e.dataset }))
+      return { latest: Number(latest), min: Number(min), points: Number(points) }
+    },
+    value: () => page.locator('[data-value=x]').innerText({ timeout: 3000 }).then(Number, () => NaN),
+  }
+  return p
+}
+/** Presses "Close the recording" and returns what this element (the first one with these words in it) shows right after, before any timer runs. */
+const closeAndRead = (page, selector, words = '') =>
+  page.evaluate(async ([sel, has]) => {
+    ;[...document.querySelectorAll('#topics button')].find((b) => b.textContent.trim() === 'Close the recording').click()
+    await Promise.resolve()
+    const el = [...document.querySelectorAll(sel)].find((e) => e.textContent.includes(has))
+    return el?.cells ? [...el.cells].map((c) => c.textContent).join(' ') : (el?.textContent ?? 'nothing')
+  }, [selector, words])
+const chooseMcap = (page, name, buffer) => page.locator('#topics input[type=file][accept=".mcap"]').setInputFiles({ name, mimeType: 'application/octet-stream', buffer })
+/** Drops a file on an element of the page, as the browser hands it over. */
+const dropOn = (page, selector, name, buffer) =>
+  page.evaluate(
+    ([sel, n, b64]) => {
+      const dt = new DataTransfer()
+      dt.items.add(new File([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], n))
+      const el = document.querySelector(sel)
+      for (const type of ['dragover', 'drop']) el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }))
+    },
+    [selector, name, Buffer.from(buffer).toString('base64')]
+  )
+
+/** Playing a recording: the controls, the panels it feeds, and the bridge's panels when it is closed (check-layout, section 16). */
+export async function topicsPlaybackCases({ browser, url, check }) {
+  const file = await playable()
+  const rig = await openInspecting(browser, url, 1366, 900, 'dark', { more: 20 })
+  const { page, fake } = rig
+  const p = playerOf(page)
+  const heading = () => page.getByRole('heading', { name: /^Inspector/ }).innerText()
+  const series = () => page.locator('li[data-series]').evaluateAll((ls) => ls.map((l) => l.dataset.series))
+  const windowSel = page.locator('section[aria-labelledby=plot-heading] label', { hasText: /^Window/ }).locator('select')
+  const listed = () => page.locator('table tbody tr').count()
+  try {
+    // the bridge's page before: two fields plotted over 30 s, and a layout that asks for its topic
+    await windowSel.selectOption('30')
+    await page.getByLabel('Layout name').fill('Bridge')
+    await page.getByRole('button', { name: 'Save as…', exact: true }).click()
+    await page.getByRole('status').filter({ hasText: 'Saved Bridge' }).waitFor({ timeout: 5000 })
+    const before = { series: await series(), heading: await heading(), x: await page.locator('[data-value=x]').innerText() }
+    const frames = fake.allFrames().length
+
+    // a. it opens paused at the start, with its own topics and nothing of the bridge
+    await chooseMcap(page, 'walk.mcap', file)
+    check(await p.is('Paused'), 'playback: a recording opens paused')
+    await sleep(400)
+    check((await p.at()) === 0, `playback: it stays at the start until Play is pressed (${await p.at()})`)
+    check((await listed()) === 3 && (await page.locator('[data-value]').count()) === 0 && (await series()).length === 0, `playback: the list holds the file's topics, and no value or plot of the bridge is left (${await listed()} topics, ${await series()})`)
+    check((await page.locator('#topic-entry').count()) === 0, 'playback: a file has no box to ask a bridge for a topic')
+    check((await p.speed.locator('option').allInnerTexts()).join() === '0.25×,0.5×,1×,2×,4×,8×', 'playback: the six speeds are offered')
+
+    // b. shown and plotted from the file
+    await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
+    await page.locator('[data-value=x]').waitFor({ timeout: 5000 })
+    check((await heading()) === `Inspector ${PLAY.fast}`, `playback: the inspector shows the file's topic (${await heading()})`)
+    await page.getByRole('button', { name: 'Plot x', exact: true }).click()
+    await p.btn('Play').click()
+    check(await p.until(async () => (await p.at()) > 1.5), 'playback: Play moves the position')
+    const says = await p.doing() // a computer that is busy with other work may truly play slower, and the row then says so
+    check(/^Playing at 1×(, slower than asked)?$/.test(says), `playback: the row says it plays (${says})`)
+    await p.btn('Pause').click()
+    await sleep(300)
+    const held = await p.at()
+    const shown = await p.plot(PLAY.fast)
+    await sleep(700)
+    check((await p.at()) === held, `playback: Pause holds the position (${held}, then ${await p.at()})`)
+    check(Math.abs(shown.latest - held) < 0.05 && Math.abs((await p.value()) - held) < 0.05, `playback: the plot and the inspector end at the position (${held}: ${shown.latest}, ${await p.value()})`)
+
+    // c. jumping: forward, then back
+    const ahead = await p.drag(15)
+    await p.until(async () => Math.abs((await p.plot(PLAY.fast)).latest - ahead) < 0.05)
+    const far = await p.plot(PLAY.fast)
+    check(Math.abs(ahead - 15) < 0.3 && Math.abs(far.latest - ahead) < 0.05 && Math.abs(far.min - (ahead - 10)) < 0.1, `playback: after a jump forward the plot holds the 10 s before the position (${ahead}: ${far.min} to ${far.latest})`)
+    const back = await p.drag(6)
+    await p.until(async () => Math.abs((await p.plot(PLAY.fast)).latest - back) < 0.05)
+    const near = await p.plot(PLAY.fast)
+    check(Math.abs(back - 6) < 0.3 && Math.abs(near.latest - back) < 0.05 && near.min < 0.05 && Math.abs((await p.value()) - back) < 0.05, `playback: after a jump back the plot ends at the position, with nothing later (${back}: ${near.min} to ${near.latest}, inspector ${await p.value()})`)
+    check((await p.doing()) === 'Paused', 'playback: a jump while paused stays paused')
+
+    // d. a longer window is filled from the file, not only from here on
+    await p.drag(18)
+    await windowSel.selectOption('5')
+    await p.until(async () => (await p.plot(PLAY.fast)).min > 12)
+    const short = await p.plot(PLAY.fast)
+    await windowSel.selectOption('30')
+    await p.until(async () => (await p.plot(PLAY.fast)).min < 0.1)
+    const long = await p.plot(PLAY.fast)
+    check(short.min > 12 && long.min < 0.1, `playback: a longer window reads the earlier part of the file (from ${short.min}, then from ${long.min})`)
+
+    // d2. a screen reader or voice control sets the slider with no key and no pointer; a drag the browser takes over (scrolling by touch) moves nothing
+    const setTo = (second, events) =>
+      p.slider.evaluate((el, [v, names]) => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, String(v))
+        for (const n of names) el.dispatchEvent(n === 'pointercancel' ? new PointerEvent(n, { bubbles: true }) : new Event(n, { bubbles: true }))
+      }, [second, events])
+    await setTo(6, ['input', 'change'])
+    check(await p.until(async () => Math.abs((await p.at()) - 6) < 0.001 && !/Seeking/.test(await p.doing()), 3000), `playback: the slider set without a key or a pointer moves the recording (${await p.at()})`)
+    await setTo(9, ['input', 'pointercancel', 'change'])
+    await sleep(300)
+    const shownAt = Number(await p.slider.inputValue())
+    check(Math.abs((await p.at()) - 6) < 0.001 && Math.abs(shownAt - 6) < 0.001, `playback: a cancelled drag leaves the recording and the slider where they were (${await p.at()}, slider ${shownAt})`)
+
+    // e. 8 times as fast, to the end, and again
+    await p.drag(2)
+    await p.speed.selectOption('8')
+    const from = await p.at()
+    const t0 = Date.now()
+    await p.btn('Play').click()
+    await p.until(async () => (await p.at()) > 10)
+    const rate = ((await p.at()) - from) / ((Date.now() - t0) / 1000)
+    check(rate > 4 && rate < 9, `playback: 8× is about 8 s of the recording per second (${rate.toFixed(1)})`)
+    check(await p.is('Ended'), 'playback: it ends at the end')
+    check(Math.abs((await p.at()) - PLAY.seconds) < 0.001, `playback: the position is the end (${await p.at()})`)
+    await p.speed.selectOption('1')
+    await p.btn('Play again').click()
+    check(await p.until(async () => (await p.at()) < 3 && /^Playing/.test(await p.doing())), `playback: Play again starts from the beginning (${await p.at()})`)
+    await p.btn('Pause').click()
+
+    // f. a layout made for the bridge says which of its topics the file does not have
+    const pick = page.locator('label', { hasText: /^Layout(?! name)/ }).locator('select')
+    await pick.selectOption('Bridge')
+    await page.getByRole('button', { name: 'Apply', exact: true }).click()
+    check(await page.getByText(`Not in this recording: ${STATE_TOPIC}.`).first().waitFor({ timeout: 5000 }).then(() => true, () => false), 'playback: a layout names the topic that the recording does not have')
+
+    // g. closed: the bridge's page is as it was, and the bridge was asked for nothing
+    const first = await closeAndRead(page, '[data-value=x]')
+    check(first === before.x, `playback: the first frame after closing shows the bridge's value, never the recording's (${first}, wanted ${before.x})`)
+    await page.locator('[data-value=x]').waitFor({ timeout: 5000 })
+    const after = { series: await series(), heading: await heading(), x: await page.locator('[data-value=x]').innerText() }
+    check(JSON.stringify(after) === JSON.stringify(before), `playback: closing brings back the bridge's panels as they were (${JSON.stringify(before)}, then ${JSON.stringify(after)})`)
+    check((await windowSel.inputValue()) === '30' && (await p.row.count()) === 0, 'playback: the plot\'s window is the bridge\'s again, and the controls are gone')
+    const sent = fake.allFrames().slice(frames).filter((f) => f.type)
+    check(sent.length === 0, `playback: a recording sends nothing to the bridge (${sent.map((f) => f.type)})`)
+    await rig.publish(5)
+    check(await p.until(async () => (await p.value()) === rig.count - 1), `playback: the bridge's values go on after it (${await p.value()})`)
+    check(page.errors.length === 0, `playback: no page errors (${page.errors[0] ?? ''})`)
+  } finally {
+    await page.close()
+  }
+}
+
+/** A recording without an index (read while it plays), and files dropped on the page (check-layout, section 17). */
+export async function topicsPlaybackReadingCases({ browser, url, check }) {
+  const page = await openStart(browser, url, 1366, 900)
+  const p = playerOf(page)
+  try {
+    // the first 13 blocks of 1 MB take 700 ms each, as from a slow disk, so the reading lasts long enough to look at
+    await page.route(/\/assets\/topicWorker-[^/]*\.js$/, async (route) => {
+      const r = await route.fetch()
+      const slow = 'let __n = 0; const __read = Blob.prototype.arrayBuffer; Blob.prototype.arrayBuffer = async function () { if (this.size === 1048576 && __n++ < 13) await new Promise((r) => setTimeout(r, 700)); return __read.call(this) };\n'
+      await route.fulfill({ response: r, body: slow + (await r.text()) })
+    })
+    await page.locator('input[type=file][accept=".mcap"]').setInputFiles({ name: 'no-index.mcap', mimeType: 'application/octet-stream', buffer: await playable({ summary: false, padMb: 12 }) })
+    await p.row.waitFor({ timeout: 15000 })
+    check(await p.slider.isDisabled(), 'reading: the slider is off while the file is read')
+    check(/Reading the file, \d+ %\. Jumping is available when that is done\./.test(await p.row.innerText()), 'reading: the row says why')
+    check(/no-index\.mcap: reading the file; \d+ topics so far\./.test(await page.locator('#topics').innerText()), 'reading: the status line says so too')
+    await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
+    await p.btn('Play').click()
+    await page.locator('[data-value=x]').waitFor({ timeout: 8000 })
+    await page.getByRole('button', { name: 'Plot x', exact: true }).click()
+    const early = await p.until(async () => ((await p.plot(PLAY.fast))?.points ?? 0) > 20)
+    const [pos, off, got] = [await p.at(), await p.slider.isDisabled(), await p.plot(PLAY.fast)]
+    check(early && off && pos > 0.2, `reading: it plays while the file is still read (at ${pos} s, slider off ${off})`)
+    check(got.min < 0.1, `reading: a field plotted meanwhile shows what came before it too (from ${got.min})`)
+    check(await p.until(async () => !(await p.slider.isDisabled()), 20000), 'reading: the slider comes on when the reading is done')
+    check(/no-index\.mcap: 4 topics, 5\d\d\d messages over 20\.0 s/.test(await page.locator('#topics').innerText()), 'reading: the status line then has the totals')
+    const to = await p.drag(16)
+    await p.until(async () => Math.abs((await p.plot(PLAY.fast)).latest - (await p.at())) < 0.1)
+    check(to > 15.5, `reading: jumping works then (${to})`)
+
+    // files dropped on the page: a recording is opened here, a robot model goes to the import dialog
+    await dropOn(page, '#topics', 'dropped.mcap', await playable())
+    const opened = await page.getByText(/^dropped\.mcap: 3 topics/).waitFor({ timeout: 8000 }).then(() => true, () => false)
+    check(opened && (await page.locator('[role=dialog]').count()) === 0, 'drop: a dropped recording is opened, with no import dialog')
+    check((await p.at()) === 0 && (await p.doing()) === 'Paused', 'drop: it too opens paused')
+    await dropOn(page, '#topics', 'report_bot.xacro', Buffer.from(REPORT_XACRO))
+    check(await page.getByRole('heading', { name: 'Import report' }).waitFor({ timeout: PAGE_READY_MS }).then(() => true, () => false), 'drop: a dropped robot model still goes to the import dialog')
+
+    // a drop that is read slowly, and the workbench is left meanwhile: nothing may be opened for a page that is gone
+    const readers = () => page.workers().filter((w) => /topicWorker/.test(w.url())).length
+    await page.reload()
+    const switchView = () => page.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
+    await switchView()
+    await page.waitForSelector('#topics', { timeout: PAGE_READY_MS })
+    const slowDrop = async (leave) => {
+      const bytes = (await playable()).toString('base64')
+      await page.evaluate((b64) => {
+        const file = new File([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], 'late.mcap')
+        const entry = { isFile: true, isDirectory: false, name: file.name, fullPath: `/${file.name}`, file: (ok) => setTimeout(() => ((window.__late = true), ok(file)), 1500) }
+        const ev = new Event('drop', { bubbles: true, cancelable: true })
+        Object.defineProperty(ev, 'dataTransfer', { value: { types: ['Files'], files: [file], items: [{ kind: 'file', webkitGetAsEntry: () => entry, getAsFile: () => file }] } })
+        window.__late = false
+        document.querySelector('#topics').dispatchEvent(ev)
+      }, bytes)
+      if (leave) await leave()
+      await page.waitForFunction(() => window.__late, undefined, { timeout: 8000 })
+      await sleep(700)
+      return readers()
+    }
+    const stayed = await slowDrop()
+    check(stayed > 0 && (await p.row.count()) === 1, `drop: a file that is read slowly is opened when it is there (${stayed} workers)`)
+    const left = await slowDrop(async () => {
+      await switchView()
+      await page.locator('#topics').waitFor({ state: 'detached', timeout: 5000 })
+    })
+    check(left === 0, `drop: when the workbench is left before the file is there, nothing is opened (${left} workers)`)
+    check(page.errors.length === 0, `reading and drop: no page errors (${page.errors[0] ?? ''})`)
+  } finally {
+    await page.close()
+  }
+}
+
+/** A topic of a recording that moves the 3D model: the pose belongs to the position, and ends with the recording (check-layout, section 18). */
+export async function topicsPlaybackPoseCases({ browser, url, check }) {
+  const file = await playable()
+  const FROM = `From topic ${JOINT_TOPIC}`
+  const LAST = `Last values from topic ${JOINT_TOPIC}`
+  const rig = await openMapping(browser, url, 1440, 900, 'dark')
+  const { page } = rig
+  const m = partsOf(page)
+  const p = playerOf(page)
+  const knee = async () => (await m.row('left_knee_joint')).join(' ')
+  /** The angle the table must show at this position: the newest message at or before it (one every 20 ms, none in the gap). */
+  const angleAt = (s) => {
+    const t = s > PLAY.gapFrom && s < PLAY.gapTo ? PLAY.gapFrom : Math.floor(s * 50 + 1e-6) / 50
+    return t * PLAY.bend
+  }
+  const standsAt = (s) => p.until(async () => Math.abs(Number.parseFloat(((await knee()).match(/(-?\d+\.\d+)\s*rad/) ?? [])[1]) - angleAt(s)) < 0.0051)
+  try {
+    await m.btn('Use this mapping').click()
+    check(await m.loaded(), 'pose from a recording: the 3D view loads')
+    await rig.send()
+    const bridge = await settled(m.view)
+
+    // a. the mapping saved for the bridge's topic is used for the same topic of a file
+    await chooseMcap(page, 'walk.mcap', file)
+    await p.is('Paused')
+    check((await rig.topic.inputValue()) === '', 'pose from a recording: no topic is chosen by itself')
+    await rig.topic.selectOption(JOINT_TOPIC)
+    check(await m.sees('All 29 joints move with the topic.'), 'pose from a recording: the 29 joints are matched')
+    check(await m.says(FROM), `pose from a recording: the mapping saved for the bridge's topic is in use (${await m.badge()})`)
+
+    // b. paused is not silent: only the file's own time counts
+    await m.loaded()
+    await sleep(3000)
+    check(await m.says(FROM), `pose from a recording: a paused recording is not silent after 3 s (${await m.badge()})`)
+
+    // c. the model stands at the pose of the position, whatever came before
+    const at8 = await p.drag(8)
+    check(await standsAt(at8), `pose from a recording: at ${at8} s the knee is at ${angleAt(at8).toFixed(3)} rad (${await knee()})`)
+    const pose8 = await settled(m.view)
+    const at2 = await p.drag(2)
+    check(await standsAt(at2), `pose from a recording: back at ${at2} s it is at ${angleAt(at2).toFixed(3)} rad (${await knee()})`)
+    const pose2 = await settled(m.view)
+    const again = await p.drag(8)
+    await standsAt(again)
+    const same = await settled(m.view)
+    check(!pose2.equals(pose8) && again === at8 && same.equals(pose8), `pose from a recording: the 3D model differs at 2 s and stands the same each time at ${at8} s`)
+
+    // d. 3 s without a message in the file: the last values, said so
+    const inGap = await p.drag(12.6)
+    check((await m.says(LAST)) && /Last value/.test(await knee()), `pose from a recording: in the gap, at ${inGap} s, the view says these are the last values (${await m.badge()})`)
+    await p.drag(14)
+    check(await m.says(FROM), `pose from a recording: after the gap the topic moves it again (${await m.badge()})`)
+
+    // e. closed: the pose of the recording is gone, and the bridge's is back
+    const first = await closeAndRead(page, '#topics tbody tr', 'left_knee_joint')
+    check(/\b0\.0+\s*rad/.test(first), `pose from a recording: the first frame after closing shows no angle of the recording (${first})`)
+    check(await p.until(async () => /\b0\.0+\s*rad/.test(await knee())), `pose from a recording: closing brings back the bridge's values (${await knee()})`)
+    await rig.send()
+    check(await m.says(FROM), 'pose from a recording: the bridge\'s topic moves the model again')
+    check((await settled(m.view)).equals(bridge), 'pose from a recording: the 3D model stands as before the recording')
+    check(page.errors.length === 0, `pose from a recording: no page errors (${page.errors[0] ?? ''})`)
+  } finally {
+    await page.close()
+  }
+}
+
+/** The pose of a recording ends with it: with no bridge at all, and beside the G1 view (check-layout, section 18.2). */
+export async function topicsPlaybackPoseEndCases({ browser, url, check }) {
+  const file = await playable()
+  const FROM = `From topic ${JOINT_TOPIC}`
+
+  // f. with no bridge at all, closing the recording leaves no pose behind
+  const alone = await openRecording(browser, url, 1366, 900, file)
+  try {
+    const q = partsOf(alone)
+    await alone.getByRole('combobox', { name: 'Joint topic' }).selectOption(JOINT_TOPIC)
+    await q.btn('Use this mapping').click()
+    check((await q.loaded()) && (await q.says(FROM)), 'pose from a recording: it works without a bridge')
+    await alone.getByRole('button', { name: 'Close the recording' }).click()
+    await alone.waitForTimeout(300)
+    check((await q.box.count()) === 0 && (await alone.locator('#topics canvas').count()) === 0, 'pose from a recording: with no bridge, closing removes the 3D view')
+    check(alone.errors.length === 0, `pose from a recording, no bridge: no page errors (${alone.errors[0] ?? ''})`)
+  } finally {
+    await alone.close()
+  }
+
+  // g. the G1 view beside it (here with the sample) never keeps the pose: not after the recording is closed, and not when the page is left with it open
+  const demo = await newPage(browser, 1440, 900)
+  try {
+    const q = partsOf(demo)
+    const g1 = demo.locator('section[aria-label$="digital twin"]')
+    await demo.goto(url)
+    for (const [how, closes] of [['closed', true], ['left open', false]]) {
+      await demo.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
+      await chooseMcap(demo, 'walk.mcap', file)
+      await playerOf(demo).is('Paused')
+      await demo.getByRole('combobox', { name: 'Joint topic' }).selectOption(JOINT_TOPIC)
+      if (closes) await q.btn('Use this mapping').click()
+      check((await q.loaded()) && (await q.says(FROM)), `pose from a recording, ${how}: it moves the model in the workbench`)
+      if (closes) await demo.getByRole('button', { name: 'Close the recording' }).click()
+      await demo.getByRole('button', { name: 'G1 monitor', exact: true }).click()
+      await g1.locator('canvas').waitFor({ timeout: PAGE_READY_MS })
+      await g1.getByText('Loading robot model…').waitFor({ state: 'detached', timeout: PAGE_READY_MS })
+      const text = await g1.innerText()
+      check(!/topic/i.test(text), `pose from a recording, ${how}: the G1 view does not show it (${text.match(/.*topic.*/i)?.[0] ?? ''})`)
+    }
+    check(demo.errors.length === 0, `pose from a recording, beside the G1 view: no page errors (${demo.errors[0] ?? ''})`)
+  } finally {
+    await demo.close()
+  }
+}
+
+/** The playback row at four widths and with large text: nothing runs off the side, and every control is inside the row (check-layout, section 19). */
+export async function topicsPlaybackSizeCases({ browser, url, check }) {
+  const file = await playable()
+  const cases = [[320, 700, 100], [768, 900, 100], [1366, 768, 100], [1600, 900, 100], [320, 700, 130], [1366, 768, 130]]
+  await Promise.all(cases.map(async ([w, h, textScale]) => {
+    const at = `playback row, ${w}x${h}, text ${textScale} %`
+    const page = await openStart(browser, url, w, h)
+    try {
+      if (textScale !== 100) {
+        await page.addInitScript((n) => localStorage.setItem('roco.ui.v1', JSON.stringify({ ...JSON.parse(localStorage.getItem('roco.ui.v1') ?? '{}'), textScale: n })), textScale)
+        await page.reload()
+      }
+      await page.locator('input[type=file][accept=".mcap"]').setInputFiles({ name: 'check.mcap', mimeType: 'application/octet-stream', buffer: file })
+      const p = playerOf(page)
+      await p.row.waitFor({ timeout: PAGE_READY_MS })
+      await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
+      await page.getByRole('button', { name: 'Plot x', exact: true }).click()
+      await p.speed.selectOption('0.25') // the longest words of the row: "Playing at 0.25×"
+      await p.drag(12)
+      await p.btn('Play').click()
+      await sleep(400)
+      const s = await sideways(page, '#topics')
+      check(!s.page && !s.main && !s.first, `${at}: nothing runs off the side (${s.first})`)
+      const out = await p.row.evaluate((row) => {
+        const r = row.getBoundingClientRect()
+        const parts = [...row.querySelectorAll('button, select, input, span')].filter((e) => {
+          const b = e.getBoundingClientRect()
+          return b.left < r.left - 0.5 || b.right > r.right + 0.5 || b.top < r.top - 0.5 || b.bottom > r.bottom + 0.5
+        })
+        return { inside: r.left >= 0 && r.right <= innerWidth + 0.5, parts: parts.map((e) => e.tagName), slider: row.querySelector('input').getBoundingClientRect().width }
+      })
+      check(out.inside && out.parts.length === 0, `${at}: every control is inside the row (${JSON.stringify(out)})`)
+      check(out.slider >= 96, `${at}: the slider is at least 96 px wide (${out.slider})`)
+      if (w >= 768) {
+        await page.locator('#topics').evaluate((m) => m.scrollTo(0, 600))
+        await sleep(150)
+        const top = await page.evaluate(() => [document.querySelector('section[data-position]').getBoundingClientRect().top, document.querySelector('#topics').getBoundingClientRect().top])
+        check(top[0] >= top[1] - 1 && top[0] < top[1] + 20, `${at}: the row stays in view while the page scrolls (${top})`)
+      }
+      check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
+    } finally {
+      await page.close()
+    }
+  }))
+}
+
 /**
  * check-a11y, section 7: axe on the start screen, the live list, the recording's list, the inspector, the layout menu and the joint mapping in all three themes at 320, 768 and 1600 px;
  * the keyboard walk on each (every stop named, on screen, uncovered and marked); and the topic-name box as a combobox.
@@ -1271,6 +1730,17 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       await box.locator('summary').click()
       return rig.page
     },
+    // a recording playing slowly, one of its fields plotted
+    playing: async (w, h, theme) => {
+      const page = await openRecording(browser, url, w, h, await playable(), theme)
+      await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
+      await page.getByRole('button', { name: 'Plot x', exact: true }).click()
+      const p = playerOf(page)
+      await p.speed.selectOption('0.25')
+      await p.btn('Play').click()
+      await p.until(async () => (await p.at()) > 0.1)
+      return page
+    },
   }
   let runs = 0
   for (const theme of ['dark', 'light', 'contrast']) {
@@ -1293,7 +1763,7 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       }
     }
   }
-  check(runs === 54, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu and the joint mapping`)
+  check(runs === 63, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu, the joint mapping and a playing recording`)
 
   // the keyboard: Tab from the top of the surface; each stop has a name, is on screen, is not covered and shows a focus mark
   for (const [kind, make] of Object.entries(KINDS)) {
@@ -1326,11 +1796,56 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
         for (const name of ['Stop', 'Export mapping', 'Import mapping', 'Forget the saved mapping']) check(stops.some((s) => s.what.includes(name)), `keyboard, mapping: ${name} is reached`)
         check(stops.filter((s) => s.what.startsWith('select')).length >= 4 && stops.some((s) => /Reversed/.test(s.what)) && stops.some((s) => /Offset/.test(s.what)) && stops.some((s) => s.what.startsWith('summary')), 'keyboard, mapping: the topic, the joint, its topic joint, sign, unit, offset and the table are reached')
       }
+      if (kind === 'playing') {
+        for (const name of ['Pause', 'Recording position']) check(stops.some((s) => s.what.includes(name)), `keyboard, playing: ${name} is reached`)
+      }
       if (kind === 'live') {
         check(stops.some((s) => s.what.includes('#topic-entry')), 'keyboard, live: the topic-name box is reached')
         check(stops.some((s) => s.what.includes('#field-search')), 'keyboard, live: the field search is reached')
         check(stops.some((s) => s.what.includes('#topic-filter')), 'keyboard, live: the topic filter is reached')
       }
+    } finally {
+      await page.close()
+    }
+  }
+
+  // a recording by keyboard alone, with and without reduced motion: it does not start by itself; Play, speed, the slider by arrows (set on
+  // release); and while only the clock moves, no live region changes, so a screen reader is not talked over
+  for (const reduced of [false, true]) {
+    const at = `playing by keyboard${reduced ? ', reduced motion' : ''}`
+    const page = await openStart(browser, url, 1366, 768)
+    try {
+      if (reduced) await page.emulateMedia({ reducedMotion: 'reduce' })
+      await page.locator('input[type=file][accept=".mcap"]').setInputFiles({ name: 'check.mcap', mimeType: 'application/octet-stream', buffer: await playable() })
+      const p = playerOf(page)
+      await p.row.waitFor({ timeout: PAGE_READY_MS })
+      await sleep(1000)
+      check((await p.at()) === 0 && (await p.doing()) === 'Paused', `${at}: opening does not start it (${await p.at()}, ${await p.doing()})`)
+      await p.slider.focus()
+      check(/^0\.0 of 20\.0 seconds$/.test(await p.slider.getAttribute('aria-valuetext')), `${at}: the slider says its value in words (${await p.slider.getAttribute('aria-valuetext')})`)
+      await page.keyboard.down('PageUp')
+      await page.keyboard.down('ArrowRight')
+      const during = [await p.at(), await p.slider.getAttribute('aria-valuetext')]
+      await page.keyboard.up('ArrowRight')
+      await page.keyboard.up('PageUp')
+      check(during[0] === 0 && during[1] === '1.1 of 20.0 seconds', `${at}: held keys move the thumb, not yet the recording (${during})`)
+      check(await p.until(async () => Math.abs((await p.at()) - 1.1) < 0.001), `${at}: letting go sets the position (${await p.at()})`)
+      await p.btn('Play').focus()
+      await page.keyboard.press('Enter')
+      check(await p.until(async () => /^Playing/.test(await p.doing()) && (await p.at()) > 1.3), `${at}: Enter on Play starts it`)
+      const said = await page.evaluate(async () => {
+        const n = []
+        const mo = new MutationObserver((ms) => n.push(...ms.map((m) => (m.target.nodeType === 3 ? m.target.data : m.target.textContent))))
+        for (const el of document.querySelectorAll('#topics [role=status], #topics [aria-live]')) mo.observe(el, { childList: true, characterData: true, subtree: true })
+        await new Promise((r) => setTimeout(r, 1500))
+        mo.disconnect()
+        return n
+      })
+      check(said.length === 0, `${at}: no live region changes while only the clock moves (${said.slice(0, 3).join(' | ')})`)
+      await page.keyboard.press('Space')
+      check(await p.is('Paused'), `${at}: Space on the same button pauses it`)
+      check((await page.evaluate(() => document.activeElement?.textContent)) === 'Play', `${at}: the focus stays on the button`)
+      check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
     } finally {
       await page.close()
     }
