@@ -99,6 +99,10 @@ for (const f of readdirSync(join(root, 'public'))) {
   if (f === 'models') continue
   check(f === 'demo' ? used.includes('demo/g1-sample.rocodemo.gz') : used.includes(f), `public/${f} is used by index.html or the page`)
 }
+// the workbench's sample (scripts/make_sample_mcap.mjs) goes into every wheel and every hosted page, so it stays small
+const sampleKb = statSync(join(root, 'public/demo/workbench-sample.mcap')).size / 1000
+check(used.includes('demo/workbench-sample.mcap'), 'public/demo/workbench-sample.mcap is used by the page')
+check(sampleKb < 100, `public/demo/workbench-sample.mcap is under 100 kB (${sampleKb.toFixed(1)} kB)`)
 if (existsSync(join(root, 'src/assets'))) {
   for (const f of readdirSync(join(root, 'src/assets'))) check(used.includes(`assets/${f}`), `src/assets/${f} is imported`)
 }

@@ -14,6 +14,8 @@ them. [docs/workbench.md](docs/workbench.md) describes it. It is ready for a bri
 - The topic workbench, from the start screen, the **Topics** button or the command palette. The G1 monitor stays the default.
 - `.mcap` recordings up to 2 GB, read in the browser tab with nothing uploaded: play at 0.25 to 8×, jump, and look back. Files
   with no index, a cut-off end or damage show what could be read, with a warning.
+- **Try a sample recording** in the workbench: 20 s of computed G1 joint angles, not from a robot. All 29 joints are linked to
+  the 3D model, and 9 of them move.
 - A topic list with filters, and an inspector that shows the newest message as a tree, with **Copy** and
   **Copy ros2 topic echo**.
 - Plots of up to 64 numeric fields over 5 to 60 s, raw, as a rate of change or as a moving average, with a field search and

@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, useSyncExternalStore, type DragEvent } from 'react'
-import { ArrowLeft, Layers, X } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import { ArrowLeft, Layers, Play, X } from 'lucide-react'
 import { TopicStore, type WorkerLike } from '../../topics/topicStore'
 import { bridgeSocketAllowed } from '../../topics/bridgeV2'
 import type { FieldEntry } from '../../topics/fieldIndex'
@@ -57,6 +57,9 @@ interface View {
 const NEW_VIEW: View = { picked: null, windowS: 10, opts: {}, note: '' }
 /** Names listed when a layout asks for topics that the recording does not have; more are counted. */
 const MISSING_NAMED = 5
+
+/** A small computed recording (scripts/make_sample_mcap.mjs). It is fetched only when its button is pressed. */
+const SAMPLE_URL = `${import.meta.env.BASE_URL}demo/workbench-sample.mcap`
 
 const isMcap = (f: File) => /\.mcap$/i.test(f.name)
 const noSubscription = () => () => {}
@@ -146,10 +149,31 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
     return left.join(' ')
   }
 
+  // each file opened and each press of the sample button counts one: a sample that arrives after that is not opened over the newer choice
+  const asked = useRef(0)
+  const [sampleNote, setSampleNote] = useState('')
+  const openFile = (file: File) => {
+    asked.current++
+    setSampleNote('')
+    rec.open(file)
+  }
+  const trySample = async () => {
+    const mine = ++asked.current
+    setSampleNote('Loading the sample recording…')
+    try {
+      const res = await fetch(SAMPLE_URL)
+      if (!res.ok) throw new Error(String(res.status))
+      const file = new File([await res.blob()], 'workbench-sample.mcap')
+      if (asked.current === mine) openFile(file)
+    } catch {
+      if (asked.current === mine) setSampleNote('The sample recording could not be loaded. Check the connection and try again.')
+    }
+  }
+
   /** Files dropped on this page, or on its 3D view: a recording is opened here, a robot model goes to the import dialog. */
   const takeFiles = (files: File[]) => {
     const mcap = files.find(isMcap)
-    if (mcap) rec.open(mcap)
+    if (mcap) openFile(mcap)
     else if (files.length) onFilesDropped(files)
   }
   const hasFiles = (e: DragEvent) => e.dataTransfer.types.includes('Files')
@@ -209,7 +233,13 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
           {rec.state.phase === 'opening' && <progress aria-label="Reading the recording" value={rec.state.fraction} max={1} className="w-full max-w-sm h-2" />}
           {recording?.warning && <p role="status" className="text-sm text-warn-ink">{recording.warning}</p>}
           <div className="flex flex-wrap items-center gap-2">
-            <McapOpen onFile={rec.open} label={recording ? 'Open another recording' : 'Open a recording'} />
+            <McapOpen onFile={openFile} label={recording ? 'Open another recording' : 'Open a recording'} />
+            {!recording && (
+              <button type="button" onClick={() => void trySample()} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
+                <Play className="w-4 h-4" aria-hidden="true" />
+                Try a sample recording
+              </button>
+            )}
             {recording && (
               <button type="button" onClick={rec.close} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
                 <X className="w-4 h-4" aria-hidden="true" />
@@ -217,6 +247,12 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
               </button>
             )}
           </div>
+          {!recording && (
+            <p className="text-xs text-ink-muted">
+              The sample to try is computed, not from a robot: 20 s of joint angles for the G1. All 29 joints can be linked to the 3D model; 9 of them move, 2 are held at a fixed angle and 18 stay at 0.
+            </p>
+          )}
+          {sampleNote && <p role="status" className="text-sm text-warn-ink">{sampleNote}</p>}
           {snap.notes.length > 0 && (
             <ul aria-label={live ? 'Notes from the bridge' : 'Notes from the recording'} className="text-xs text-ink-muted list-disc pl-5">
               {snap.notes.map((n, i) => (

@@ -1601,6 +1601,87 @@ export async function topicsPlaybackPoseCases({ browser, url, check }) {
   }
 }
 
+/** The joints of the workbench's sample that move, and those held at a fixed angle (radians). The other 18 of the 29 stay at 0. */
+const SAMPLE_MOVES = ['left_hip_pitch', 'left_knee', 'left_ankle_pitch', 'right_hip_pitch', 'right_knee', 'right_ankle_pitch', 'waist_yaw', 'right_shoulder_roll', 'right_elbow']
+const SAMPLE_HELD = { left_shoulder_roll: 0.2, left_elbow: 0.6 }
+
+/** "Try a sample recording": fetched on the press only, all 29 joints linked, 9 of them move; and what the page says when it cannot be had. */
+async function sampleCases({ browser, url, check }) {
+  const FILE = '**/demo/workbench-sample.mcap'
+  const NAME = 'Try a sample recording'
+  const page = await openStart(browser, url, 1366, 900)
+  try {
+    const m = partsOf(page)
+    const p = playerOf(page)
+    const button = page.getByRole('button', { name: NAME, exact: true })
+    const says = (text) => page.locator('#topics [role=status]').filter({ hasText: text }).first().waitFor({ timeout: 8000 }).then(() => true, () => false)
+    let asked = 0
+    page.on('request', (r) => { if (r.url().endsWith('/demo/workbench-sample.mcap')) asked++ })
+    await page.getByRole('button', { name: 'Topic workbench', exact: true }).click()
+    await button.waitFor({ timeout: PAGE_READY_MS })
+    const words = await page.locator('#topics').innerText()
+    check(/computed, not from a robot/.test(words) && /All 29 joints can be linked/.test(words) && /9 of them move, 2 are held at a fixed angle and 18 stay at 0/.test(words), 'sample recording: the page says that it is computed, and that 9 of the 29 joints move')
+    check(asked === 0, `sample recording: nothing is fetched before the press (${asked})`)
+
+    // a. it cannot be had: the page says so and opens nothing, whether the server answers 404 or not at all
+    for (const [how, answer] of [['404', (r) => r.fulfill({ status: 404, body: 'no' })], ['no answer', (r) => r.abort()]]) {
+      await page.route(FILE, answer)
+      await button.click()
+      check(await says('The sample recording could not be loaded.'), `sample recording, ${how}: the page says that it could not be loaded`)
+      check((await p.row.count()) === 0 && (await button.count()) === 1, `sample recording, ${how}: no recording is opened, and the button is still there`)
+      await page.unroute(FILE)
+    }
+
+    // b. it comes late, after the person opened a file of their own: that file stays
+    let free
+    const gate = new Promise((r) => (free = r))
+    await page.route(FILE, async (r) => { await gate; await r.continue() })
+    await button.click()
+    check(await says('Loading the sample recording'), 'sample recording: the page says that it is loading')
+    await chooseMcap(page, 'mine.mcap', await playable())
+    await p.is('Paused')
+    const came = page.waitForResponse(FILE, { timeout: 8000 })
+    free()
+    await (await came).finished()
+    await sleep(500)
+    check(await says('mine.mcap: '), 'sample recording: one that arrives late does not replace the file opened meanwhile')
+    await page.unroute(FILE)
+    await page.getByRole('button', { name: 'Close the recording' }).click()
+
+    // c. it opens, and all 29 joints are linked
+    await button.click()
+    check((await p.is('Paused')) && (await says('workbench-sample.mcap: 2 topics, 1002 messages over 20.0 s')), 'sample recording: the button opens it, paused')
+    check((await button.count()) === 0, 'sample recording: the button is gone while a recording is open')
+    await page.getByRole('combobox', { name: 'Joint topic' }).selectOption(JOINT_TOPIC)
+    check(await m.sees('All 29 joints move with the topic.'), 'sample recording: all 29 joints are linked')
+    await m.btn('Use this mapping').click()
+    check((await m.loaded()) && (await m.says(`From topic ${JOINT_TOPIC}`)), 'sample recording: it moves the 3D model')
+
+    // d. 9 of them move, 2 are held and 18 stay at 0: every joint's angle at five places of the file
+    const angles = () => m.box.locator('tbody tr').evaluateAll((rows) => rows.map((r) => [r.querySelector('th').textContent.replace(/_joint$/, ''), Number.parseFloat(r.cells[4].textContent)]))
+    const seen = new Map()
+    const pictures = []
+    for (const s of [0, 2.5, 6.6, 12.3, 17]) {
+      const at = s ? await p.drag(s) : 0
+      const bend = 0.3 * (1 - Math.cos((2 * Math.PI * at) / 5)) // the knee's curve in make_sample_mcap.mjs; the file has a message every 40 ms
+      const there = await p.until(async () => Math.abs(new Map(await angles()).get('left_knee') - bend) < 0.02)
+      check(there, `sample recording: at ${at} s the knee stands at ${bend.toFixed(2)} rad`)
+      if (s < 3) pictures.push(await settled(m.view))
+      for (const [joint, a] of await angles()) seen.set(joint, [...(seen.get(joint) ?? []), a])
+    }
+    const spans = [...seen].map(([joint, a]) => ({ joint, a, span: Math.max(...a) - Math.min(...a) }))
+    const moving = spans.filter((j) => !(j.span <= 0.001)).map((j) => j.joint) // NaN (no angle shown) counts as wrong here, not as still
+    check(seen.size === 29 && spans.every((j) => j.a.length === 5 && j.a.every(Number.isFinite)), `sample recording: the table shows an angle for each of the 29 joints (${seen.size})`)
+    check([...moving].sort().join() === [...SAMPLE_MOVES].sort().join() && spans.every((j) => !SAMPLE_MOVES.includes(j.joint) || j.span > 0.1), `sample recording: exactly the 9 moving joints move, each by more than 0.1 rad (${moving.join(', ')})`)
+    const wrong = spans.filter((j) => !SAMPLE_MOVES.includes(j.joint) && !j.a.every((a) => Math.abs(a - (SAMPLE_HELD[j.joint] ?? 0)) < 0.001))
+    check(wrong.length === 0, `sample recording: 2 joints are held at their angle and 18 stay at 0 (${wrong.map((j) => `${j.joint} ${j.a}`).join('; ')})`)
+    check(!pictures[0].equals(pictures[1]), 'sample recording: the 3D model stands differently at 0 s and 2.5 s')
+    check(page.errors.length === 0, `sample recording: no page errors (${page.errors[0] ?? ''})`)
+  } finally {
+    await page.close()
+  }
+}
+
 /** The pose of a recording ends with it: with no bridge at all, and beside the G1 view (check-layout, section 18.2). */
 export async function topicsPlaybackPoseEndCases({ browser, url, check }) {
   const file = await playable()
@@ -1620,6 +1701,8 @@ export async function topicsPlaybackPoseEndCases({ browser, url, check }) {
   } finally {
     await alone.close()
   }
+
+  await sampleCases({ browser, url, check })
 
   // g. the G1 view beside it (here with the sample) never keeps the pose: not after the recording is closed, and not when the page is left with it open
   const demo = await newPage(browser, 1440, 900)

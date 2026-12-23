@@ -30,6 +30,10 @@ ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
 Press **Open a recording**, or drop an `.mcap` file on the workbench or its 3D view. It opens paused, with a fresh view. A
 bridge connection goes on in the background and comes back when you close the recording.
 
+No recording at hand? In the workbench, press **Try a sample recording**: 20 s of G1 joint angles that are computed, not from a
+robot. Choose `/joint_states` under [Moving the 3D model](#moving-the-3d-model): all 29 joints are linked, and 9 of them move
+(2 are held at a fixed angle and 18 stay at 0).
+
 **Playing:**
 - Speeds are 0.25, 0.5, 1, 2, 4 and 8×. When the PC cannot keep up, playback slows down and says so; it does not skip messages
   to catch up.
@@ -69,6 +73,9 @@ bridge connection goes on in the background and comes back when you close the re
 Files whose large chunks all cover the same time are much heavier. With four 60 MB chunks at once, memory reached 598 MB.
 When those chunks were zstd-packed, playback ran at about a fifth of real time and a jump took 5.7 s, or up to 41 s with no
 index.
+
+Frame rate on that laptop, in a visible Chrome window drawn by its Intel graphics, with 20 plotted fields and the 3D model:
+59.7 frames a second, and 99 of 100 frames within 16.8 ms (2026-12-23).
 
 ## Topics
 
