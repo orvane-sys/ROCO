@@ -271,6 +271,7 @@ const expect = (what, code, fn) => {
     'zstd, indexed': await T.makeMcap({ compression: 'zstd', zstd }),
     'lz4, indexed': await T.makeMcap({ compression: 'lz4' }),
     'plain, no statistics': await T.makeMcap({ statistics: false }),
+    'plain, no message index': await T.makeMcap({ messageIndex: false }),
     'plain, no summary': await T.makeMcap({ summary: false }),
     'zstd, no summary': await T.makeMcap({ compression: 'zstd', zstd, summary: false }),
     'lz4, no summary': await T.makeMcap({ compression: 'lz4', summary: false }),
@@ -339,7 +340,141 @@ const expect = (what, code, fn) => {
     check(reads[0] > 0 && reads[0] < bytes.length, `${name}: a seek near the end starts reading part-way into the file (offset ${reads[0]} of ${bytes.length})`)
     reads.length = 0
     await collect(f, undefined, 1)
-    check(reads[0] === 0, `${name}: reading from the start begins at the top of the file`)
+    check(reads[0] < 1000, `${name}: reading from the start begins at the first messages of the file (offset ${reads[0]})`)
+  }
+
+  const topLevel = (bytes) => {
+    const out = []
+    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    for (let p = 8; p + 9 <= bytes.length; ) {
+      const len = Number(dv.getBigUint64(p + 1, true))
+      out.push({ opcode: bytes[p], at: p, len })
+      if (bytes[p] === 0x02) break
+      p += 9 + len
+    }
+    return out
+  }
+
+  // --- reading a part: an end time, some channels, and newest first ---------------------------------------------------------
+  const xOf = (m) => new DataView(m.data.buffer, m.data.byteOffset).getFloat64(4, true)
+  const part = async (file, from, options) => {
+    const out = []
+    for await (const m of file.messages(from, options)) out.push(xOf(m))
+    return out
+  }
+  const range = (a, b, keep = () => true) => Array.from({ length: b - a + 1 }, (_, i) => a + i).filter(keep)
+  const eq = (a, b) => a.length === b.length && a.every((v, i) => v === b[i])
+  const at = (i) => T0 + BigInt(i) * STEP
+  for (const [name, bytes] of Object.entries(fixtures)) {
+    const reads = []
+    const spy = { size: bytes.length, read: async (offset, length) => (reads.push({ offset, length }), bytes.slice(offset, offset + length)) }
+    const f = await T.openMcap(spy)
+    const id = (topic) => f.channels.find((c) => c.topic === topic).id
+    check(eq(await part(f, at(100), { toNs: at(200) }), range(100, 200)), `${name}: a read from 100 to 200 gives both ends and nothing outside`)
+    check(eq(await part(f, at(100), { toNs: at(200), back: true }), range(100, 200).reverse()), `${name}: the same read backwards gives the same messages, newest first`)
+    check(eq(await part(f, undefined, { channelIds: [id('/b')] }), range(0, 499, (i) => i % 3 === 1)), `${name}: only the wanted channel is read`)
+    check(eq(await part(f, at(301), { toNs: at(400), channelIds: [id('/a'), id('/c')], back: true }), range(301, 400, (i) => i % 3 !== 1).reverse()), `${name}: two channels, from the middle, backwards`)
+    check((await part(f, at(10) + 1n, { toNs: at(11) - 1n })).length === 0 && (await part(f, at(20), { toNs: at(10) })).length === 0, `${name}: a range between two messages, and a range that ends before it starts, give nothing`)
+    check((await part(f, undefined, { channelIds: [] })).length === 0, `${name}: no channel wanted, nothing read`)
+    let seen = 0
+    check((await part(f, undefined, { stop: () => ++seen > 5 })).length <= 5, `${name}: a read ends when it is told to stop`)
+    reads.length = 0
+    await part(f, at(0), { toNs: at(60) })
+    const furthest = Math.max(...reads.map((r) => r.offset + r.length))
+    check(reads.length > 0 && furthest < bytes.length * 0.6, `${name}: a read that ends early does not touch the rest of the file (up to ${furthest} of ${bytes.length})`)
+  }
+  for (const name of ['zstd, indexed', 'plain, indexed']) {
+    // a topic that stops early: asking for its later messages unpacks no chunk
+    const bytes = await T.makeMcap({ ...(name.startsWith('zstd') ? { compression: 'zstd', zstd } : {}), topicOf: (i) => (i < 60 ? 2 : i % 2) })
+    const chunkAt = new Set(topLevel(bytes).filter((r) => r.opcode === 0x06).map((r) => r.at))
+    const reads = []
+    const f = await T.openMcap({ size: bytes.length, read: async (offset, length) => (reads.push(offset), bytes.slice(offset, offset + length)) })
+    const c = f.channels.find((x) => x.topic === '/c').id
+    reads.length = 0
+    check((await part(f, at(200), { toNs: at(400), channelIds: [c] })).length === 0 && !reads.some((r) => chunkAt.has(r)), `${name}: a topic with no later message costs no chunk`)
+    check(eq(await part(f, at(0), { channelIds: [c] }), range(0, 59)) && reads.some((r) => chunkAt.has(r)), `${name}: its earlier ones do (the count can see a chunk being read)`)
+  }
+
+  // --- messages that are not in time order in the file, and chunks that overlap in time --------------------------------------
+  {
+    const mixed = { at: (i) => i ^ 63, count: 512 }
+    const ties = { at: (i) => i >> 3, count: 512 }
+    for (const [name, o] of Object.entries({ indexed: {}, 'no summary': { summary: false }, 'no chunks': { summary: false, chunks: false } })) {
+      const f = await open(await T.makeMcap({ ...mixed, ...o }))
+      const forward = await part(f)
+      check(eq(forward.map((x) => x ^ 63), range(0, 511)), `out of order, ${name}: the messages come in time order, none missing`)
+      check(eq((await part(f, at(100), { toNs: at(300) })).map((x) => x ^ 63), range(100, 300)), `out of order, ${name}: a part of it too`)
+      check(eq(await part(f, undefined, { back: true }), [...forward].reverse()), `out of order, ${name}: backwards is the exact reverse`)
+      const t = await open(await T.makeMcap({ ...ties, ...o }))
+      check(eq(await part(t, undefined, { back: true }), (await part(t)).reverse()) && eq(await part(t), range(0, 511)), `equal times, ${name}: file order forwards, its exact reverse backwards`)
+      // limit 3000: one chunk (2000 bytes) fits, two that overlap do not
+      if (name === 'no chunks') continue
+      const low = { limits: { overlap: 3000 } }
+      const refused = await open(await T.makeMcap({ ...mixed, ...o }), low)
+      check(refused.channels.length === 3 && refused.messageCount === 512n, `overlapping chunks, ${name}: the file still opens and lists its topics`)
+      await fails(`overlapping chunks, ${name}`, 'overlap', () => part(refused))
+      check((await part(await open(await T.makeMcap(o), low))).length === N, `overlapping chunks, ${name}: chunks one after the other pass the same limit`)
+    }
+    // three topics written at the same moments, each message in a chunk of its own (about 1100 bytes): one topic alone stays under the limit
+    const kB = new Uint8Array(1000)
+    const f = await open(await T.makeMcap({ count: 600, chunkSize: 1, at: (i) => Math.floor(i / 3), pad: () => kB }), { limits: { overlap: 2500 } })
+    await fails('chunks of three topics at once', 'overlap', () => part(f, undefined, { channelIds: f.channels.map((c) => c.id) }))
+    check((await part(f, undefined, { channelIds: [f.channels[0].id] }).catch(() => [])).length === 200, 'chunks of three topics at once: one topic alone can still be read')
+  }
+  for (const name of ['plain, no summary', 'no chunks, no summary']) {
+    const f = await open(fixtures[name], { limits: { timeIndex: 1 } })
+    check(eq(await part(f, at(400), { toNs: at(450), back: true }), range(400, 450).reverse()), `${name}: a part read backwards is right when the time index is capped at one entry`)
+  }
+
+  // --- chunks unpacked lately are kept, so short slices of one chunk do not unpack it again -----------------------------------
+  {
+    let n = 0
+    const h = T.remembering({ ...T.MCAP_LIMITS, chunk: 100 }, { zstd: (b, size) => (n++, new Uint8Array(Number(size)).fill(b[0])) })
+    const pack = (v) => new Uint8Array(10).fill(v)
+    check(h.zstd(pack(1), 30n)[0] === 1 && h.zstd(pack(1), 30n)[0] === 1 && n === 1, 'the same chunk is unpacked once')
+    check(h.zstd(pack(2), 30n)[0] === 2 && n === 2, 'another chunk of the same size is not taken for it')
+    h.zstd(pack(1), 30n)
+    check(n === 2, 'two chunks fit under the limit')
+    h.zstd(pack(3), 30n)
+    h.zstd(pack(1), 30n)
+    check(n === 3, 'the one used last stays when a third comes')
+    h.zstd(pack(2), 30n)
+    check(n === 4, 'the one not used for longest is let go')
+  }
+
+  // --- a file without a summary can be read while it is being scanned ----------------------------------------------------------
+  for (const [name, o] of Object.entries({ chunks: { compression: 'lz4', chunkSize: 100_000 }, 'no chunks': { chunks: false } })) {
+    // bytes that do not compress, so the file is several slices long
+    let seed = 1
+    const pad = () => new Uint8Array(4000).map(() => (seed = (seed * 48271) % 2147483647) & 255)
+    const bytes = await T.makeMcap({ ...o, summary: false, count: 1200, pad })
+    const plainScan = await open(bytes)
+    let during = null
+    let unbounded = null
+    let partial = null
+    const seenAt = []
+    const f = await open(bytes, {
+      yielder: T.makeYielder(0),
+      onProgress: (p) => seenAt.push(p),
+      onPartial: (p, fraction) => {
+        partial ??= { file: p, endNs: p.endNs, fraction, channels: p.channels.length, whole: p.messageCount }
+        unbounded ??= part(p, at(50))
+        during ??= part(p, at(50), { toNs: p.endNs }).then((xs) => ({ xs, progress: seenAt.at(-1) }))
+      },
+    })
+    const got = await during
+    const reached = Number((partial.endNs - T0) / STEP)
+    check(partial.channels === 3 && partial.fraction < 1 && partial.whole < 1200n && !partial.file.indexed, `scan, ${name}: the part read so far is offered with its topics (at ${partial.fraction.toFixed(2)})`)
+    check(got.progress < 1 && reached > 50 && eq(got.xs, range(50, reached)), `scan, ${name}: it is read from message 50 to ${reached} while the scan goes on (at ${got.progress})`)
+    check(eq(await unbounded, range(50, reached)), `scan, ${name}: a read with no end time stops where the scan had come, so it is never missing messages`)
+    check(eq(await part(f, partial.endNs + 1n), range(reached + 1, 1199)), `scan, ${name}: the read goes on from there, nothing missing and nothing twice`)
+    check(f.messageCount === plainScan.messageCount && f.startNs === plainScan.startNs && f.endNs === plainScan.endNs && JSON.stringify(f.channels) === JSON.stringify(plainScan.channels) && eq(await part(f), range(0, 1199)), `scan, ${name}: its result is the same with a read beside it`)
+  }
+  {
+    let offered = 0
+    const pad = new Uint8Array(4000)
+    const f = await open(await T.makeMcap({ count: 1200, pad: () => pad }), { onPartial: () => offered++ })
+    check(f.indexed && offered === 0, 'a file with a summary is never offered in part')
   }
 
   // the scan gives the event loop its turns, and reports progress
@@ -358,17 +493,6 @@ const expect = (what, code, fn) => {
     const c = bytes.slice()
     c[at] = value
     return c
-  }
-  const topLevel = (bytes) => {
-    const out = []
-    const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    for (let p = 8; p + 9 <= bytes.length; ) {
-      const len = Number(dv.getBigUint64(p + 1, true))
-      out.push({ opcode: bytes[p], at: p, len })
-      if (bytes[p] === 0x02) break
-      p += 9 + len
-    }
-    return out
   }
   await fails('a file that is not MCAP', 'magic', () => open(new TextEncoder().encode('this is not an mcap file at all')))
   await fails('an empty file', 'magic', () => open(new Uint8Array(0)))
@@ -512,6 +636,7 @@ const expect = (what, code, fn) => {
     '/z.mcap': await T.makeMcap({ compression: 'zstd', zstd }),
     '/l.mcap': await T.makeMcap({ compression: 'lz4', summary: false }),
     '/p.mcap': await T.makeMcap({ chunks: false, summary: false }),
+    '/big.mcap': await T.makeMcap({ summary: false, chunkSize: 100_000, count: 3000, pad: () => new Uint8Array(4000) }),
     '/bad.mcap': new TextEncoder().encode('not an mcap file, just some text that is long enough'),
   }
   const pageJs = `
@@ -590,6 +715,30 @@ const run = async () => {
     }
     {
       const s = mk()
+      const times = (b) => b.messages.map((m) => Number((m.logNs - ${T0}n) / ${STEP}n))
+      // a file being scanned: a read asked for before the scan ends is answered before it ends, and goes on after it
+      const all = []
+      s.w.addEventListener('message', (e) => all.push(e.data))
+      s.w.postMessage({ type: 'open', file: await fileOf('/big.mcap') })
+      s.w.postMessage({ type: 'read', id: 1, fromNs: ${T0}n + 50n * ${STEP}n, toNs: ${T0}n + 999999n * ${STEP}n, ...BIG })
+      await s.until((m) => m.type === 'opened', 15000)
+      const b1 = await s.until((m) => m.type === 'batch')
+      const step = (ns) => Number((ns - ${T0}n) / ${STEP}n)
+      proto.scan = { order: all.map((m) => m.type).filter((t) => t !== 'progress' && t !== 'scanning'), scanning: all.filter((m) => m.type === 'scanning').map((m) => ({ topics: m.channels.length, fraction: m.fraction })), xs: times(b1), end: b1.end, reached: step(b1.reachedNs + 1n) - 1 }
+      s.w.postMessage({ type: 'read', id: 2, fromNs: b1.reachedNs + 1n, ...BIG })
+      const b2 = await s.until((m) => m.type === 'batch')
+      proto.scan.rest = times(b2)
+      // two reads right after each other: the first is in progress when the second arrives
+      s.w.postMessage({ type: 'read', id: 3, fromNs: 0n, ...BIG })
+      s.w.postMessage({ type: 'read', id: 4, fromNs: ${T0}n + 10n * ${STEP}n, toNs: ${T0}n + 20n * ${STEP}n, back: true, channelIds: [b1.messages[0].channelId], ...BIG })
+      const b4 = await s.until((m) => m.type === 'batch' && m.id === 4)
+      s.w.postMessage({ type: 'read', id: 5, fromNs: ${T0}n + 10n * ${STEP}n, toNs: ${T0}n + 20n * ${STEP}n, maxMessages: 4, maxBytes: 1 << 20 })
+      const b5 = await s.until((m) => m.type === 'batch' && m.id === 5)
+      proto.newest = { ids: all.filter((m) => m.type === 'batch').map((m) => m.id), xs: times(b4), end: b4.end, reached: step(b4.reachedNs), part: times(b5), partEnd: b5.end, partReached: step(b5.reachedNs + 1n) - 1 }
+      s.w.terminate()
+    }
+    {
+      const s = mk()
       s.w.postMessage({ type: 'live-records', records: [null] })
       proto.badAck = (await s.until((m) => m.type === 'live-ack', 1500))?.type ?? null
       proto.badNote = (await s.until((m) => m.type === 'live-failed', 1500))?.message ?? null
@@ -652,6 +801,13 @@ run().catch((e) => { window.__out = { error: String(e) } })
     check(px?.fresh?.count === 500 && px.fresh.first === T0, `a continue-read on a newly opened file starts at its beginning (${px?.fresh?.count})`)
     check(px?.noFile?.id === 4 && px.noFile.code === 'corrupt', `a read with no file open fails with that read's id (${JSON.stringify(px?.noFile)})`)
     check(px?.badOpen?.hasId === false && px.badOpen.code === 'magic', `a failed open carries no id (${JSON.stringify(px?.badOpen)})`)
+    const upTo = (a, b) => Array.from({ length: b - a + 1 }, (_, i) => a + i).join()
+    check(px?.scan?.order.slice(0, 2).join() === 'batch,opened' && px.scan.scanning.length > 0 && px.scan.scanning.every((x) => x.topics === 3 && x.fraction < 1), `a file being scanned is played before the scan ends (${px?.scan?.order.join()}; ${JSON.stringify(px?.scan?.scanning)})`)
+    check(px?.scan?.reached > 50 && px.scan.reached < 2999 && px.scan.end === true && px.scan.xs.join() === upTo(50, px.scan.reached), `that read says how far it came (message ${px?.scan?.reached}) and has every message up to there`)
+    check(px?.scan?.rest.join() === upTo(px?.scan?.reached + 1, 2999), 'the next read goes on from there to the end of the file')
+    check(px?.newest?.ids.join() === '1,2,4,5', `a newer read ends the one in progress, which sends nothing (answers of reads ${px?.newest?.ids.join()})`)
+    check(px?.newest?.xs.join() === '20,17,14,11' && px.newest.end === true && px.newest.reached === 10, `the worker reads one channel of a range backwards and says it is done down to its start (${px?.newest?.xs.join()})`)
+    check(px?.newest?.part.join() === '10,11,12,13' && px.newest.partEnd === false && px.newest.partReached === 12, `a batch that is full says how far it is complete (${px?.newest?.part.join()}, up to ${px?.newest?.partReached})`)
     check(px?.badAck === 'live-ack' && px.badNote !== null && px.badNote.length > 20, `a live batch that cannot be decoded is still acknowledged and reported as a note (${px?.badNote})`)
     check(px?.goodAck === 'live-ack' && px.goodLatest === 1 && px.errs === 0, `the worker keeps decoding after it, and the page sees no worker error (latest ${px?.goodLatest}, errors ${px?.errs})`)
     const bad = out['/bad.mcap']?.opened

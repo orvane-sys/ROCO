@@ -100,6 +100,15 @@ export class LiveDecoder {
     this.forgetJoints()
   }
 
+  /** Forgets every message seen so far: a recording jumped to another time. The topics, what is shown and the compiled decoders stay. */
+  reset(): void {
+    this.newest.clear()
+    this.pts.clear()
+    this.errs.clear()
+    this.decodedCount = 0
+    this.forgetJoints()
+  }
+
   private forgetJoints(): void {
     this.joints.clear()
     this.jointsNs = null

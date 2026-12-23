@@ -18,6 +18,8 @@ export * from '../src/topics/pending.ts'
 export * from '../src/topics/liveDecoder.ts'
 export * from '../src/topics/bridgeV2.ts'
 export * from '../src/topics/topicStore.ts'
+export * from '../src/topics/recordingClock.ts'
+export * from '../src/topics/recordingSource.ts'
 export * from '../src/topics/layouts.ts'
 export * from '../src/topics/mapping.ts'
 export * from '../src/topics/topicPose.ts'
@@ -37,10 +39,17 @@ export interface FixtureOptions {
   summary?: boolean
   /** false leaves out the Statistics record only (chunk indexes stay). */
   statistics?: boolean
+  /** false leaves out the message indexes of the chunks only. */
+  messageIndex?: boolean
   chunkSize?: number
   count?: number
   startNs?: bigint
   stepNs?: bigint
+  /** The step message i is stamped with, and the topic (0 to 2) it is on; by default step i, and topic i % 3. */
+  at?: (i: number) => number
+  topicOf?: (i: number) => number
+  /** Bytes added after each message, to make a file large. */
+  pad?: (i: number) => Uint8Array
 }
 
 export const FIXTURE_SCHEMA = 'float64 x\n'
@@ -65,7 +74,7 @@ export async function makeMcap(o: FixtureOptions = {}): Promise<Uint8Array> {
     useStatistics: o.statistics ?? summary,
     useSummaryOffsets: summary,
     useChunkIndex: summary,
-    useMessageIndex: summary,
+    useMessageIndex: o.messageIndex ?? summary,
     compressChunk:
       compression === ''
         ? undefined
@@ -81,8 +90,11 @@ export async function makeMcap(o: FixtureOptions = {}): Promise<Uint8Array> {
   const t0 = o.startNs ?? 1_700_000_000_000_000_000n
   const step = o.stepNs ?? 10_000_000n
   for (let i = 0; i < (o.count ?? 500); i++) {
-    const t = t0 + BigInt(i) * step
-    await w.addMessage({ channelId: ids[i % 3], sequence: i, logTime: t, publishTime: t, data: encode(FIXTURE_SCHEMA, { x: i }) })
+    const t = t0 + BigInt(o.at?.(i) ?? i) * step
+    const x = encode(FIXTURE_SCHEMA, { x: i })
+    const pad = o.pad?.(i)
+    const data = pad ? new Uint8Array([...x, ...pad]) : x
+    await w.addMessage({ channelId: ids[o.topicOf?.(i) ?? i % 3], sequence: i, logTime: t, publishTime: t, data })
   }
   await w.end()
   const out = new Uint8Array(Number(at))

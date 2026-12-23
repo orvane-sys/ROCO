@@ -349,6 +349,7 @@ check(T.clampHz(0) === 0.1 && T.clampHz(5000) === 1000 && T.clampHz(25) === 25 &
 /** A worker that runs the real LiveDecoder on the spot, answering like the real one: an ack right after the records, then a result. */
 function fakeWorker(delayMs = 0) {
   const dec = new T.LiveDecoder()
+  let epoch = 0
   const w = {
     onmessage: null,
     onerror: null,
@@ -363,13 +364,19 @@ function fakeWorker(delayMs = 0) {
       else if (msg.type === 'live-inspect') dec.setInspect(msg.ids)
       else if (msg.type === 'live-plot') dec.setPlot(msg.channelId, msg.fields)
       else if (msg.type === 'live-joints') dec.setJoints(msg.channelId)
-      else if (msg.type === 'live-records') {
+      else if (msg.type === 'live-reset') {
+        epoch = msg.epoch
+        dec.reset()
+      } else if (msg.type === 'live-flush') {
+        const result = dec.flush()
+        setTimeout(() => !w.terminated && w.onmessage?.({ data: { type: 'live-result', epoch: msg.epoch, result, settled: true } }), delayMs)
+      } else if (msg.type === 'live-records') {
         dec.push(msg.records)
         setTimeout(() => {
           if (w.terminated) return
-          w.onmessage?.({ data: { type: 'live-ack' } })
+          w.onmessage?.({ data: { type: 'live-ack', epoch } })
           const result = dec.flush()
-          if (result) w.onmessage?.({ data: { type: 'live-result', result } })
+          if (result) w.onmessage?.({ data: { type: 'live-result', epoch, result, settled: false } })
         }, delayMs)
       }
     },
@@ -856,6 +863,663 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   fake.error(client(), 'unsupported_protocol')
   check(await until(() => snap().notes.some((n) => /does not speak/.test(n))) && snap().state === 'ready', 'unsupported_protocol after the welcome is a note, not an end')
   store.dispose()
+}
+
+// 6z. a store that reads another source, which can jump in time (a recording). The worker here answers only when told to, one answer at a time.
+{
+  const dec = new T.LiveDecoder()
+  let epoch = 0
+  const out = []
+  const w = {
+    onmessage: null,
+    onerror: null,
+    terminated: false,
+    seen: [],
+    postMessage(m) {
+      w.seen.push(m)
+      if (m.type === 'live-channels') dec.setChannels(m.channels)
+      else if (m.type === 'live-inspect') dec.setInspect(m.ids)
+      else if (m.type === 'live-plot') dec.setPlot(m.channelId, m.fields)
+      else if (m.type === 'live-joints') dec.setJoints(m.channelId)
+      else if (m.type === 'live-reset') {
+        epoch = m.epoch
+        dec.reset()
+      } else if (m.type === 'live-flush') out.push({ type: 'live-result', epoch: m.epoch, result: dec.flush(), settled: true })
+      else if (m.type === 'live-records') {
+        dec.push(m.records)
+        out.push({ type: 'live-ack', epoch: m.epoch }, { type: 'live-result', epoch, result: dec.flush(), settled: false })
+      }
+    },
+    terminate() {
+      w.terminated = true
+    },
+  }
+  const answer = (n = out.length) => out.splice(0, n).forEach((data) => w.onmessage({ data }))
+  let events
+  let hooks
+  let refreshes = 0
+  let idles = 0
+  let stops = 0
+  const subs = new Map()
+  const store = new T.TopicStore({
+    makeWorker: () => w,
+    makeSource: (e, h) => {
+      events = e
+      hooks = h
+      h.onIdle(() => idles++)
+      h.onDecoderStopped(() => stops++)
+      return {
+        open() {
+          e.channels([jsChan(1, '/js'), chan(2, '/x'), chan(3, '/y')])
+          e.state('ready')
+        },
+        close: () => e.state('idle'),
+        want: (topic, maxHz) => subs.set(topic, maxHz),
+        unwant: (topic) => subs.delete(topic),
+        subscriptions: () => [...subs].map(([topic, maxHz]) => ({ id: { '/js': 1, '/x': 2, '/y': 3 }[topic], topic, channelId: { '/js': 1, '/x': 2, '/y': 3 }[topic], maxHz })),
+        refresh: () => refreshes++,
+      }
+    },
+  })
+  const rec = (channelId, s, payload) => ({ subscription: channelId, channelId, receiveNs: NS(s), payload: payload.slice() })
+  const now = async () => {
+    await sleep(70)
+    return store.getSnapshot()
+  }
+  const points = (key) => [...(store.rings.peek(key)?.window(-1e9, 1e9).t ?? [])].join()
+  check(hooks.idle() === false, 'another source: before the decoder is there the store is not idle')
+  store.open()
+  check(hooks.idle() === true && (await now()).state === 'ready' && store.getSnapshot().channels.length === 3, 'another source: opened, its topics are listed and the store is idle')
+  store.show('/x')
+  store.show('/x')
+  check(refreshes === 1 && subs.get('/x') === 50, `another source: showing a topic asks it to read again, once (${refreshes})`)
+  store.plot('/x', 'x')
+  store.plot('/x', 'x')
+  check(refreshes === 2, `another source: so does plotting a field (${refreshes})`)
+  store.mapJoints('/js')
+  check(refreshes >= 3 && subs.has('/js'), 'another source: and choosing the topic that moves the model')
+  const before = refreshes
+  store.unplot('/x', 'nothing')
+  store.mapJoints(null)
+  check(refreshes === before, 'another source: taking something away reads nothing')
+  store.mapJoints('/js')
+  check(refreshes === before + 1, 'another source: choosing a topic for the model that is shown already reads again')
+
+  events.records([rec(2, 10, X(1)), rec(1, 10, joints(['a'], [1]))])
+  check(hooks.idle() === false, 'a batch in the worker: not idle')
+  events.records([rec(2, 11, X(2))])
+  answer(1)
+  check(hooks.idle() === false && idles === 0, 'acknowledged, but another batch was waiting: still not idle')
+  answer()
+  check(hooks.idle() === true && idles === 1, `all acknowledged: idle, and the source is told (${idles})`)
+  let s = await now()
+  check(s.latest.get('/x')?.value.x === 2 && s.joints?.positions[0] === 1 && points('/x|x') === '10,11', 'another source: its messages reach the inspector, the model and the plot')
+
+  // a jump back to 5 s, with a batch of the old time still in the worker
+  const kept = s.joints
+  events.records([rec(2, 12, X(3)), rec(1, 12, joints(['a', 'late'], [2, 9]))])
+  hooks.reset()
+  check(points('/x|x') === '' && store.rings.keys().join() === '/x|x' && store.getSnapshot().plotted.length === 1, 'reset: the points go and the field stays plotted')
+  check(hooks.idle() === false, 'reset: the old batch still keeps the worker busy')
+  answer()
+  s = await now()
+  check(hooks.idle() === true && idles === 2, 'reset: its acknowledgement frees the worker')
+  check(points('/x|x') === '' && s.latest.get('/x')?.value.x === 2 && s.joints === kept, 'reset: its result reaches neither the plot, nor the inspector, nor the model')
+  events.records([rec(2, 4, X(40)), rec(1, 4, joints(['a'], [40]))])
+  answer()
+  events.records([rec(2, 5, X(50)), rec(1, 5, joints(['a'], [50]))])
+  answer()
+  s = await now()
+  check(points('/x|x') === '4,5', `a jump: the plot fills (${points('/x|x')})`)
+  check(s.latest.get('/x')?.value.x === 2 && s.joints === kept, 'a jump: until it has settled the inspector and the model keep what they had')
+  hooks.settle()
+  s = await now()
+  check(s.joints === kept, 'a jump: asking to settle shows nothing by itself')
+  answer()
+  s = await now()
+  check(s.latest.get('/x')?.value.x === 50 && s.latest.get('/x')?.receiveNs === NS(5), 'settled: the newest message of the jump is shown')
+  check(s.joints?.names.join() === 'a' && s.joints.positions[0] === 50 && s.joints.names === kept.names, `settled: and its joints, without a joint that was only sent later (${s.joints?.names})`)
+  events.records([rec(2, 5.1, X(51))])
+  answer()
+  s = await now()
+  check(s.latest.get('/x')?.value.x === 51 && points('/x|x') === '4,5,5.1', 'settled: playing on shows each new message again')
+
+  // two jumps, the first never settled; a topic without messages in the second
+  hooks.reset()
+  events.records([rec(2, 7, X(70)), rec(1, 7, joints(['a'], [70]))])
+  hooks.settle()
+  hooks.reset()
+  answer()
+  events.records([rec(1, 8, joints(['a'], [80]))])
+  answer()
+  s = await now()
+  check(s.latest.get('/x')?.value.x === 51 && s.joints.positions[0] === 50 && points('/x|x') === '', 'two jumps: the first one, although it answered, shows nothing')
+  hooks.settle()
+  answer()
+  s = await now()
+  check(!s.latest.has('/x') && s.latest.has('/js') && s.joints.positions[0] === 80, 'two jumps: a topic that sent nothing before the second has no message any more')
+  hooks.reset()
+  hooks.settle()
+  answer()
+  s = await now()
+  check(s.latest.size === 0 && s.joints === null, 'a jump with no message at all clears the inspector and the model')
+
+  // what is taken away during a jump does not come back when it settles
+  hooks.reset()
+  events.records([rec(2, 6, X(60)), rec(1, 6, joints(['a'], [60])), rec(3, 6, X(61))])
+  answer()
+  store.hide('/x')
+  store.mapJoints('/y')
+  hooks.settle()
+  answer()
+  s = await now()
+  check(!s.latest.has('/x') && s.joints === null && s.latest.has('/js'), 'a jump: a topic hidden meanwhile, or no longer the model\'s, stays away')
+
+  // errors belong to the time before the jump
+  events.records([rec(1, 6.5, Uint8Array.of(0, 1, 0, 0, 255, 255, 255, 127))])
+  answer()
+  s = await now()
+  check(s.shown.find((t) => t.topic === '/js').decodeErrors === 1, 'a broken message is counted')
+  hooks.reset()
+  s = await now()
+  check(s.shown.find((t) => t.topic === '/js').decodeErrors === 0, 'reset: the count starts again')
+
+  // the decoder dies in the middle of the jump
+  events.records([rec(1, 3, joints(['a'], [30]))])
+  check(stops === 0, 'the source is not told of a stop that did not happen')
+  w.onerror({})
+  s = await now()
+  check(hooks.idle() === false && stops === 1 && w.terminated, 'a dead decoder is not idle, and the source is told')
+  check(s.latest.size === 0 && s.joints === null, 'a decoder that dies during a jump leaves no message of the time before it')
+  store.dispose()
+}
+// 6y. a recording as the source: its clock, and what it hands on when. Time is the check's own, so nothing waits.
+{
+  const at = (positionNs, lastMs, speed = 1) => ({ positionNs, speed, lastMs })
+  let c = T.advance(at(5n, null), 100, NS(9))
+  check(c.positionNs === 5n && c.lastMs === 100, 'clock: the first step only starts it')
+  c = T.advance(at(NS(1), 100), 120, NS(9))
+  check(c.positionNs === NS(1.02) && c.lastMs === 120, 'clock: 20 ms at 1x are 20 ms')
+  check(T.advance(at(NS(1), 100, 8), 120, NS(9)).positionNs === NS(1.16) && T.advance(at(NS(1), 100, 0.25), 120, NS(9)).positionNs === NS(1.005), 'clock: 8x and 0.25x')
+  check(T.advance(at(NS(1), 0), 2000, NS(9)).positionNs === NS(1.25), 'clock: a gap of 2 s moves it 250 ms')
+  check(T.advance(at(NS(1), 100), 50, NS(9)).positionNs === NS(1), 'clock: a wall clock that goes back moves nothing')
+  c = T.advance(at(NS(1), 100), 200, NS(1.04))
+  check(c.positionNs === NS(1.04) && c.lastMs === 140, `clock: it stops at the limit and keeps the time that was left (${c.lastMs})`)
+  check(T.advance(c, 200, NS(9)).positionNs === NS(1.1), 'clock: with the limit gone it catches up')
+  c = T.advance(at(NS(2), 100), 200, NS(1))
+  check(c.positionNs === NS(2) && c.lastMs === 100, 'clock: a limit behind it does not move it back')
+}
+const START = 1_700_000_000n * 1_000_000_000n
+/** A recording of `msgs` ({s, ch, size}) with a file worker, a store and timers that are only as fast as the check says. */
+function player({ msgs, channels = [chan(1, '/x'), chan(2, '/y')], windowS = 1, busyMs = 0, readMs = 1, scannedTo = null, want = ['/x'], fail = null }) {
+  let ms = 0
+  let timers = []
+  const p = { got: [], batches: [], resets: 0, settles: 0, sent: [], notes: [], lists: [], states: [], told: 0, early: 0, busyMs, readMs, fail, scannedTo, dead: false }
+  const later = (fn, d) => {
+    const t = { fn, at: ms + d }
+    timers.push(t)
+    return t
+  }
+  const all = msgs.map((m, n) => ({ ...m, ns: START + NS(m.s), n })).sort((a, b) => (a.ns < b.ns ? -1 : a.ns > b.ns ? 1 : a.n - b.n))
+  const last = all[all.length - 1].ns
+  const scanEnd = () => (p.scannedTo === null ? last : START + NS(p.scannedTo))
+  let busy = false
+  let idleFn
+  let stoppedFn
+  let cursor = null
+  let turn = 0
+  let source
+  const events = {
+    state: (s) => p.states.push(s),
+    channels: (l) => p.lists.push(l),
+    records: (records) => {
+      if (busy) p.early++
+      busy = true
+      p.batches.push(records)
+      for (const r of records) p.got.push({ s: Number(r.receiveNs - START) / 1e9, ch: r.channelId, sub: r.subscription, atMs: ms })
+      later(() => {
+        busy = false
+        idleFn()
+      }, p.busyMs)
+    },
+    stats() {},
+    note: (t) => p.notes.push(t),
+  }
+  const hooks = {
+    idle: () => !busy && !p.dead,
+    onIdle: (fn) => (idleFn = fn),
+    onDecoderStopped: (fn) => (stoppedFn = fn),
+    reset: () => {
+      p.resets++
+      p.got = []
+    },
+    settle: () => {
+      p.settles++
+      p.settledAt = p.got.length
+    },
+  }
+  const send = (r) => {
+    p.sent.push(r)
+    if (r.fromNs !== undefined) {
+      turn++
+      const toNs = r.toNs < scanEnd() ? r.toNs : scanEnd()
+      const list = all.filter((m) => m.ns >= r.fromNs && m.ns <= toNs && r.channelIds.includes(m.ch))
+      cursor = { list: r.back ? list.reverse() : list, back: r.back, end: r.back ? r.fromNs : toNs }
+    }
+    const mine = turn
+    const cur = cursor
+    later(() => {
+      if (mine !== turn) return // like the worker: a newer read ends an older one without an answer
+      if (p.fail) return source.onReply({ type: 'failed', code: 'corrupt', message: p.fail, id: r.id })
+      const out = []
+      let bytes = 0
+      while (cur.list.length && out.length < r.maxMessages && bytes < r.maxBytes) {
+        const m = cur.list.shift()
+        const data = new Uint8Array(m.size ?? 8)
+        bytes += data.length
+        out.push({ channelId: m.ch, logNs: m.ns, data })
+      }
+      // the worker learns of the end only when it asks for one more
+      const end = out.length < r.maxMessages && bytes < r.maxBytes
+      const l = out[out.length - 1]?.logNs
+      source.onReply({ type: 'batch', id: r.id, messages: out, end, reachedNs: end || l === undefined ? cur.end : cur.back ? l + 1n : l - 1n })
+    }, p.readMs)
+  }
+  source = new T.RecordingSource({ events, hooks, send, windowS, now: () => ms, setTimer: (fn, d) => Object.assign(later(fn, d), { ticks: true }), clearTimer: (t) => (timers = timers.filter((x) => x !== t)) })
+  source.subscribe(() => p.told++)
+  p.source = source
+  p.file = (over = {}) =>
+    p.scannedTo === null
+      ? source.onReply({ type: 'opened', channels, startNs: all[0].ns, endNs: last, messageCount: BigInt(all.length), indexed: true, ...over })
+      : source.onReply({ type: 'scanning', channels, startNs: all[0].ns, scannedToNs: scanEnd(), fraction: 0.5, ...over })
+  /** Lets `d` ms pass; `step` 0 runs what is due first. */
+  p.run = async (d) => {
+    const to = ms + d
+    await Promise.resolve()
+    for (;;) {
+      timers.sort((a, b) => a.at - b.at)
+      if (!timers.length || timers[0].at > to) break
+      const t = timers.shift()
+      ms = Math.max(ms, t.at)
+      t.fn()
+      await Promise.resolve()
+    }
+    ms = to
+  }
+  /** The page sleeps: time passes and no timer runs. */
+  p.sleep = (d) => (ms += d)
+  p.timers = () => timers.length
+  /** Those of the source itself. */
+  p.ticks = () => timers.filter((t) => t.ticks).length
+  p.die = () => {
+    p.dead = true
+    stoppedFn()
+  }
+  p.t = () => source.getTransport()
+  // where playback is; the page hears of it a little later
+  p.pos = () => Number(source.build().positionNs - START) / 1e9
+  p.lag = () => p.pos() - Number(p.t().positionNs - START) / 1e9
+  p.seek = (s) => source.seek(START + NS(s))
+  /** The seconds of the messages handed on since the last jump, and of those in the file from a to b, both included. */
+  p.times = (ch) => p.got.filter((g) => ch === undefined || g.ch === ch).map((g) => g.s).join()
+  p.inFile = (a, b, chs = [1]) => all.filter((m) => m.ns >= START + NS(a) && m.ns <= START + NS(b) && chs.includes(m.ch)).map((m) => Number(m.ns - START) / 1e9).join()
+  for (const topic of want) source.want(topic, 50)
+  p.file()
+  source.open()
+  return p
+}
+const steady = (hz, seconds, ch = 1, over = {}) => Array.from({ length: Math.round(hz * seconds) + 1 }, (_, i) => ({ s: i / hz, ch, ...over }))
+{
+  const p = player({ msgs: [...steady(20, 10), ...steady(5, 10, 2)] })
+  await p.run(1000)
+  let t = p.t()
+  check(p.states.join() === 'ready' && p.lists[0].length === 2 && !t.playing && p.times() === '0' && p.timers() === 0, `recording: it opens paused, with what the file has at its start (${p.times()})`)
+  check(t.positionNs === START && t.startNs === START && t.endNs === START + NS(10) && t.canPlay && !t.ended && t.scanning === null, 'recording: at its start, not ended')
+  p.source.play()
+  let exact = true
+  for (let i = 0; i < 30; i++) {
+    await p.run(37)
+    if (p.times() !== p.inFile(0, p.pos()) || p.lag() > 0.07) exact = false
+  }
+  check(exact && p.pos() > 1.05 && p.pos() <= 1.11, `recording at 1x: what was handed on is what the file has up to the position (${p.pos()} s after 1.11 s)`)
+  check(p.sent.every((r) => r.type === 'read' && r.channelIds.join() === '1'), 'recording: only shown topics are read')
+  const ahead = p.sent.filter((r) => !r.back)
+  check(ahead.length > 0 && ahead.every((r) => r.toNs - r.fromNs <= 2_000_000_000n) && ahead[ahead.length - 1].toNs <= START + NS(p.pos() + 2), 'recording: every read has an end, at most 2 s ahead')
+
+  p.source.setSpeed(8)
+  const from = p.pos()
+  exact = true
+  for (let i = 0; i < 20; i++) {
+    await p.run(23)
+    if (p.times() !== p.inFile(0, p.pos())) exact = false
+  }
+  check(exact && p.pos() - from > 3.3 && p.pos() - from <= 3.68, `recording at 8x: the same, eight times as fast (${(p.pos() - from).toFixed(2)} s in 0.46 s)`)
+  check(!p.t().slow, 'recording: it keeps up, and says nothing else')
+  p.source.setSpeed(3)
+  check(p.t().speed === 8, 'recording: a speed that is not offered is ignored')
+
+  p.source.pause()
+  const held = p.times()
+  const stood = p.pos()
+  await p.run(1000)
+  check(p.times() === held && p.pos() === stood && !p.t().playing && p.timers() === 0, 'recording: a pause hands on nothing, and no timer is left')
+
+  p.source.setSpeed(1)
+  p.seek(2)
+  check(p.t().seeking && p.pos() === 2, 'recording: a jump says so, at the new position')
+  await p.run(100)
+  check(p.times() === p.inFile(1, 2) && p.settledAt === p.got.length && !p.t().seeking && !p.t().playing, `recording: a jump back gives the window that ends there, then settles (${p.times()})`)
+  p.seek(8.02)
+  await p.run(100)
+  check(p.times() === p.inFile(7.02, 8.02), `recording: so does a jump forward (${p.times()})`)
+  p.source.play()
+  await p.run(500)
+  check(p.times() === p.inFile(7.02, p.pos()) && p.pos() > 8.45, 'recording: playing on after a jump repeats nothing and leaves nothing out')
+  p.seek(3)
+  await p.run(300)
+  check(p.t().playing && p.pos() > 3.2 && p.times() === p.inFile(2, p.pos()), 'recording: a jump while it plays goes on playing')
+  p.seek(1)
+  await p.run(200)
+  p.source.setWindow(0.5)
+  await p.run(5)
+  const reads = p.sent.filter((r) => r.back).length
+  p.source.setWindow(1)
+  p.source.setWindow(2)
+  await p.run(5)
+  check(p.sent.filter((r) => r.back).length === reads + 1, 'recording: a longer window is read again, a shorter one is not, and several changes in one turn read once')
+
+  const resets = p.resets
+  p.seek(4)
+  p.seek(6)
+  check(p.pos() === 6 && p.resets === resets + 2, 'recording: two quick jumps both start clean')
+  check(p.t().playing && p.lag() === 0, 'recording: the page hears of a jump at once, also while it plays')
+  p.source.pause()
+  await p.run(100)
+  check(p.pos() === 6 && p.times() === p.inFile(4, 6), 'recording: and it ends at the second')
+  p.seek(-5)
+  check(p.pos() === 0, 'recording: a jump before the start goes to the start')
+  p.seek(99)
+  await p.run(100)
+  check(p.pos() === 10 && p.t().ended && p.times() === p.inFile(8, 10), 'recording: one past the end goes to the end')
+  p.source.play()
+  await p.run(300)
+  check(p.pos() > 0.2 && p.pos() < 0.31 && p.times() === p.inFile(0, p.pos()) && p.t().playing, 'recording: Play at the end starts again from the beginning')
+  p.seek(9.5)
+  await p.run(1000)
+  check(p.t().positionNs === START + NS(10) && p.t().ended && !p.t().playing && p.timers() === 0 && p.times() === p.inFile(7.5, 10), 'recording: it ends exactly at the end, with the last message')
+
+  p.source.play()
+  await p.run(500)
+  const before = p.pos()
+  p.sleep(2000)
+  await p.run(0)
+  check(p.pos() - before > 0.2 && p.pos() - before <= 0.25, `recording: 2 s in a hidden tab move it 250 ms at most (${(p.pos() - before).toFixed(3)})`)
+  p.told = 0
+  await p.run(1000)
+  check(p.told >= 10 && p.told <= 22, `recording: the page hears of the position at most 20 times a second (${p.told})`)
+
+  // hiding a topic, and showing another
+  p.source.unwant('/x')
+  const n = p.got.length
+  await p.run(400)
+  check(p.got.length === n && p.t().playing, 'recording: messages of a topic that was hidden meanwhile are not handed on, and the clock goes on')
+  p.source.want('/y', 50)
+  p.source.refresh()
+  p.source.refresh()
+  await p.run(100)
+  check(p.got.length > 0 && p.got.every((g) => g.ch === 2 && g.sub === 2) && p.times() === p.inFile(Math.max(0, p.got[0].s), p.pos(), [2]), 'recording: a topic shown now gets its window and plays on')
+  p.source.close()
+  const total = p.got.length
+  check(p.ticks() === 0 && p.states.join() === 'ready,idle', 'recording: closed, with its timer')
+  await p.run(1000)
+  check(p.timers() === 0 && p.got.length === total, 'recording: closing leaves no timer and hands on nothing more')
+}
+{
+  // the store sets the pace
+  const p = player({ msgs: steady(100, 20), busyMs: 700, windowS: 5 })
+  p.source.want('/x', 1000)
+  await p.run(1000)
+  p.source.play()
+  await p.run(7000)
+  check(p.pos() > 1 && p.pos() < 4 && p.t().slow, `recording: while the store is busy the clock waits, and it says it is slow (${p.pos().toFixed(2)} s in 7 s)`)
+  check(p.times() === p.inFile(0, p.pos()), 'recording: and no message is dropped to keep pace')
+  p.busyMs = 0
+  await p.run(3000)
+  check(!p.t().slow, 'recording: with the store free again it is not slow any more')
+  p.source.pause()
+  const pos = p.pos()
+  await p.run(100)
+  check(p.pos() === pos && p.times() === p.inFile(0, pos), 'recording: a pause stands where the last message was handed on')
+  p.busyMs = 50
+  const batches = p.batches.length
+  p.source.play()
+  p.seek(15)
+  await p.run(1000)
+  check(p.batches.length > batches + 1 && p.pos() > 15 && p.times() === p.inFile(10, p.pos()) && p.early === 0, `recording: the store gets nothing more while it is busy (${p.early} times too early)`)
+}
+{
+  // thinning
+  const jitter = steady(50, 10).map((m, i) => ({ ...m, s: m.s + (i % 2 ? 0.0015 : 0) }))
+  const p = player({ msgs: [...jitter, ...steady(200, 10, 2)], want: ['/x', '/y'], windowS: 2 })
+  p.seek(4.003)
+  await p.run(100)
+  check(p.times(1) === p.inFile(2.003, 4.003), 'thinning: a 50 Hz topic with some jitter keeps every message at 50 Hz')
+  const y = p.got.filter((g) => g.ch === 2)
+  check(y.length >= 95 && y.length <= 101 && y[y.length - 1].s === 4, `thinning: a 200 Hz topic is shown at 50 Hz, with the newest message before the position (${y.length} in 2 s, last ${y[y.length - 1]?.s})`)
+  p.source.play()
+  await p.run(1000)
+  const on = p.got.filter((g) => g.ch === 2 && g.s > 4)
+  check(on.length >= 45 && on.length <= 51 && on[0].s - 4 >= 0.018, `thinning: the same while it plays, counted on from the window (${on.length} in 1 s)`)
+}
+{
+  // the bounds
+  const P = T.PLAYBACK
+  const old = { ...P }
+  P.readMessages = 10
+  P.windowBytes = 30 * 8
+  const p = player({ msgs: steady(20, 10), windowS: 5 })
+  p.seek(8)
+  await p.run(100)
+  check(p.times() === p.inFile(6.55, 8), `window: over the byte limit the oldest part is missing, never the newest (${p.times()})`)
+  check(/^The plot starts at 6\.6 s: /.test(p.t().note ?? ''), `window: and a note says where it starts (${p.t().note})`)
+  p.seek(0.5)
+  await p.run(100)
+  check(p.t().note === null, 'window: the note goes with the next jump')
+  P.windowBytes = old.windowBytes
+  p.readMs = 600
+  p.seek(8)
+  await p.run(3000)
+  check(p.times() === p.inFile(6.55, 8) && /too long/.test(p.t().note ?? ''), `window: the same after 1.5 s of reading (${p.got.length}; ${p.t().note})`)
+  p.readMs = 5000
+  p.seek(6)
+  await p.run(6000)
+  check(p.times() === p.inFile(5.55, 6), 'window: the first answer is always used, however long it took')
+  Object.assign(P, old)
+
+  P.batchBytes = 100
+  P.batchMessages = 7
+  P.aheadBytes = 200
+  P.readBytes = 80
+  const q = player({ msgs: [...steady(20, 4), { s: 1.01, ch: 1, size: 5000 }, { s: 1.01, ch: 1, size: 5000 }], windowS: 5 })
+  q.source.want('/x', 1000)
+  q.seek(4)
+  await q.run(200)
+  const size = (b) => b.reduce((n, r) => n + r.payload.length, 0)
+  check(q.batches.every((b) => b.length <= 7 && (b.length === 1 || size(b) <= 100)) && q.batches.some((b) => size(b) === 5000), 'batches: bounded in messages and bytes; one message over the limit goes alone')
+  const seen = q.sent.length
+  q.seek(0)
+  q.source.play()
+  await q.run(100)
+  check(q.sent.length - seen <= 8, `ahead: it stops asking when enough bytes wait (${q.sent.length - seen} reads)`)
+  await q.run(2500)
+  check(q.pos() > 2.3 && q.got.filter((g) => g.s === 1.01).length >= 1, `ahead: two large messages of one time do not stop it (${q.pos()})`)
+  Object.assign(P, old)
+}
+{
+  // a topic with a lot of data: what waits is bounded by its bytes, not only by its time
+  const P = T.PLAYBACK
+  const old = { ...P }
+  P.aheadBytes = 2000
+  P.readBytes = 500
+  const p = player({ msgs: steady(200, 10, 1, { size: 100 }) })
+  p.source.want('/x', 1000)
+  await p.run(10)
+  const seen = p.sent.length
+  p.source.play()
+  await p.run(100)
+  check(p.sent.length - seen >= 4 && p.sent.length - seen <= 10, `ahead: a large topic is not read 2 s ahead (${p.sent.length - seen} reads of 80)`)
+  Object.assign(P, old)
+}
+{
+  // the decoder dies
+  const p = player({ msgs: steady(20, 10) })
+  p.source.play()
+  await p.run(500)
+  p.die()
+  const pos = p.pos()
+  check(!p.t().playing && !p.t().canPlay && pos > 0.4 && p.timers() <= 2, 'decoder stopped: playback pauses where it was')
+  p.source.play()
+  await p.run(500)
+  check(!p.t().playing && p.pos() === pos && p.timers() === 0, 'decoder stopped: Play does nothing')
+  p.seek(5)
+  await p.run(100)
+  check(p.pos() === 5 && !p.t().seeking, 'decoder stopped: a jump does not wait for ever')
+}
+{
+  // the file cannot be read any further
+  const p = player({ msgs: steady(20, 10) })
+  p.source.play()
+  await p.run(100)
+  p.fail = 'This recording could not be read.'
+  await p.run(4000)
+  check(!p.t().playing && p.t().note === p.fail && p.timers() === 0, `read error: playback stops with the reader's message (${p.t().note})`)
+  const settles = p.settles
+  p.seek(5)
+  await p.run(100)
+  check(!p.t().seeking && p.settles === settles + 1 && p.t().note === p.fail && p.got.length === 0, 'read error: a jump ends too, and what was held back is given free')
+  p.source.onReply({ type: 'failed', code: 'corrupt', message: 'old', id: 1 })
+  p.source.onReply({ type: 'batch', id: 1, messages: [{ channelId: 1, logNs: START, data: new Uint8Array(8) }], end: true, reachedNs: START })
+  await p.run(10)
+  check(p.t().note === p.fail && p.got.length === 0, 'an answer to an older read is not used')
+  p.fail = null
+  p.source.play()
+  await p.run(500)
+  check(p.pos() > 5.4 && p.times() === p.inFile(5.01, p.pos()) && p.t().note === null, 'read error: Play tries again')
+}
+{
+  // one topic, several channels
+  const other = 'float32 y\n'
+  const channels = [chan(1, '/x', { rateHz: 1 }), chan(3, '/x', { rateHz: 2 }), chan(4, '/x', { type: 'check/Y', schema: other, rateHz: 2.5 }), chan(2, '/y')]
+  const p = player({ msgs: [...steady(1, 10), ...steady(2, 10, 3).map((m) => ({ ...m, s: m.s + 0.1 })), ...steady(2.5, 10, 4)], channels, windowS: 5 })
+  p.seek(5)
+  await p.run(100)
+  const list = p.lists[p.lists.length - 1]
+  check(list.length === 2 && list.find((c) => c.topic === '/x').type === 'check/X' && list.find((c) => c.topic === '/x').rateHz === 3, 'one topic on three channels: listed once, as the type with the most messages')
+  check(p.times() === p.inFile(0, 5, [1, 3]) && new Set(p.got.map((g) => g.ch)).size === 1, `the channels of that type are read as one, in time order (${p.times()})`)
+  check(p.notes.length === 1 && p.notes[0].includes('/x') && p.notes[0].includes('check/X'), `and a note names the topic (${p.notes})`)
+  check(p.source.subscriptions().length === 1 && p.source.subscriptions()[0].channelId === list.find((c) => c.topic === '/x').id, 'its subscription is on the listed channel')
+}
+{
+  // a file without an index, played while it is being read
+  const channels = [chan(1, '/x')]
+  const p = player({ msgs: [...steady(20, 4), ...steady(20, 4, 2)], channels, scannedTo: 1, want: ['/x', '/y'] })
+  await p.run(50)
+  check(p.t().scanning === 0.5 && p.t().endNs === START + NS(1) && !p.t().ended && p.times() === '0', 'scanning: it opens at the start, with the end known so far')
+  p.seek(0.5)
+  await p.run(50)
+  check(p.pos() === 0 && !p.t().seeking, 'scanning: jumping has to wait')
+  p.source.play()
+  await p.run(500)
+  check(p.pos() > 0.4 && p.times() === p.inFile(0, p.pos()) && !p.t().waiting, 'scanning: it plays meanwhile')
+  await p.run(1500)
+  check(p.pos() === 1 && p.t().waiting && p.t().playing && !p.t().ended && !p.t().slow, 'scanning: at the end of what was read it waits, which is neither the end nor slowness')
+  p.scannedTo = 2
+  p.file()
+  await p.run(500)
+  check(p.pos() > 1.4 && !p.t().waiting && p.times() === p.inFile(0, p.pos()), 'scanning: it goes on when more was read')
+  const resets = p.resets
+  channels.push(chan(2, '/y'))
+  p.file()
+  await p.run(20)
+  check(p.resets === resets + 1 && p.got.some((g) => g.ch === 2) && p.lists[p.lists.length - 1].length === 2, 'scanning: a shown topic that is only found now gets its window')
+  p.file()
+  await p.run(20)
+  check(p.resets === resets + 1, 'scanning: news of the same topics reads nothing again')
+  p.scannedTo = null
+  p.file()
+  await p.run(100)
+  check(p.resets === resets + 2 && p.t().playing && p.t().scanning === null && p.t().endNs === START + NS(4), 'the reading ended: the window is read once more, and playback goes on')
+  p.seek(3)
+  await p.run(2000)
+  check(p.pos() === 4 && p.t().ended, 'and jumping works')
+}
+{
+  // the first messages of a file are not always its earliest
+  const p = player({ msgs: steady(20, 4), scannedTo: 1, want: [] })
+  p.file({ startNs: START - NS(1) })
+  check(p.t().positionNs === START - NS(1), 'scanning: an earlier beginning moves a recording that was not played yet')
+  p.source.play()
+  await p.run(200)
+  const pos = p.pos()
+  check(pos > -0.9 && p.sent.length === 0 && p.timers() === 1, 'nothing shown: the clock runs and nothing is read')
+  p.file({ startNs: START - NS(2) })
+  check(p.pos() === pos, 'and not one that is playing')
+  p.source.close()
+}
+{
+  // together: a real file, the real store and the real decoder
+  const bytes = await T.makeMcap({ count: 3000, stepNs: 2_000_000n, chunkSize: 5000 })
+  const file = await T.openMcap(T.blobReadable(new Blob([bytes])))
+  let source
+  let messages = null
+  const send = async (r) => {
+    if (r.fromNs !== undefined) messages = file.messages(r.fromNs, { toNs: r.toNs, channelIds: r.channelIds, back: r.back })
+    const mine = messages
+    const out = []
+    let end = false
+    while (out.length < r.maxMessages) {
+      const m = await mine.next()
+      if (m.done) {
+        end = true
+        break
+      }
+      out.push({ channelId: m.value.channelId, logNs: m.value.logNs, data: m.value.data.slice() })
+    }
+    if (mine === messages) source.onReply({ type: 'batch', id: r.id, messages: out, end, reachedNs: end ? (r.back ? r.fromNs : r.toNs) : r.back ? out[out.length - 1].logNs + 1n : out[out.length - 1].logNs - 1n })
+  }
+  const store = new T.TopicStore({ makeWorker: () => fakeWorker(30), makeSource: (events, hooks) => (source = new T.RecordingSource({ events, hooks, send, windowS: 1 })) })
+  source.onReply({ type: 'opened', channels: file.channels, startNs: file.startNs, endNs: file.endNs, messageCount: file.messageCount, indexed: true })
+  store.open()
+  store.show('/a', 1000)
+  store.plot('/a', 'x')
+  store.show('/b', 1000)
+  const t0 = Number(file.startNs) / 1e9
+  const xs = () => [...store.rings.peek('/a|x').window(0, 1e12).v]
+  source.seek(file.startNs + NS(3))
+  check(await until(() => !source.getTransport().seeking && store.getSnapshot().latest.get('/a')?.value.x === 1500), `together: a jump to 3 s shows the message of 3 s (${store.getSnapshot().latest.get('/a')?.value.x})`)
+  const w = xs()
+  check(w.length === 167 && w[0] === 1002 && w[166] === 1500 && w.every((x, i) => x === 1002 + 3 * i), `together: the plot holds the second before it, whole (${w.length}, ${w[0]} to ${w[w.length - 1]})`)
+  source.setSpeed(8)
+  source.play()
+  check(await until(() => source.getTransport().ended, 5000), 'together: played at 8x to the end')
+  check(await until(() => xs().length === 167 + 499), `together: every message reached the plot (${xs().length})`)
+  check([...store.pending.droppedByPage.values()].every((n) => n === 0) && store.rings.peek('/a|x').newest - t0 > 5.99, 'together: none was dropped on the way')
+  store.dispose()
+}
+// the decoder forgets what it was told before a jump, and keeps what it compiled
+{
+  const d = new T.LiveDecoder()
+  d.setChannels([jsChan(1, '/js'), chan(2, '/x')])
+  d.setInspect([1, 2])
+  d.setPlot(2, [{ key: '/x|x', path: 'x' }])
+  d.setJoints(1)
+  const at = (channelId, s, data) => ({ channelId, receiveNs: NS(s), data })
+  d.push([at(1, 9, joints(['a', 'b'], [1, 2])), at(2, 9, X(1)), at(2, 9.1, Uint8Array.of(0))])
+  d.reset()
+  check(d.flush() === null, 'decoder reset: nothing is left to send')
+  d.push([at(1, 1, joints(['a'], [3])), at(2, 1, X(4))])
+  const r = d.flush()
+  check(r.joints.names.join() === 'a' && r.latest.length === 2 && r.points[0].t.join() === '1' && r.errors.length === 0 && r.decoded === 2, 'decoder reset: only what came after it is sent, and what is shown stays shown')
 }
 
 // --- 7. the read-only promise ------------------------------------------------------------------------------------------------

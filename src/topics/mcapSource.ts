@@ -18,6 +18,8 @@ export interface McapLimits {
   buffered: number
   /** Entries of the time index built for a file with no summary. */
   timeIndex: number
+  /** Unpacked chunks that a read must hold at once because their times overlap. Checked before the read starts. */
+  overlap: number
 }
 
 export const MCAP_LIMITS: McapLimits = {
@@ -28,9 +30,10 @@ export const MCAP_LIMITS: McapLimits = {
   chunkIndexes: 1_000_000,
   buffered: 80 * 1024 * 1024,
   timeIndex: 1_000_000,
+  overlap: 256 * 1024 * 1024,
 }
 
-export type McapErrorCode = 'magic' | 'size' | 'truncated' | 'chunk-too-large' | 'record-too-large' | 'channels' | 'chunks' | 'compression' | 'corrupt'
+export type McapErrorCode = 'magic' | 'size' | 'truncated' | 'chunk-too-large' | 'record-too-large' | 'channels' | 'chunks' | 'compression' | 'corrupt' | 'overlap'
 
 /** A recording ROCO cannot read, in words the page can show. */
 export class McapError extends Error {
@@ -65,6 +68,18 @@ export interface McapMessage {
   data: Uint8Array
 }
 
+/** What to read, besides where to start. */
+export interface ReadOptions {
+  /** The last time to read, included. */
+  toNs?: bigint
+  /** Only these channels; leaving it out reads all. */
+  channelIds?: Iterable<number>
+  /** Newest first: exactly the forward order, reversed. */
+  back?: boolean
+  /** Looked at between parts of the file: true ends the read. */
+  stop?: () => boolean
+}
+
 export interface McapFile {
   channels: ChannelInfo[]
   /** Log time of the first and last message, in nanoseconds. Equal when the file has no messages. */
@@ -75,8 +90,8 @@ export interface McapFile {
   indexed: boolean
   /** Set when the file ends in the middle of a record or its summary is damaged; what could be read is still shown. */
   warning?: string
-  /** The messages from `fromNs` on, in log-time order for an indexed file and in file order for a scanned one. */
-  messages(fromNs?: bigint): AsyncGenerator<McapMessage>
+  /** The messages from `fromNs` on, in log-time order. */
+  messages(fromNs?: bigint, options?: ReadOptions): AsyncGenerator<McapMessage>
 }
 
 /** Lets a long loop give the event loop a turn about every 8 ms, so progress and playback stay live. */
@@ -97,12 +112,19 @@ export interface OpenOptions {
   limits?: Partial<McapLimits>
   /** 0 to 1 while a file with no summary is scanned. */
   onProgress?: (fraction: number) => void
+  /**
+   * What a file with no summary holds so far, about four times a second while it is scanned. It can be read at once, up to its `endNs`; a read
+   * started later reaches as far as the scan has come by then.
+   */
+  onPartial?: (file: McapFile, fraction: number) => void
   yielder?: ReturnType<typeof makeYielder>
 }
 
 const TEXT_SCHEMAS = new Set(['ros2msg', 'ros1msg', 'ros2idl', 'omgidl', 'jsonschema'])
 const SLICE = 1024 * 1024
 const GROUP = 256
+const PARTIAL_EVERY_MS = 250
+const LAST_NS = 2n ** 64n - 1n
 
 function plain(e: unknown): McapError {
   if (e instanceof McapError) return e
@@ -111,6 +133,45 @@ function plain(e: unknown): McapError {
   if (compression) return new McapError('compression', `This recording is compressed with "${compression[1]}", which ROCO does not read (it reads zstd and lz4).`)
   if (/CRC/i.test(m)) return new McapError('corrupt', 'A chunk of this recording does not match its checksum: the file is damaged, or a chunk lies about its size.')
   return new McapError('corrupt', `This recording is damaged or not valid MCAP, so it could not be read (${m}).`)
+}
+
+const sameBytes = (a: Uint8Array, b: Uint8Array): boolean => {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false
+  return true
+}
+
+/**
+ * Keeps the chunks unpacked last. Playback reads a recording in short slices, and one chunk can span many of them: without this, each slice
+ * would unpack it again. A chunk is recognised by its packed bytes. It holds at most `limits.chunk` bytes, or one chunk.
+ */
+export function remembering(limits: McapLimits, h: McapTypes.DecompressHandlers): McapTypes.DecompressHandlers {
+  let kept: { packed: Uint8Array; size: bigint; data: Uint8Array }[] = []
+  const wrap = (unpack: (buf: Uint8Array, size: bigint) => Uint8Array) => (packed: Uint8Array, size: bigint) => {
+    const hit = kept.find((k) => k.size === size && sameBytes(k.packed, packed))
+    const entry = hit ?? { packed, size, data: unpack(packed, size) }
+    kept = [entry, ...kept.filter((k) => k !== hit)]
+    let bytes = 0
+    kept = kept.filter((k, i) => (bytes += k.packed.length + k.data.length) <= limits.chunk || i === 0)
+    return entry.data
+  }
+  return Object.fromEntries(Object.entries(h).map(([name, unpack]) => [name, wrap(unpack)]))
+}
+
+/** Refuses a read whose chunks overlap in time so much that holding them all would take more than the limit. */
+function checkOverlap(limits: McapLimits, spans: { startNs: bigint; endNs: bigint; size: number }[], hint: string): void {
+  // chunks that only touch count as overlapping: both can be open for that moment
+  const edges = spans.flatMap((s) => [
+    { ns: s.startNs, size: s.size },
+    { ns: s.endNs, size: -s.size },
+  ])
+  edges.sort((a, b) => (a.ns < b.ns ? -1 : a.ns > b.ns ? 1 : b.size - a.size))
+  let now = 0
+  let peak = 0
+  for (const e of edges) peak = Math.max(peak, (now += e.size))
+  if (peak <= limits.overlap) return
+  const mb = (n: number) => (n / 1048576).toFixed(0)
+  throw new McapError('overlap', `The chunks of this recording overlap too much to play it (${mb(peak)} MB at once; ROCO reads up to ${mb(limits.overlap)} MB).${hint}`)
 }
 
 function handlers(limits: McapLimits): McapTypes.DecompressHandlers {
@@ -164,14 +225,14 @@ export async function openMcap(readable: McapReadable, options: OpenOptions = {}
   }
   let reader: McapIndexedReader | null = null
   try {
-    reader = await McapIndexedReader.Initialize({ readable: bounded, decompressHandlers })
+    reader = await McapIndexedReader.Initialize({ readable: bounded, decompressHandlers: remembering(limits, decompressHandlers) })
   } catch {
     reader = null // no summary, or a damaged footer: the scan below reads what is there
   }
-  // A summary with no chunk index (a file written without one, or with unchunked messages) would read as empty, and one with no
-  // Statistics record would report no messages: scan either instead.
-  if (reader && reader.chunkIndexes.length > 0 && reader.statistics) return openIndexed(reader, limits, readable.size)
-  return openScanned(readable, limits, decompressHandlers, y, options.onProgress)
+  // A summary with no chunk index (a file written without one, or with unchunked messages) would read as empty, one whose chunks have no
+  // message index would too, and one with no Statistics record would report no messages: scan these instead.
+  if (reader && reader.chunkIndexes.length > 0 && reader.statistics && reader.chunkIndexes.every((c) => c.messageIndexLength > 0n)) return openIndexed(reader, limits, readable.size)
+  return openScanned(readable, limits, decompressHandlers, y, options)
 }
 
 function openIndexed(reader: McapIndexedReader, limits: McapLimits, fileSize: number): McapFile {
@@ -200,9 +261,19 @@ function openIndexed(reader: McapIndexedReader, limits: McapLimits, fileSize: nu
     endNs,
     messageCount: reader.statistics?.messageCount ?? 0n,
     indexed: true,
-    async *messages(fromNs?: bigint) {
+    async *messages(fromNs = 0n, { toNs = LAST_NS, channelIds, back = false, stop } = {}) {
+      if (fromNs > toNs) return
+      const wanted = channelIds && new Set(channelIds)
+      const spans = reader.chunkIndexes
+        .filter((c) => c.messageStartTime <= toNs && c.messageEndTime >= fromNs && (!wanted || [...c.messageIndexOffsets.keys()].some((id) => wanted.has(id))))
+        .map((c) => ({ startNs: c.messageStartTime, endNs: c.messageEndTime, size: Number(c.uncompressedSize) }))
+      checkOverlap(limits, spans, wanted && wanted.size > 1 ? ' Showing fewer topics may help.' : '')
+      // the library filters by topic name, and two channels can share one
+      const topics = wanted && [...wanted].flatMap((id) => reader.channelsById.get(id)?.topic ?? [])
       try {
-        for await (const m of reader.readMessages({ startTime: fromNs, validateCrcs: true })) {
+        for await (const m of reader.readMessages({ startingAt: fromNs, endingAt: toNs, topics, reverse: back, validateCrcs: true })) {
+          if (stop?.()) return
+          if (wanted && !wanted.has(m.channelId)) continue
           if (m.data.length > limits.record) throw new McapError('record-too-large', 'A message in this recording is larger than ROCO reads (16 MB).')
           yield { channelId: m.channelId, logNs: m.logTime, publishNs: m.publishTime, data: m.data }
         }
@@ -213,15 +284,19 @@ function openIndexed(reader: McapIndexedReader, limits: McapLimits, fileSize: nu
   }
 }
 
+/** A place in a scanned file: one chunk, or up to 256 messages in a row that are in none. Its times are those of its messages. */
 interface Entry {
   offset: number
+  /** Where it ends in the file. */
+  end: number
   startNs: bigint
   endNs: bigint
   count: number
-  group: boolean
+  /** Bytes once unpacked. */
+  size: number
 }
 
-async function openScanned(readable: McapReadable, limits: McapLimits, decompressHandlers: McapTypes.DecompressHandlers, y: ReturnType<typeof makeYielder>, onProgress?: (f: number) => void): Promise<McapFile> {
+async function openScanned(readable: McapReadable, limits: McapLimits, decompressHandlers: McapTypes.DecompressHandlers, y: ReturnType<typeof makeYielder>, { onProgress, onPartial }: OpenOptions): Promise<McapFile> {
   const schemas = new Map<number, McapTypes.TypedMcapRecords['Schema']>()
   const channels = new Map<number, McapTypes.TypedMcapRecords['Channel']>()
   const counts = new Map<number, bigint>()
@@ -230,12 +305,95 @@ async function openScanned(readable: McapReadable, limits: McapLimits, decompres
   let endNs = 0n
   let total = 0n
   let warning: string | undefined
+  /** While the scan runs: every message up to this time has been found, as far as the file is in time order. Null once it is done. */
+  let scannedToNs: bigint | null = -1n
+  const snapshot = (last: bigint): McapFile => ({
+    channels: describe(channels.values(), schemas, counts, startNs === null ? 0n : endNs - startNs),
+    startNs: startNs ?? 0n,
+    endNs: startNs === null ? 0n : last,
+    messageCount: total,
+    indexed: false,
+    warning,
+    messages,
+  })
+
+  const readHandlers = remembering(limits, decompressHandlers)
+  const prelude = (): Uint8Array => {
+    const b = new McapRecordBuilder()
+    for (const s of schemas.values()) b.writeSchema(s)
+    for (const c of channels.values()) b.writeChannel(c)
+    return b.buffer
+  }
+
+  type Held = { m: McapMessage; at: number; n: number }
+  async function readEntry(e: Entry, take: (m: McapMessage) => boolean, stop?: () => boolean): Promise<Held[]> {
+    const out: Held[] = []
+    try {
+      const reader = new McapStreamReader({ noMagicPrefix: true, decompressHandlers: readHandlers, validateCrcs: true })
+      reader.append(prelude())
+      reader.append(await readable.read(e.offset, e.end - e.offset))
+      let n = 0
+      for (let rec = reader.nextRecord(); rec; rec = reader.nextRecord()) {
+        if (rec.type === 'Message') {
+          const m = { channelId: rec.channelId, logNs: rec.logTime, publishNs: rec.publishTime, data: rec.data }
+          if (take(m)) out.push({ m, at: e.offset, n })
+        }
+        if (++n % 256 === 0) {
+          await y.tick()
+          if (stop?.()) break
+        }
+      }
+    } catch (err) {
+      // the scan stopped here too, and the file's warning says so: what came before the damage is still good
+      if (warning === undefined || e !== entries[entries.length - 1]) throw plain(err)
+    }
+    return out
+  }
+
+  /** The entries can lie in the file in any order of time and overlap, so a message is held until no entry left to read can come before it. */
+  async function* messages(fromNs = 0n, { toNs = LAST_NS, channelIds, back = false, stop }: ReadOptions = {}): AsyncGenerator<McapMessage> {
+    const to = scannedToNs !== null && scannedToNs < toNs ? scannedToNs : toNs
+    const wanted = channelIds && new Set(channelIds)
+    const todo = entries.filter((e) => e.count > 0 && e.startNs <= to && e.endNs >= fromNs)
+    checkOverlap(limits, todo, '')
+    const sign = back ? -1 : 1
+    const byTime = (a: bigint, b: bigint) => (a < b ? -sign : a > b ? sign : 0)
+    todo.sort((a, b) => (back ? byTime(a.endNs, b.endNs) : byTime(a.startNs, b.startNs)))
+    let held: Held[] = []
+    for (let i = 0; i < todo.length; i++) {
+      if (stop?.()) return
+      for (const h of await readEntry(todo[i], (m) => m.logNs >= fromNs && m.logNs <= to && (!wanted || wanted.has(m.channelId)), stop)) held.push(h)
+      held.sort((a, b) => byTime(a.m.logNs, b.m.logNs) || sign * (a.at - b.at || a.n - b.n))
+      const next = todo[i + 1]
+      const ready = next ? held.findIndex((h) => (back ? h.m.logNs <= next.endNs : h.m.logNs >= next.startNs)) : -1
+      const out = ready < 0 ? held : held.slice(0, ready)
+      held = ready < 0 ? [] : held.slice(ready)
+      for (const h of out) {
+        if (stop?.()) return
+        yield h.m
+      }
+    }
+  }
+
   try {
     const reader = new McapStreamReader({ includeChunks: true, decompressHandlers, validateCrcs: true })
     let fed = 0
     let pos = 0
-    let open: Entry | null = null
+    let last: Entry | null = null
+    let group: Entry | null = null
     let n = 0
+    let partialAt = -Infinity
+    const add = (e: Entry): Entry => {
+      const full = entries.length >= limits.timeIndex ? entries[entries.length - 1] : null
+      if (!full) {
+        entries.push(e)
+        return e
+      }
+      // no room for more: the last entry takes in the rest of the file
+      full.end = e.end
+      full.size += e.size
+      return full
+    }
     while (fed < readable.size) {
       const slice = await readable.read(fed, Math.min(SLICE, readable.size - fed))
       if (slice.length === 0) break
@@ -249,8 +407,7 @@ async function openScanned(readable: McapReadable, limits: McapLimits, decompres
           channels.set(rec.id, rec)
           if (channels.size > limits.channels) throw new McapError('channels', `This recording has more than ${limits.channels} topics; ROCO reads up to ${limits.channels}.`)
         } else if (rec.type === 'Chunk') {
-          open = null
-          if (entries.length < limits.timeIndex) entries.push({ offset: pos, startNs: rec.messageStartTime, endNs: rec.messageEndTime, count: 0, group: false })
+          last = add({ offset: pos, end: after, startNs: 0n, endNs: 0n, count: 0, size: Number(rec.uncompressedSize) })
         } else if (rec.type === 'Message') {
           if (rec.data.length > limits.record) throw new McapError('record-too-large', 'A message in this recording is larger than ROCO reads (16 MB).')
           if (startNs === null || rec.logTime < startNs) startNs = rec.logTime
@@ -258,20 +415,29 @@ async function openScanned(readable: McapReadable, limits: McapLimits, decompres
           total++
           counts.set(rec.channelId, (counts.get(rec.channelId) ?? 0n) + 1n)
           if (topLevel) {
-            if (!open || open.count >= GROUP) {
-              open = { offset: pos, startNs: rec.logTime, endNs: rec.logTime, count: 0, group: true }
-              if (entries.length < limits.timeIndex) entries.push(open)
-            }
-            open.count++
-            if (rec.logTime > open.endNs) open.endNs = rec.logTime
+            if (!group || group.count >= GROUP) last = group = add({ offset: pos, end: after, startNs: 0n, endNs: 0n, count: 0, size: 0 })
+            group.end = after
+            group.size += after - pos
           }
-        } else if (topLevel) open = null
+          if (last) {
+            if (last.count === 0 || rec.logTime < last.startNs) last.startNs = rec.logTime
+            if (last.count === 0 || rec.logTime > last.endNs) last.endNs = rec.logTime
+            last.count++
+          }
+        }
+        if (topLevel && rec.type !== 'Message') group = null
         if (topLevel) pos = after
         if (++n % 256 === 0) await y.tick()
       }
       // what is left unread after every complete record is one record still arriving; a length that never completes is cut off here
       if (reader.bytesRemaining() > limits.buffered) throw new McapError('record-too-large', 'A record in this recording is larger than ROCO reads.')
+      // more messages of the newest time may follow, so that time itself is not promised yet
+      scannedToNs = endNs - 1n
       onProgress?.(fed / readable.size)
+      if (onPartial && startNs !== null && fed < readable.size && performance.now() - partialAt >= PARTIAL_EVERY_MS) {
+        partialAt = performance.now()
+        onPartial(snapshot(scannedToNs), fed / readable.size)
+      }
       await y.tick()
     }
     if (!reader.done() && reader.bytesRemaining() > 0) warning = 'The file ends in the middle of a record, so the last part of the recording is missing. What could be read is shown.'
@@ -282,45 +448,6 @@ async function openScanned(readable: McapReadable, limits: McapLimits, decompres
     } else throw plain(e)
   }
   if (channels.size === 0) throw new McapError('truncated', 'This recording has no topics: it is empty, or cut off before its first message.')
-  const span = (startNs === null ? 0n : endNs - startNs)
-  const infos = describe(channels.values(), schemas, counts, span)
-  const prelude = (): Uint8Array => {
-    const b = new McapRecordBuilder()
-    for (const s of schemas.values()) b.writeSchema(s)
-    for (const c of channels.values()) b.writeChannel(c)
-    return b.buffer
-  }
-  return {
-    channels: infos,
-    startNs: startNs ?? 0n,
-    endNs: startNs === null ? 0n : endNs,
-    messageCount: total,
-    indexed: false,
-    warning,
-    async *messages(fromNs?: bigint) {
-      // the first place in the file that can hold a message at or after fromNs
-      const from = fromNs ?? 0n
-      const at = fromNs === undefined || entries.length === 0 ? undefined : entries.find((e) => e.endNs >= from) ?? entries[entries.length - 1]
-      const offset = at?.offset ?? 0
-      try {
-        const reader = new McapStreamReader({ noMagicPrefix: offset > 0, decompressHandlers, validateCrcs: true })
-        if (offset > 0) reader.append(prelude())
-        let fed = offset
-        while (fed < readable.size) {
-          const slice = await readable.read(fed, Math.min(SLICE, readable.size - fed))
-          if (slice.length === 0) break
-          reader.append(slice)
-          fed += slice.length
-          for (let rec = reader.nextRecord(); rec; rec = reader.nextRecord()) {
-            if (rec.type !== 'Message' || rec.logTime < from) continue
-            yield { channelId: rec.channelId, logNs: rec.logTime, publishNs: rec.publishTime, data: rec.data }
-          }
-          // what is left unread after every complete record is one record still arriving; a length that never completes is cut off here
-          if (reader.bytesRemaining() > limits.buffered) throw new McapError('record-too-large', 'A record in this recording is larger than ROCO reads.')
-        }
-      } catch (e) {
-        if (warning === undefined) throw plain(e)
-      }
-    },
-  }
+  scannedToNs = null
+  return snapshot(endNs)
 }

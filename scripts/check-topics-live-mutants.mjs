@@ -1,7 +1,7 @@
 // Negative tests for check-topics-live.mjs: breaks one rule of the page's source at a time and expects the checks to notice. A mutant
 // that survives means a rule has no check behind it.
 //
-//   node scripts/check-topics-live-mutants.mjs
+//   node scripts/check-topics-live-mutants.mjs            (words of a name run only the mutants with them: ... mutants.mjs jump)
 import { spawn } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
@@ -32,7 +32,63 @@ const MUTANTS = [
   ['an id handed to another topic still moves the model', 'liveDecoder.ts', 'if (id === this.jointChannel) this.setJoints(null)', ''],
   ['choosing another topic keeps the joints of the old one', 'topicStore.ts', 'this.jointTopic = topic\n    this.joints = null', 'this.jointTopic = topic'],
   ['a topic that left the list keeps its joints', 'topicStore.ts', 'if (!list.some((c) => c.topic === this.jointTopic)) this.joints = null', ''],
-  ['a decoder that died keeps the joints', 'topicStore.ts', 'this.joints = null\n        this.note(', 'this.note('],
+  ['a decoder that died keeps the joints', 'topicStore.ts', 'this.joints = null\n        // in the middle', '// in the middle'],
+  ['a result from before a jump is used', 'topicStore.ts', 'if (reply.epoch !== this.epoch) return', ''],
+  ['an acknowledgement from before a jump is ignored', 'topicStore.ts', "if (reply.type === 'live-ack') {", "if (reply.type === 'live-ack') {\n      if (reply.epoch !== this.epoch) return"],
+  ['the decoder is not reset at a jump', 'topicStore.ts', "this.worker?.postMessage({ type: 'live-reset', epoch: this.epoch })", ''],
+  ['a jump keeps the old points', 'topicStore.ts', 'for (const key of this.rings.keys()) this.rings.peek(key)?.clear()', ''],
+  ['a jump keeps the error counts', 'topicStore.ts', 'this.errorCount.clear()\n    this.pending.take()', 'this.pending.take()'],
+  ['nothing is held back during a jump', 'topicStore.ts', 'this.held = { latest: new Map(), joints: null }', ''],
+  ['a topic hidden during a jump comes back', 'topicStore.ts', 'new Map([...held.latest].filter(([topic]) => this.shown.has(topic)))', 'held.latest'],
+  ['joints of a topic no longer chosen come back after a jump', 'topicStore.ts', 'held.joints && held.joints.topic === this.jointTopic', 'held.joints'],
+  ['a dead decoder counts as idle', 'topicStore.ts', 'return this.worker !== null && !this.inFlight', 'return !this.inFlight'],
+  ['the source is not told that the decoder died', 'topicStore.ts', 'this.stoppedListener?.()', ''],
+  ['the source is not told that the store is idle', 'topicStore.ts', 'if (this.idle()) this.idleListener?.()', ''],
+  ['the source is told of idle too early', 'topicStore.ts', 'if (this.idle()) this.idleListener?.()', 'this.idleListener?.()'],
+  ['a dead decoder in a jump leaves the old messages', 'topicStore.ts', 'if (this.held) this.latest.clear()', ''],
+  ['plotting a field does not read the past again', 'topicStore.ts', 'else this.syncWorker()\n    if (!same) this.source.refresh?.()', 'else this.syncWorker()'],
+  ['choosing the topic for the model does not read the past again', 'topicStore.ts', 'if (topic !== null) this.source.refresh?.()', ''],
+  ['the decoder keeps the joints at a reset', 'liveDecoder.ts', 'this.decodedCount = 0\n    this.forgetJoints()', 'this.decodedCount = 0'],
+  ['the decoder keeps the newest messages at a reset', 'liveDecoder.ts', 'reset(): void {\n    this.newest.clear()', 'reset(): void {'],
+  ['the decoder keeps the points at a reset', 'liveDecoder.ts', 'this.newest.clear()\n    this.pts.clear()\n    this.errs.clear()\n    this.decodedCount = 0\n    this.forgetJoints', 'this.newest.clear()\n    this.errs.clear()\n    this.decodedCount = 0\n    this.forgetJoints'],
+  ['playback: one step of the clock has no upper bound', 'recordingClock.ts', 'Math.min(MAX_STEP_MS, Math.max(0, wallMs - s.lastMs))', 'Math.max(0, wallMs - s.lastMs)'],
+  ['playback: the clock runs past what was read', 'recordingClock.ts', 'if (to <= limitNs) return', 'if (true) return'],
+  ['playback: time the limit cut off is lost', 'recordingClock.ts', 'return { ...s, positionNs: limitNs, lastMs: wallMs - (stepMs - usedMs) }', 'return { ...s, positionNs: limitNs, lastMs: wallMs }'],
+  ['playback: the first step counts the time before it', 'recordingClock.ts', 'if (s.lastMs === null) return { ...s, lastMs: wallMs }', 'if (s.lastMs === null) return { ...s, lastMs: wallMs, positionNs: s.positionNs + 200000000n }'],
+  ['playback: messages are handed on before their time', 'recordingSource.ts', 'if (r.receiveNs > upToNs || (batch', 'if ((batch'],
+  ['playback: messages are handed on while the decoder is busy', 'recordingSource.ts', 'if (!this.o.hooks.idle()) return\n    const batch', 'const batch'],
+  ['playback: the clock runs on while the decoder is busy', 'recordingSource.ts', 'if (!behind && hooks.idle()) {', 'if (true) {'],
+  ['playback: a batch has no message bound', 'recordingSource.ts', 'this.queue.length && batch.length < PLAYBACK.batchMessages', 'this.queue.length'],
+  ['playback: a batch has no byte bound', 'recordingSource.ts', '(batch.length > 0 && bytes + r.payload.length > PLAYBACK.batchBytes)', 'false'],
+  ['playback: topics are not thinned', 'recordingSource.ts', '} else if (w.gate.passes(t)) {', '} else {'],
+  ['playback: a jittery topic loses messages to the thinning', 'recordingSource.ts', 'const early = this.periodS / 10', 'const early = 0'],
+  ['playback: the window is not thinned', 'recordingSource.ts', 'if (j.gates.get(topic)?.passes(-t)) j.parts.push', 'j.parts.push'],
+  ['playback: the window is read forwards', 'recordingSource.ts', 'channelIds, back: true })', 'channelIds })'],
+  ['playback: the window has no byte cap', 'recordingSource.ts', 'const tooMuch = j.bytes >= PLAYBACK.windowBytes', 'const tooMuch = false'],
+  ['playback: the window has no time cap', 'recordingSource.ts', '|| this.now() - j.sinceMs >= PLAYBACK.windowMs', ''],
+  ['playback: a cut window says nothing', 'recordingSource.ts', '    if (cut) {', '    if (false) {'],
+  ['playback: a jump does not reset the store', 'recordingSource.ts', 'this.o.hooks.reset()\n', ''],
+  ['playback: a jump does not settle the store', 'recordingSource.ts', 'this.jumping = null\n      hooks.settle()', 'this.jumping = null'],
+  ['playback: an answer from before a jump is used', 'recordingSource.ts', "reply.type === 'batch' && reply.id === this.pending", "reply.type === 'batch'"],
+  ['playback: a failure of an old read stops playback', 'recordingSource.ts', 'reply.id !== undefined && reply.id === this.pending', 'reply.id !== undefined'],
+  ['playback: a jump may leave the recording', 'recordingSource.ts', 'ns < this.startNs ? this.startNs : ns > this.endNs ? this.endNs : ns', 'ns'],
+  ['playback: every wish reads the window again', 'recordingSource.ts', 'queueMicrotask(() => {\n      if (this.refreshAsked && !this.closed) this.jump(this.build().positionNs)\n    })', 'this.jump(this.build().positionNs)'],
+  ['playback: a jump stops playing', 'recordingSource.ts', 'this.playing = wasPlaying', 'this.playing = false'],
+  ['playback: closing leaves the timer', 'recordingSource.ts', 'if (this.closed) return\n    this.halt()\n    this.closed = true', 'if (this.closed) return\n    this.closed = true'],
+  ['playback: the read-ahead has no byte bound', 'recordingSource.ts', 'if (this.queueBytes >= PLAYBACK.aheadBytes && this.clock.positionNs < this.reachedNs) return', ''],
+  ['playback: a full read-ahead at one and the same time stops for ever', 'recordingSource.ts', 'this.queueBytes >= PLAYBACK.aheadBytes && this.clock.positionNs < this.reachedNs', 'this.queueBytes >= PLAYBACK.aheadBytes'],
+  ['playback: the listeners hear of every tick', 'recordingSource.ts', 'this.now() - this.toldMs < PLAYBACK.notifyMs', 'false'],
+  ['playback: the listeners hear of a jump late', 'recordingSource.ts', 'this.changed(true)', 'this.changed()'],
+  ['playback: a jump is allowed while the file is scanned', 'recordingSource.ts', 'this.closed || this.scanning !== null) return', 'this.closed) return'],
+  ['playback: the end of a scan does not read the window again', 'recordingSource.ts', 'if (finished || this.wantedIds()', 'if (this.wantedIds()'],
+  ['playback: slowness is not noticed', 'recordingSource.ts', 'overMs * this.clock.speed * SLOW_BELOW', '-1'],
+  ['playback: play at the end does not start again', 'recordingSource.ts', 'if (again) this.jump(this.startNs)', ''],
+  ['playback: a dead decoder does not stop it', 'recordingSource.ts', 'this.stopped = true\n      this.halt()', 'this.halt()'],
+  ['playback: a hidden topic is still handed on', 'recordingSource.ts', 'if (topic === undefined || this.wanted.get(topic)?.id !== r.subscription) continue', 'if (topic === undefined) continue'],
+  ['playback: channels of another type are mixed in', 'recordingSource.ts', 'const joined = all.filter((c) => sameKind(c, best))', 'const joined = all'],
+  ['playback: a longer window is not read', 'recordingSource.ts', 'if (longer) this.refresh()', ''],
+  ['playback: a read error leaves the note after Play', 'recordingSource.ts', 'if (this.failed) this.note = null\n', ''],
+  ['playback: a read error leaves the store waiting', 'recordingSource.ts', 'this.o.hooks.settle()\n    this.note = message', 'this.note = message'],
 ]
 
 /** One run of the checks with a broken page. */
@@ -67,11 +123,13 @@ async function tryMutant([what, file, from, to]) {
   }
 }
 // a run mostly waits, so a few go side by side
-const queue = [...MUTANTS]
+const asked = process.argv.slice(2)
+const chosen = asked.length ? MUTANTS.filter(([what]) => asked.some((a) => what.includes(a))) : MUTANTS
+const queue = [...chosen]
 await Promise.all(
   Array.from({ length: 4 }, async () => {
     for (let m = queue.shift(); m; m = queue.shift()) await tryMutant(m)
   }),
 )
-console.log(`topics-live mutants: ${MUTANTS.length - survivors} of ${MUTANTS.length} caught`)
-if (survivors) process.exit(1)
+console.log(`topics-live mutants: ${chosen.length - survivors} of ${chosen.length} caught`)
+if (survivors || chosen.length === 0) process.exit(1)
