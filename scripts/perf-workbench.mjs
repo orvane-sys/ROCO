@@ -2,21 +2,24 @@
 // How the topic workbench performs on this PC: frame times, click-to-result delay, memory, and how many MB/s the page takes. A fake
 // protocol-v2 bridge on a real local WebSocket sends JointState 50 Hz, Imu 100 Hz, Odometry 50 Hz and 10 more topics at 20 Hz; the page
 // (dist/) plots 20 fields.
-//   npm run build && node scripts/perf-workbench.mjs [part ...] [--seconds N] [--gpu] [--ci]
+//   npm run build && node scripts/perf-workbench.mjs [part ...] [--seconds N] [--gpu | --window] [--ci]
 // Parts (default: plots model throttle; with --ci: plots):
 //   plots     no 3D view: frame times, work per second, click-to-result, then heap for --seconds (60)
 //   model     the 3D model moved by the JointState topic
 //   throttle  plots again with the CPU slowed 4 times
 //   ceiling   image-sized and point-cloud-sized messages at rising rates: the MB/s taken with nothing lost
 //   mcap      a generated large recording (--mcap-mb N, default 512; --no-summary leaves out its index), made in the temporary folder and
-//             deleted again: first plot, jumps, then --seconds of playing at 1x and at 8x with the heap of the page and its workers
+//             deleted again: first plot, jumps, then --seconds of playing at 1x and at 8x with the heap of the page and its workers.
+//             --overlap: the worst case that is still read, chunks of 60 MB, four at a time over the same seconds; --zstd: packed chunks
 // --gpu uses this PC's graphics instead of software drawing (the 3D numbers mean something only then). --ci runs the plots part and fails when it is over the BUDGET.
+// --window opens a visible Chrome window that draws as Chrome itself chooses: keep it in front and leave the PC alone until it closes.
 // The numbers depend on the PC and on what else runs, so the load average is printed with them.
-import { createHash } from 'node:crypto'
+import { createHash, randomFillSync } from 'node:crypto'
 import { createWriteStream, mkdtempSync, rmSync, statSync, statfsSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { cpus, loadavg, tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { zstdCompressSync } from 'node:zlib'
 import { PAGE_READY_MS, guardCsp, startBrowser, tally } from './lib-browser.mjs'
 import { FakeV2Bridge, encodeBatch } from './lib-fake-v2.mjs'
 import { JOINT_SCHEMA, JOINT_TOPIC, fixtures, openStart, playerOf, sleep } from './lib-topics-ui.mjs'
@@ -30,8 +33,11 @@ const flag = (name) => argv.includes(name) && argv.splice(argv.indexOf(name), 1)
 const seconds = option('--seconds', 60)
 const mcapMb = option('--mcap-mb', 512)
 const gpu = flag('--gpu')
+const visible = flag('--window')
 const ci = flag('--ci')
 const summary = !flag('--no-summary')
+const overlap = flag('--overlap')
+const zstd = flag('--zstd')
 const parts = argv.length ? argv : ci ? ['plots'] : ['plots', 'model', 'throttle']
 const unknown = parts.filter((p) => !['plots', 'model', 'throttle', 'ceiling', 'mcap'].includes(p))
 if (unknown.length || !(seconds >= 20) || !(mcapMb > 0)) {
@@ -342,7 +348,7 @@ async function heap(w) {
 // --- the parts ----------------------------------------------------------------------------------------------------------------
 
 const { check, finish } = tally()
-const { url, browser, close } = await startBrowser('perf-workbench', undefined, gpu)
+const { url, browser, close } = await startBrowser('perf-workbench', undefined, gpu, visible)
 const results = {}
 const noErrors = (name, w) => check(w.errors.length === 0, `${name}: page errors: ${w.errors.slice(0, 2).join(' | ')}`)
 
@@ -517,7 +523,7 @@ async function mcap() {
     await p.btn('Play').click()
     if (!(await p.until(async () => (await p.plot('/x'))?.points >= 2, 60000))) throw new Error('mcap: the plot of /x stayed empty')
     const first = since()
-    console.log(`mcap: ${f1(size / 1048576)} MB${summary ? '' : ' without a summary'}, ${messages} messages: topics listed after ${f1(list)} s, first plot after ${f1(first)} s`)
+    console.log(`mcap: ${f1(size / 1048576)} MB${summary ? '' : ' without a summary'}${overlap ? ', chunks overlapping' : ''}${zstd ? ', zstd' : ''}, ${messages} messages: topics listed after ${f1(list)} s, first plot after ${f1(first)} s`)
     check(first <= MCAP.firstPlot, `mcap: the first plot took ${f1(first)} s, at most ${MCAP.firstPlot} s`)
 
     if (!(await p.until(() => p.slider.isEnabled(), 180000))) throw new Error('mcap: the position slider stayed off')
@@ -601,7 +607,8 @@ async function seekTo(page, p, fraction) {
   return page.evaluate(() => window.__seek)
 }
 
-/** Writes a recording of about `bytes` straight to disk: one 1 MB message per 100 small ones, 10 MB a second. `x` is the time in seconds. */
+/** Writes a recording of about `bytes` straight to disk: one 1 MB message per 100 small ones, 10 MB a second. `x` is the time in seconds. With
+ * --overlap four 60 MB chunks (6060 messages each) take turns over the same 24 s. With --zstd the 1 MB messages are noise that packs to half. */
 async function writeMcap(path, bytes, summary) {
   const out = createWriteStream(path)
   let at = 0n
@@ -614,7 +621,8 @@ async function writeMcap(path, bytes, summary) {
         if (!out.write(Buffer.from(b))) await new Promise((r) => out.once('drain', r))
       },
     },
-    chunkSize: 4 * 1048576,
+    chunkSize: (overlap ? 60 : 4) * 1048576,
+    compressChunk: zstd ? (chunk) => ({ compression: 'zstd', compressedData: zstdCompressSync(chunk) }) : undefined,
     useStatistics: summary,
     useSummaryOffsets: summary,
     useChunkIndex: summary,
@@ -624,12 +632,16 @@ async function writeMcap(path, bytes, summary) {
   const channel = async (topic, name, schema) => w.registerChannel({ topic, schemaId: await w.registerSchema({ name, encoding: 'ros2msg', data: new TextEncoder().encode(schema) }), messageEncoding: 'cdr', metadata: new Map() })
   const small = await channel('/x', 'check/X', T.FIXTURE_SCHEMA)
   const big = await channel('/big', 'check/Big', 'uint8[] data\n')
-  const data = T.encode('uint8[] data\n', { data: new Uint8Array(1048576).fill(3) })
+  const bytesOfBig = new Uint8Array(1048576).fill(3)
+  const plain = T.encode('uint8[] data\n', { data: bytesOfBig })
+  const noise = () => T.encode('uint8[] data\n', { data: randomFillSync(bytesOfBig).map((b) => b & 15) })
   let n = 0
   while (at < BigInt(bytes)) {
     const isBig = n % 101 === 100
-    const time = 1_700_000_000_000_000_000n + BigInt(n) * 1_000_000n
-    await w.addMessage({ channelId: isBig ? big : small, sequence: n, logTime: time, publishTime: time, data: isBig ? data : T.encode(T.FIXTURE_SCHEMA, { x: n / 1000 }) })
+    const chunk = Math.floor(n / 6060)
+    const ms = overlap ? Math.floor(chunk / 4) * 24240 + (n % 6060) * 4 + (chunk % 4) : n
+    const time = 1_700_000_000_000_000_000n + BigInt(ms) * 1_000_000n
+    await w.addMessage({ channelId: isBig ? big : small, sequence: n, logTime: time, publishTime: time, data: isBig ? (zstd ? noise() : plain) : T.encode(T.FIXTURE_SCHEMA, { x: ms / 1000 }) })
     n++
   }
   await w.end()
@@ -637,7 +649,7 @@ async function writeMcap(path, bytes, summary) {
   return n
 }
 
-console.log(`perf-workbench: ${cpus().length} CPUs, load ${loadavg()[0].toFixed(1)}, ${gpu ? 'this PC\'s graphics' : 'software drawing'}`)
+console.log(`perf-workbench: ${cpus().length} CPUs, load ${loadavg()[0].toFixed(1)}, ${visible ? 'a visible window' : gpu ? 'this PC\'s graphics' : 'software drawing'}`)
 try {
   for (const p of parts) await { plots, model, throttle, ceiling, mcap }[p]()
 } finally {

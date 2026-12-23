@@ -15,8 +15,8 @@ export const PAGE_READY_MS = 60000
 
 const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.json': 'application/json', '.gz': 'application/gzip' }
 
-/** Serves dist/ (or `distDir`, a folder with a trailing slash) on a free local port and starts Chrome (`gpu`: see launchChrome). Exits with a message when there is no build or no browser. */
-export async function startBrowser(name, distDir, gpu = false) {
+/** Serves dist/ (or `distDir`, a folder with a trailing slash) on a free local port and starts Chrome (`gpu`, `visible`: see launchChrome). Exits with a message when there is no build or no browser. */
+export async function startBrowser(name, distDir, gpu = false, visible = false) {
   const dist = distDir ?? fileURLToPath(new URL('../dist/', import.meta.url))
   if (!existsSync(join(dist, 'index.html'))) {
     console.error(`${name}: no dist/, run npm run build first`)
@@ -32,7 +32,7 @@ export async function startBrowser(name, distDir, gpu = false) {
   })
   await new Promise((r) => server.listen(0, '127.0.0.1', r))
   const url = `http://127.0.0.1:${server.address().port}/?demo=1`
-  const browser = await launchChrome(name, gpu)
+  const browser = await launchChrome(name, gpu, visible)
   return {
     url,
     browser,
@@ -101,9 +101,10 @@ export function drawCheaply(browser) {
 /**
  * Starts headless Chrome or Chromium from this PC (or CHROME_PATH), drawing in software, or with `gpu` on this PC's graphics. Exits with
  * a message when there is none. In software only WebGL goes through SwiftShader: the page itself drawn that way took 6 CPU cores. Without
- * partial raster a redrawn part has the same pixels as before, which the checks that compare pictures need.
+ * partial raster a redrawn part has the same pixels as before, which the checks that compare pictures need. `visible` opens a window instead
+ * and leaves the drawing to Chrome, as when a person starts it (the profile is still an empty one).
  */
-export async function launchChrome(name, gpu = false) {
+export async function launchChrome(name, gpu = false, visible = false) {
   const chromePath = [process.env.CHROME_PATH, '/usr/bin/google-chrome', '/usr/bin/google-chrome-stable', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => p && existsSync(p))
   if (!chromePath) {
     console.error(`${name}: no Chrome or Chromium found; set CHROME_PATH`)
@@ -111,8 +112,8 @@ export async function launchChrome(name, gpu = false) {
   }
   return chromium.launch({
     executablePath: chromePath,
-    headless: true,
-    args: gpu ? ['--ignore-gpu-blocklist', '--enable-gpu', '--use-angle=vulkan', '--enable-features=Vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist', '--disable-gpu-compositing', '--disable-partial-raster'],
+    headless: !visible,
+    args: visible ? [] : gpu ? ['--ignore-gpu-blocklist', '--enable-gpu', '--use-angle=vulkan', '--enable-features=Vulkan'] : ['--enable-unsafe-swiftshader', '--use-angle=swiftshader', '--ignore-gpu-blocklist', '--disable-gpu-compositing', '--disable-partial-raster'],
   })
 }
 
