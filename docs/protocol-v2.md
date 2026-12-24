@@ -1,8 +1,9 @@
 # ROCO wire protocol v2 (draft)
 
-**Status: design approved 2026-11-14; nothing in ROCO implements it yet.** Commands, flags, messages and limits marked
-*proposed* are the agreed design, and they can still change as they are built and measured. Section 9 records the
-decisions. Line references point at ROCO v0.1.3 (commit f90d45e).
+**Status: design approved 2026-11-14. The page's side is built and not released yet; no ROCO bridge speaks v2 so far.** The
+page's side is the [topic workbench](workbench.md), checked against a test bridge. It does not use `fetchAsset` yet. The bridge's
+side comes next. Commands, flags, messages and limits marked *proposed* are the agreed design, and they can still change as they
+are built and measured. Section 9 records the decisions. Line references point at ROCO v0.1.3 (commit f90d45e).
 
 Protocol v2 adds a generic topic channel, so the page can show any robot's topics, not only the Unitree G1's. Its shape
 follows Foxglove's open ws-protocol v1: the bridge advertises channels, the page subscribes, and binary frames carry a
@@ -164,8 +165,13 @@ A subscribe that would cross a per-client rate cap is refused with `rate_limit`;
 page can lower `maxHz` and try again.
 
 **Provisional byte cap.** S1 measured small messages only. One raw 640×480 `rgb8` image is 921 600 bytes, so 4 MB/s
-allows about 4 such images a second. Stage 1.3 adds throttled image preview and point clouds. It measures those before
-the byte cap is frozen.
+allows about 4 such images a second. The cap is frozen only after the page, the bridge and the network have been measured with
+images and point clouds. The page is done (next paragraph).
+
+**What the page takes in (measured 2026-12-22).** Chrome on a 14-core laptop, one shown topic, a local WebSocket: raw 640×480 `rgb8`
+images and 1 MB point clouds arrived at 100 MB/s with none lost, and 99 of 100 frames were drawn within 17 ms. Asked for 200 MB/s,
+the page got 171 MB/s and took 573 of 585 images. So up to 100 MB/s the page is not the limit. The bridge and the network are not measured
+yet, and the cap stays provisional until they are.
 
 **Measured cost at the caps.**
 - S1, native cyclonedds 0.10.2 bridge, 2000 messages/s: 15% of one core with no clients, 28% with two. Latency from
@@ -249,7 +255,8 @@ The existing commands (`sim`, `robot`, `replay`, `demo`, `record`) keep their fl
    built by the bridge from lowstate plus odometry (`pack_roco_frame`), not forwarded from one topic, and v1's path stays
    untouched.
 2. **When a topic goes:** when its last publisher has gone, not after a silence (section 3).
-3. **Per-client caps:** fixed, with no flag. The byte cap is re-measured in stage 1.3 before it is frozen (section 6).
+3. **Per-client caps:** fixed, with no flag. The byte cap stays provisional: the page's side was measured on
+   2026-12-22, and the bridge's side is still to do (section 6).
 4. **USD:** not served by `fetchAsset`; it goes through `roco usd2gltf` (section 5).
 5. **`roco ros2` path:** native cyclonedds by default, with rclpy as the fallback where DDS is not on the network
    (section 8).

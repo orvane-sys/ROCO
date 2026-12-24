@@ -1,5 +1,5 @@
 import { useRef, type ReactNode } from 'react'
-import { CircleHelp, Command, Settings, SunMoon } from 'lucide-react'
+import { CircleHelp, Command, Network, Radar, Settings, SunMoon } from 'lucide-react'
 import { WORKSPACES, type Workspace } from '../services/uiPrefs'
 import { cn } from '../utils/cn'
 
@@ -11,6 +11,9 @@ interface WorkspaceBarProps {
   onOpenHelp: () => void
   onOpenDisplay: () => void
   onOpenSettings: () => void
+  /** Switches between the G1 monitor and the topic workbench. Hidden below 1024 px, where the bar has no room (the palette and the start screen still reach it). */
+  onOpenTopics?: () => void
+  topicsOpen?: boolean
   /** Tone, voice and battery: shown before the buttons. */
   tools?: ReactNode
 }
@@ -22,7 +25,7 @@ const iconButton =
 const labelled = cn(iconButton, 'xl:w-auto xl:px-3 gap-2 text-sm font-semibold')
 
 /** The workspace tabs (keys 1, 2, 3) and the buttons that open the palette, help and settings. */
-export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp, onOpenDisplay, onOpenSettings, tools }: WorkspaceBarProps) {
+export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp, onOpenDisplay, onOpenSettings, onOpenTopics, topicsOpen = false, tools }: WorkspaceBarProps) {
   const tabs = useRef<(HTMLButtonElement | null)[]>([])
 
   const onKeyDown = (e: React.KeyboardEvent, index: number) => {
@@ -73,6 +76,19 @@ export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp
 
       <div className="ml-auto flex items-center gap-1.5">
         {tools}
+        {onOpenTopics ? (
+          <button
+            type="button"
+            data-action="topics"
+            onClick={onOpenTopics}
+            className={cn(labelled, 'max-lg:hidden')}
+            aria-label={topicsOpen ? 'Back to the G1 monitor' : 'Topic workbench: topics from a recording or a robot'}
+            title={topicsOpen ? 'Back to the G1 monitor' : 'Topic workbench: topics from a recording or a robot'}
+          >
+            {topicsOpen ? <Radar className="w-5 h-5" aria-hidden="true" /> : <Network className="w-5 h-5" aria-hidden="true" />}
+            <span className="hidden 2xl:inline" aria-hidden="true">{topicsOpen ? 'G1 monitor' : 'Topics'}</span>
+          </button>
+        ) : null}
         <button type="button" onClick={onOpenPalette} className={cn(iconButton, 'w-auto px-3 max-md:px-2.5 gap-2 text-sm')} aria-label="Ctrl+K command palette" title="Command palette (Ctrl+K)" aria-haspopup="dialog">
           <Command className="w-4 h-4" aria-hidden="true" />
           <span className="hidden 2xl:inline">Ctrl+K</span>

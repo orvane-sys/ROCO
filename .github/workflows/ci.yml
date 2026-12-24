@@ -12,9 +12,9 @@ permissions:
   contents: read
 
 jobs:
-  checks:
+  main:
     runs-on: ubuntu-22.04
-    timeout-minutes: 30
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -52,12 +52,6 @@ jobs:
 
       - name: Build
         run: npm run build
-
-      - name: Page layout in Chrome
-        run: npm run check:layout
-
-      - name: Accessibility in Chrome
-        run: npm run check:a11y
 
       - name: Restore the corpus subset
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -107,3 +101,85 @@ jobs:
           bytes=$(git rev-list --objects --all | git pack-objects --stdout -q | wc -c)
           echo "a full clone is $((bytes / 1024 / 1024)) MB"
           test "$bytes" -lt 41943040
+
+  layout:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install the page's packages
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Page layout in Chrome
+        run: npm run check:layout
+
+  a11y:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install the page's packages
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Accessibility in Chrome
+        run: npm run check:a11y
+
+  topics:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install the page's packages
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Topic workbench checks
+        run: npm run check:topics
+
+      - name: Workbench speed and memory budget
+        run: npm run perf:workbench -- --ci
+
+      - name: Hosted build opens no socket
+        run: npm run check:topics-hosted
+
+  # The ruleset on main asks for a check with exactly this name. A skipped job counts as passed there, so this one always runs and
+  # fails unless every other job succeeded. A new job must be added to its needs (check-meta.mjs looks).
+  checks:
+    if: always()
+    needs: [main, layout, a11y, topics]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Every job succeeded
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          test -n "$RESULTS"
+          for r in $RESULTS; do test "$r" = success || exit 1; done

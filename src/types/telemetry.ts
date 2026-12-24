@@ -14,6 +14,8 @@ export interface JointDefinition {
   maxEffort: number
   defaultPos: number
   sdkMotorIndex?: number
+  /** The joint slides (metres) rather than turns (radians). */
+  slides?: boolean
   /** Motor exists in the telemetry frame but is mechanically/firmware locked at defaultPos. */
   locked?: boolean
 }

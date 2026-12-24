@@ -99,6 +99,10 @@ for (const f of readdirSync(join(root, 'public'))) {
   if (f === 'models') continue
   check(f === 'demo' ? used.includes('demo/g1-sample.rocodemo.gz') : used.includes(f), `public/${f} is used by index.html or the page`)
 }
+// the workbench's sample (scripts/make_sample_mcap.mjs) goes into every wheel and every hosted page, so it stays small
+const sampleKb = statSync(join(root, 'public/demo/workbench-sample.mcap')).size / 1000
+check(used.includes('demo/workbench-sample.mcap'), 'public/demo/workbench-sample.mcap is used by the page')
+check(sampleKb < 100, `public/demo/workbench-sample.mcap is under 100 kB (${sampleKb.toFixed(1)} kB)`)
 if (existsSync(join(root, 'src/assets'))) {
   for (const f of readdirSync(join(root, 'src/assets'))) check(used.includes(`assets/${f}`), `src/assets/${f} is imported`)
 }
@@ -192,6 +196,9 @@ check(/- dependency-name: "@types\/node"\n\s+update-types: \["version-update:sem
 const ci = read('.github/workflows/ci.yml')
 check(/^on:\n  push:\n(?:\s*#.*\n)*    branches-ignore: \["dependabot\/\*\*"\]\n    tags: \["\*\*"\]\n  pull_request:\n/m.test(ci),
   'ci.yml: a push runs CI on every branch but Dependabot\'s, and on every tag; pull requests run it')
+const ciJobs = [...ci.split(/^jobs:\n/m)[1].matchAll(/^  ([\w-]+):\n/gm)].map((m) => m[1]).filter((name) => name !== 'checks')
+const gate = /^  checks:\n    if: always\(\)\n    needs: \[([^\]]*)\]\n/m.exec(ci)?.[1].split(', ') ?? []
+check(ciJobs.length > 0 && ciJobs.join() === gate.join(), `ci.yml: the job "checks", which main requires, always runs and waits for every other job (${ciJobs.join(', ')})`)
 
 // CodeQL scans the page, the Python scripts and the workflows, and may only write its results
 const codeql = existsSync(join(root, '.github/workflows/codeql.yml')) ? read('.github/workflows/codeql.yml') : ''

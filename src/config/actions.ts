@@ -37,6 +37,7 @@ export const ACTIONS: ActionInfo[] = [
   { id: 'text', label: 'Text size', where: 'Display', place: 'display' },
   { id: '3d', label: '3D view quality, or off', where: 'Display', place: 'display' },
   { id: 'reset-cols', label: 'Reset column widths', where: 'Display: Reset column widths; or double-click a divider', place: 'display' },
+  { id: 'topics', label: 'Topic workbench (and back to the G1 monitor)', where: 'Header: Topics (wide screens); palette: Topic workbench. Not offered while a drive bridge is connected', place: 'header' },
   { id: 'display', label: 'Display settings', where: 'Header: Display', place: 'header' },
   { id: 'settings', label: 'Settings: connection, robot model, protocol', where: 'Header: Settings', place: 'header' },
   { id: 'reconnect', label: 'Reconnect to the bridge', where: 'Settings: Reconnect', place: 'settings' },

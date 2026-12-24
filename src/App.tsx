@@ -13,6 +13,7 @@ const DigitalTwin = lazy(() =>
 )
 // The plot (its sets, drawing and CSV export) is only used in Analyze, so it loads when that workspace opens. The samples it shows are
 // kept by services/plotRing whether it is on screen or not, so nothing is missed meanwhile.
+const TopicsSurface = lazy(() => import('./components/topics/TopicsSurface'))
 const JointPlot = lazy(() => import('./components/JointPlot').then((m) => ({ default: m.JointPlot })))
 // The importer pulls in the mesh loaders and parsers, so it loads only when the dialog is opened.
 const ImportRobotDialog = lazy(() =>
@@ -138,6 +139,9 @@ export function App() {
   // files dropped on the 3D view, imported by the dialog so its report and checks are seen
   const [droppedFiles, setDroppedFiles] = useState<File[] | null>(null)
   const [isPaletteOpen, setIsPaletteOpen] = useState(false)
+  // the topic workbench replaces the main area; the G1 monitor is the other surface and stays the default
+  const [surface, setSurface] = useState<'g1' | 'topics'>('g1')
+  const [mcapFile, setMcapFile] = useState<File | null>(null)
   const [tourManual, setIsTourOpen] = useState(false)
   const [tourDismissed, setTourDismissed] = useState(false)
   // an element id to focus once the next render has put it on the page (after a workspace switch)
@@ -284,11 +288,17 @@ export function App() {
   // posing the 3D view by hand is offered only while no live robot feed is on
   const canPose = poseAllowed({ status, source: monitor.hello?.source ?? null, sample: telemetryService.isSample() })
   const showConnectScreen = !telemetry && !monitor.hello && (status === 'DISCONNECTED' || (status === 'CONNECTING' && sawDisconnect))
+  const showTopics = surface === 'topics'
+  // The drive page (TeleopControls, 50 Hz send loop) is mounted exactly when !isMonitor && !showConnectScreen. Opening the workbench would
+  // unmount it with no stop sent, so the workbench is not offered then (header button and palette). Leaving it stays possible, and the
+  // connect screen and every read-only session can open it. Read-only: ROCO never sends a command of its own to cover this.
+  const canOpenWorkbench = isMonitor || showConnectScreen
   const [tourWasSeen] = useState(tourSeen)
   const tourDue = !tourWasSeen && !tourDismissed && !isImportOpen && isMonitor && monitor.hello !== null && !showConnectScreen && workspace === 'run'
   const anyDialogOpen = isSettingsOpen || isHelpOpen || isImportOpen || isAppearanceOpen || isPaletteOpen || tourManual || tourDue
 
   const goToWorkspace = useCallback((w: Workspace, focus?: string) => {
+    setSurface('g1')
     setWorkspace(w)
     if (focus) setFocusRequest({ id: focus })
   }, [])
@@ -441,6 +451,18 @@ export function App() {
     setIsSettingsOpen(false)
     setIsImportOpen(true)
   }, [])
+  const handleOpenWorkbench = useCallback(() => {
+    setMcapFile(null)
+    setSurface('topics')
+  }, [])
+  const handleOpenRecording = useCallback((file: File) => {
+    setMcapFile(file)
+    setSurface('topics')
+  }, [])
+  const handleLeaveWorkbench = useCallback(() => {
+    setMcapFile(null)
+    setSurface('g1')
+  }, [])
   const handleFilesDropped = useCallback((files: File[]) => {
     setIsSettingsOpen(false)
     setDroppedFiles(files)
@@ -494,12 +516,13 @@ export function App() {
     for (const n of TEXT_SCALES) list.push({ id: `text-${n}`, group: 'Text size', label: `${n}%`, keywords: 'font larger bigger', run: () => setTextScale(n) })
     for (const q of SCENE3D_PREFS) list.push({ id: `3d-${q.value}`, group: '3D view', label: q.label, keywords: 'quality performance fps off', run: () => setScene3d(q.value) })
     list.push({ id: 'reset-cols', group: 'Layout', label: 'Reset column widths', keywords: 'splitter resize', run: () => setSplit(layoutKey, null) })
+    if (surface === 'topics' || canOpenWorkbench) list.push({ id: 'topics', group: 'Open', label: surface === 'topics' ? 'G1 monitor' : 'Topic workbench', keywords: 'topics recording mcap ros fields plot', run: () => (surface === 'topics' ? handleLeaveWorkbench() : handleOpenWorkbench()) })
     list.push({ id: 'display', group: 'Open', label: 'Display settings', run: () => setIsAppearanceOpen(true) })
     list.push({ id: 'settings', group: 'Open', label: 'Settings: connection, robot model, protocol', run: () => setIsSettingsOpen(true) })
     list.push({ id: 'help', group: 'Open', label: 'Help: every action, keys and words', keywords: 'keyboard shortcuts glossary', hint: '?', run: () => setIsHelpOpen(true) })
     list.push({ id: 'reconnect', group: 'Connection', label: 'Reconnect to the bridge', run: () => telemetryService.reconnect() })
     return list
-  }, [isMonitor, activeProfile, replay, layoutKey, ui.sound, ui.speech, goToWorkspace, toggleReplay, handleToggleSound, handleToggleSpeech, handleAcknowledgeAll])
+  }, [isMonitor, activeProfile, replay, layoutKey, surface, canOpenWorkbench, handleOpenWorkbench, handleLeaveWorkbench, ui.sound, ui.speech, goToWorkspace, toggleReplay, handleToggleSound, handleToggleSpeech, handleAcknowledgeAll])
 
   const twin = (
     <div
@@ -640,10 +663,10 @@ export function App() {
   return (
     <div className="flex flex-col h-dvh w-screen bg-canvas text-ink overflow-hidden">
       <a
-        href={isMonitor ? '#workspace-panel' : '#teleop'}
+        href={showTopics ? '#topics' : showConnectScreen ? '#monitor' : isMonitor ? '#workspace-panel' : '#teleop'}
         className="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-accent focus:text-on-accent focus:font-semibold"
       >
-        {isMonitor ? 'Skip to the workspace' : 'Skip to drive controls'}
+        {showTopics ? 'Skip to the topic workbench' : showConnectScreen ? 'Skip to the start screen' : isMonitor ? 'Skip to the workspace' : 'Skip to drive controls'}
       </a>
 
       <StatusBar
@@ -661,8 +684,10 @@ export function App() {
       <AlertAnnouncer state={monitor} view={alertView} profile={activeProfile} sound={ui.sound} speech={ui.speech} limits={limitCues} />
 
       <WorkspaceBar
-        workspace={workspace}
+        workspace={showTopics ? null : workspace}
         onWorkspace={goToWorkspace}
+        onOpenTopics={showTopics ? handleLeaveWorkbench : canOpenWorkbench ? handleOpenWorkbench : undefined}
+        topicsOpen={showTopics}
         onOpenPalette={() => setIsPaletteOpen(true)}
         onOpenHelp={handleOpenHelp}
         onOpenDisplay={() => setIsAppearanceOpen(true)}
@@ -745,7 +770,19 @@ export function App() {
         </div>
       )}
 
-      {showConnectScreen && (
+      {showTopics && (
+        <Suspense
+          fallback={
+            <div role="status" className="flex-1 flex items-center justify-center text-sm text-ink-soft">
+              Loading the topic workbench…
+            </div>
+          }
+        >
+          <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
+        </Suspense>
+      )}
+
+      {showConnectScreen && !showTopics && (
         <ConnectScreen
           monitor={monitor}
           wsUrl={wsUrl}
@@ -753,13 +790,16 @@ export function App() {
           sample={telemetryService.isSample()}
           onRetry={handleReconnect}
           onPlaySample={handlePlaySample}
+          onOpenImport={handleOpenImport}
+          onOpenRecording={handleOpenRecording}
+          onOpenWorkbench={handleOpenWorkbench}
         />
       )}
 
       {/* From xl the page does not scroll: the workspace fills what is left, each column scrolls on its own, and the replay row and the
           timeline sit under it in a dock that is always on screen. Below xl everything is stacked in one scroll and the replay row sticks
           to the bottom edge. The order here is the order seen, so the keyboard goes cockpit, replay, timeline. */}
-      {!showConnectScreen && (
+      {!showConnectScreen && !showTopics && (
         <main className="flex-1 min-h-0 overflow-y-auto scroll-pb-24 xl:scroll-pb-0 p-3 flex flex-col gap-3">
           {workspace && !ui.intros.includes(workspace) && (
             <p role="note" className="shrink-0 flex items-center gap-2 rounded-lg border border-line bg-sunken/50 pl-3 pr-1 text-sm text-ink-soft">
