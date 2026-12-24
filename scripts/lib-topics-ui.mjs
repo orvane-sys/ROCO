@@ -928,6 +928,7 @@ export async function topicsMappingCases({ browser, url, check }) {
       check(await p.sees('The topic has no data yet.'), 'mapping: before the first message the page says the topic has no data yet')
       await rig.send()
       check(await p.sees(ALL), 'mapping: the 29 joints of the G1 are matched, all of them')
+      check(await p.sees('Joints: 29 of 29 linked', 1000), 'mapping: the heading of the joint table says how many are linked, not that they move')
       check(await p.sees(`Moved: ${first}, ${second}. The mapping goes by joint, so the 3D model is right; a program that reads the joints by number is not.`, 1000), 'mapping: the order audit names the two joints that changed places')
       const cells = await p.box.locator('tbody tr').evaluateAll((trs) => trs.map((t) => t.children[3].textContent))
       check(cells.length === 29 && cells[0] === '1 (moved)' && cells[1] === '0 (moved)' && cells.filter((c) => c.includes('moved')).length === 2 && cells[2] === '2', `mapping: the table marks those two and no other (${cells.slice(0, 4)})`)
@@ -1056,6 +1057,7 @@ export async function topicsMappingCases({ browser, url, check }) {
         await rig.send({}, '/arm/joint_states', model.slice(15))
         const n = model.length - 15
         check(await p.sees(`${29 - n} joints have no data from the topic and do not move: ${model.slice(0, 4).join(', ')}, ….`), `mapping: a topic with ${n} of the joints says how many do not move, and names them`)
+        check(await p.sees(`Joints: ${n} of 29 linked`, 1000), `mapping: the heading of the joint table then counts ${n} of 29 linked`)
         check((await p.row(first))[4] === 'No data: no topic joint is matched to it' && (await p.row(model[20]))[4] === 'Moving', `mapping: the table gives the reason for a joint without data (${await p.row(first)})`)
         check((await p.btn('Use this mapping').count()) === 1 && (await p.box.locator('canvas').count()) === 0, 'mapping: the mapping saved for the first topic is not used for the second')
       }
