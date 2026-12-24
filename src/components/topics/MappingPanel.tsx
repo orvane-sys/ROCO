@@ -360,7 +360,7 @@ function JointTable({ joints, links, sample, silent, inFile }: { joints: readonl
       {coverage.extra.length > 0 && <p className="break-words">Topic joints that move nothing here: {listNames(coverage.extra, 8)}.</p>}
       <details>
         <summary className="cursor-pointer min-h-6 font-semibold text-ink">
-          Joints: {coverage.moving} of {joints.length} move
+          Joints: {coverage.moving} of {joints.length} linked
         </summary>
         <div className="relative overflow-x-auto" tabIndex={0} role="group" aria-label="Joints of the model, scrolls sideways">
           <table className="w-full text-xs">

@@ -182,7 +182,7 @@ export async function openMapping(browser, url, width, height, theme, { choose =
   if (choose) {
     await rig.pick(JOINT_TOPIC, 1)
     await rig.send()
-    await page.getByText('All 29 joints move with the topic.').waitFor({ timeout: 10000 }).catch(() => {})
+    await page.getByText('All 29 joints are linked to the topic.').waitFor({ timeout: 10000 }).catch(() => {})
   }
   return rig
 }
@@ -895,7 +895,7 @@ const partsOf = (page) => {
 
 export async function topicsMappingCases({ browser, url, check }) {
   const F = await fixtures()
-  const ALL = 'All 29 joints move with the topic.'
+  const ALL = 'All 29 joints are linked to the topic.'
   const FROM = `From topic ${JOINT_TOPIC}`
   const LAST = `Last values from topic ${JOINT_TOPIC}`
   /** Sends the first frames of the sample recording to the page's own socket, as the bridge sends the G1's. */
@@ -928,6 +928,7 @@ export async function topicsMappingCases({ browser, url, check }) {
       check(await p.sees('The topic has no data yet.'), 'mapping: before the first message the page says the topic has no data yet')
       await rig.send()
       check(await p.sees(ALL), 'mapping: the 29 joints of the G1 are matched, all of them')
+      check(await p.sees('Joints: 29 of 29 linked', 1000), 'mapping: the heading of the joint table says how many are linked, not that they move')
       check(await p.sees(`Moved: ${first}, ${second}. The mapping goes by joint, so the 3D model is right; a program that reads the joints by number is not.`, 1000), 'mapping: the order audit names the two joints that changed places')
       const cells = await p.box.locator('tbody tr').evaluateAll((trs) => trs.map((t) => t.children[3].textContent))
       check(cells.length === 29 && cells[0] === '1 (moved)' && cells[1] === '0 (moved)' && cells.filter((c) => c.includes('moved')).length === 2 && cells[2] === '2', `mapping: the table marks those two and no other (${cells.slice(0, 4)})`)
@@ -1056,6 +1057,7 @@ export async function topicsMappingCases({ browser, url, check }) {
         await rig.send({}, '/arm/joint_states', model.slice(15))
         const n = model.length - 15
         check(await p.sees(`${29 - n} joints have no data from the topic and do not move: ${model.slice(0, 4).join(', ')}, ….`), `mapping: a topic with ${n} of the joints says how many do not move, and names them`)
+        check(await p.sees(`Joints: ${n} of 29 linked`, 1000), `mapping: the heading of the joint table then counts ${n} of 29 linked`)
         check((await p.row(first))[4] === 'No data: no topic joint is matched to it' && (await p.row(model[20]))[4] === 'Moving', `mapping: the table gives the reason for a joint without data (${await p.row(first)})`)
         check((await p.btn('Use this mapping').count()) === 1 && (await p.box.locator('canvas').count()) === 0, 'mapping: the mapping saved for the first topic is not used for the second')
       }
@@ -1185,7 +1187,7 @@ export async function topicsMappingCases({ browser, url, check }) {
       await importRobot('lift_bot')
       await r.pick(JOINT_TOPIC, 1)
       await r.send({ 'robot/shoulder': 0.3, 'robot/lift': 0.1 }, JOINT_TOPIC, ['robot/lift', 'robot/shoulder'])
-      check(await q.sees('All 2 joints move with the topic.'), 'mapping, imported: a prefix and a missing _joint are matched')
+      check(await q.sees('All 2 joints are linked to the topic.'), 'mapping, imported: a prefix and a missing _joint are matched')
       check((await q.shows('lift_joint', '0.1000 m')) && (await q.shows('shoulder_joint', '0.300 rad')), 'mapping, imported: the sliding joint is read in metres, the turning one in radians')
       await q.btn('Use this mapping').click()
       await menu.getByLabel('Layout name').fill('Arm')
@@ -1562,7 +1564,7 @@ export async function topicsPlaybackPoseCases({ browser, url, check }) {
     await p.is('Paused')
     check((await rig.topic.inputValue()) === '', 'pose from a recording: no topic is chosen by itself')
     await rig.topic.selectOption(JOINT_TOPIC)
-    check(await m.sees('All 29 joints move with the topic.'), 'pose from a recording: the 29 joints are matched')
+    check(await m.sees('All 29 joints are linked to the topic.'), 'pose from a recording: the 29 joints are matched')
     check(await m.says(FROM), `pose from a recording: the mapping saved for the bridge's topic is in use (${await m.badge()})`)
 
     // b. paused is not silent: only the file's own time counts
@@ -1653,7 +1655,7 @@ async function sampleCases({ browser, url, check }) {
     check((await p.is('Paused')) && (await says('workbench-sample.mcap: 2 topics, 1002 messages over 20.0 s')), 'sample recording: the button opens it, paused')
     check((await button.count()) === 0, 'sample recording: the button is gone while a recording is open')
     await page.getByRole('combobox', { name: 'Joint topic' }).selectOption(JOINT_TOPIC)
-    check(await m.sees('All 29 joints move with the topic.'), 'sample recording: all 29 joints are linked')
+    check(await m.sees('All 29 joints are linked to the topic.'), 'sample recording: all 29 joints are linked')
     await m.btn('Use this mapping').click()
     check((await m.loaded()) && (await m.says(`From topic ${JOINT_TOPIC}`)), 'sample recording: it moves the 3D model')
 
