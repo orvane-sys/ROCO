@@ -38,6 +38,13 @@ async function open(width, height, prefs = SEEN_ALL) {
   page.errors = errors
   return page
 }
+/** A module of the page, bundled so that this script can call it. */
+async function bundled(path) {
+  const b = await rolldown({ input: new URL(path, import.meta.url).pathname, logLevel: 'silent' })
+  const { output } = await b.generate({ format: 'esm' })
+  await b.close()
+  return import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
+}
 const tab = async (page, name) => {
   await page.getByRole('tab', { name }).click()
   await page.waitForTimeout(500)
@@ -168,7 +175,7 @@ try {
       alertButton.lastElementChild.textContent =
         '2 critical · 1 abort check tripped · 1 guided-check limit crossed · 3 warnings first: Left ankle motor current above its limit (after Passive, 4 shelved)'
       const rates = group.nextElementSibling
-      rates.classList.remove('max-lg:hidden')
+      rates.classList.remove('@max-[62rem]:hidden')
       rates.lastElementChild.textContent = 'state 1054 Hz · cmd 925 Hz LOST'
       // A real pack reports volts and percent: the chip then holds the long text from md and the percent below it.
       for (const chip of document.querySelectorAll('[aria-label^="Battery"]')) {
@@ -355,23 +362,47 @@ try {
 
   // 7b. The header with text at 130 %, on a phone and at 640 px: the connection word is readable whatever it says, the robot button and
   // the ping are on screen, and on the G1 monitor so are the controller state and the alert button, also with a long state name;
-  // a short state name is not cut.
+  // a short state name is not cut (at 640 px with the state lost it may be). From 1024 px, at both text sizes, the alert button also shows its first words and nothing lies over it.
+  // The last view is the monitor on a bridge that no longer gets the robot's state, so the header says LOST.
   section('7b', async () => {
     const source = readFileSync(new URL('../src/components/StatusBar.tsx', import.meta.url), 'utf8')
     const words = [...new Set([...source.matchAll(/\bword: '([^']+)'/g)].map((m) => m[1]))]
     check(['OFFLINE', 'CONNECTING', 'HALT', 'LIVE', 'SAMPLE', 'REPLAY', 'ROBOT', 'SIM'].every((w) => words.includes(w)), `the connection words are read from StatusBar.tsx (${words.join(', ')})`)
+    const { parseSample } = await bundled('../src/services/recordedBridge.ts')
+    const sample = parseSample(new Uint8Array(gunzipSync(readFileSync(new URL('../dist/demo/g1-sample.rocodemo.gz', import.meta.url)))))
+    const openLost = async () => {
+      const page = await browser.newPage({ viewport: { width: 1440, height: 900 } })
+      page.errors = []
+      page.on('pageerror', (e) => page.errors.push(String(e)))
+      await guardCsp(page)
+      await page.addInitScript(() => localStorage.setItem('roco.tour.v1', '1'))
+      const live = { ...JSON.parse(sample.greeting[0]), source: 'sim', readOnly: true }
+      delete live.demo
+      const frames = sample.snapshots[Math.floor(sample.snapshots.length / 2)].map((f) => (typeof f === 'string' ? f.replace(/"lowstateAgeMs":[^,}]+/, '"lowstateAgeMs":4000') : Buffer.from(f)))
+      await page.routeWebSocket(/:18797\//, (ws) => {
+        for (const m of [JSON.stringify(live), ...frames]) ws.send(m)
+        const timer = setInterval(() => frames.forEach((f) => ws.send(f)), 100)
+        page.once('close', () => clearInterval(timer))
+      })
+      await page.goto(url.replace('?demo=1', '?ws=' + encodeURIComponent('ws://127.0.0.1:18797/')))
+      await page.locator('header').getByText('LOST', { exact: true }).waitFor({ timeout: PAGE_READY_MS })
+      return page
+    }
     const views = [
       ['start screen', false, () => openStart(browser, url, 1440, 900)],
       ['workbench with a recording', false, async () => openRecording(browser, url, 1440, 900, await playable())],
       ['workbench on a live bridge', true, async () => openLive(browser, url, 1440, 900, await newBridge([{ id: 1, topic: '/one', encoding: 'cdr', schemaName: 'std_msgs/msg/String', schema: 'string data', schemaEncoding: 'ros2msg' }]))],
       ['G1 monitor', true, () => open(1440, 900)],
+      ['G1 monitor, state lost', true, openLost],
     ]
+    const large = [[320, 130], [640, 130]]
+    const wide = [[1024, 100], [1024, 130], [1280, 100], [1280, 130], [1366, 100], [1366, 130]]
     for (const [view, monitor, load] of views) {
       const page = await load()
-      // what the text size setting does (services/uiPrefs.ts)
-      await page.evaluate(() => (document.documentElement.style.fontSize = '130%'))
-      for (const w of [320, 640]) {
+      for (const [w, percent] of monitor ? [...large, ...wide] : large) {
         await page.setViewportSize({ width: w, height: 800 })
+        // what the text size setting does (services/uiPrefs.ts)
+        await page.evaluate((p) => (document.documentElement.style.fontSize = `${p}%`), percent)
         for (const state of monitor ? ['Velocity', 'Mimic_Dance_102'] : [null]) {
           await page.waitForTimeout(150)
           const seen = await page.evaluate(({ words, state }) => {
@@ -383,6 +414,7 @@ try {
             if (state) {
               chipOfState.children[1].textContent = state
               if (chipOfState.children[2]) chipOfState.children[2].textContent = '20.2 s'
+              if (state !== 'Velocity') alerts.lastElementChild.textContent = '2 critical · 1 abort check tripped · 3 warnings first: Left ankle motor current above its limit'
             }
             const style = getComputedStyle(header)
             const box = header.getBoundingClientRect()
@@ -407,19 +439,32 @@ try {
             const name = chipOfState?.children[1]
             const icon = alerts?.querySelector('svg').getBoundingClientRect()
             const button = alerts?.getBoundingClientRect()
+            // the first ten letters ("2 critical") and the dots after them fit in the button, and all of the button can be seen
+            const says = alerts?.lastElementChild
+            let words10 = 0
+            if (says) {
+              const range = document.createRange()
+              range.setStart(says.firstChild, 0)
+              range.setEnd(says.firstChild, 10)
+              words10 = range.getBoundingClientRect().width + parseFloat(getComputedStyle(says).fontSize)
+            }
             return {
               monitor: group !== null,
+              says: !says || words10 <= says.clientWidth,
+              over: !alerts || Array.from({ length: 9 }, (_, i) => document.elementFromPoint(button.left + (button.width * (i + 0.5)) / 9, button.top + button.height / 2)).every((e) => alerts.contains(e)),
               hidden: [...hidden],
               off: [...off],
               nameCut: name ? name.scrollWidth > name.clientWidth : false,
               icon: !alerts || (icon.width >= 16 && icon.left >= button.left && icon.right <= button.right),
             }
           }, { words, state })
-          const at = `${view} at ${w}, text at 130 %${state ? `, state ${state}` : ''}`
+          const at = `${view} at ${w}, text at ${percent} %${state ? `, state ${state}` : ''}`
           check(seen.monitor === monitor, `${at}: the header is the ${monitor ? "monitor's" : "start screen's"}`)
           check(seen.hidden.length === 0, `${at}: every connection word is readable (not: ${seen.hidden.join(', ') || 'none'})`)
           if (monitor) check(seen.icon, `${at}: the alert button shows its whole icon`)
-          if (state === 'Velocity') check(!seen.nameCut, `${at}: the state's name is not cut`)
+          if (monitor) check(seen.over, `${at}: nothing lies over the alert button`)
+          if (monitor && w >= 1024) check(seen.says, `${at}: the alert button shows its first words`)
+          if (state === 'Velocity' && (w !== 640 || view !== 'G1 monitor, state lost')) check(!seen.nameCut, `${at}: the state's name is not cut`)
           check(seen.off.length === 0, `${at}: everything in the header is on screen (off: ${seen.off.join(', ') || 'none'})`)
         }
       }
@@ -1271,10 +1316,7 @@ try {
   // the drive panel's 50 Hz loop must not reach it in the gap after the socket opens (the fake bridge waits 1 s before it speaks).
   // A drive bridge (tools/sim-drive: no hello) still gets the drive commands once its first robot frame has come.
   section('11', async () => {
-    const b = await rolldown({ input: new URL('../src/services/recordedBridge.ts', import.meta.url).pathname, logLevel: 'silent' })
-    const { output } = await b.generate({ format: 'esm' })
-    await b.close()
-    const { parseSample } = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
+    const { parseSample } = await bundled('../src/services/recordedBridge.ts')
     // a plain Uint8Array: a Node Buffer's slice() shares memory, so each frame would be the whole recording
     const sample = parseSample(new Uint8Array(gunzipSync(readFileSync(new URL('../dist/demo/g1-sample.rocodemo.gz', import.meta.url)))))
     const live = { ...JSON.parse(sample.greeting[0]), source: 'sim', readOnly: true }

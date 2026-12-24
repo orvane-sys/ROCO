@@ -150,26 +150,26 @@ export function StatusBar({
   const SrcIcon = src.Icon
 
   return (
-    <header data-tour="bar" className="border-b border-line/80 bg-sunken/80 backdrop-blur-md px-3 lg:px-4 py-2 flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2 z-20 shrink-0">
+    <header data-tour="bar" className="@container border-b border-line/80 bg-sunken/80 backdrop-blur-md px-3 lg:px-4 py-2 flex flex-wrap sm:flex-nowrap items-center gap-x-3 gap-y-2 z-20 shrink-0">
       <h1 className="text-ink flex items-center gap-2 mr-1 shrink-0">
         <RocoMark className="w-8 h-8 shrink-0" />
         <RocoWordmark className="w-16 h-3.5 shrink-0" />
         <span className="sr-only">ROCO</span>
       </h1>
 
-      <div role="status" aria-live="polite" title={src.detail ? `${src.word} ${src.detail}` : undefined} className={cn(chip, TONE[src.tone], 'font-mono font-bold max-lg:shrink-0 lg:min-w-0')}>
+      <div role="status" aria-live="polite" title={src.detail ? `${src.word} ${src.detail}` : undefined} className={cn(chip, TONE[src.tone], 'font-mono font-bold shrink-0', src.detail && 'min-w-0 basis-38 grow max-w-max')}>
         <SrcIcon className={cn('w-4 h-4 shrink-0', status === 'CONNECTING' && 'motion-safe:animate-spin')} aria-hidden="true" />
         <span className="shrink-0">{src.word}</span>
-        {src.detail && <span className="font-normal opacity-90 hidden lg:inline min-w-0 truncate">{src.detail}</span>}
+        {src.detail && <span className="font-normal opacity-90 hidden @min-[62rem]:inline min-w-0 truncate">{src.detail}</span>}
       </div>
 
       {isMonitor ? (
         <>
           {/* Frame round the two things to read first: the state and the abort status. */}
           <div role="group" aria-label="Robot state and alert status" className="flex items-center gap-2 rounded-xl border-2 border-accent p-1 min-w-0">
-          {/* Below lg the alert button takes the room the state leaves: its text shortens first, then the state's name, and its icon always stays. */}
-          <div className={cn(chip, TONE.neutral, 'gap-3 max-lg:min-w-0 lg:shrink-0')}>
-            <span className="text-xs text-ink-muted max-lg:sr-only">Controller state</span>
+          {/* The alert button takes the room the state leaves. When there is too little, its text shortens first, then the state's name; its icon always stays, from lg with some words. */}
+          <div className={cn(chip, TONE.neutral, 'gap-3 min-w-0')}>
+            <span className="text-xs text-ink-muted @max-[78rem]:sr-only">Controller state</span>
             <span className="text-lg font-semibold leading-tight truncate max-w-[12rem]" title={fsm.state ?? undefined}>
               {fsm.state ?? 'Unknown'}
             </span>
@@ -181,10 +181,10 @@ export function StatusBar({
             type="button"
             onClick={onShowAlerts}
             title={`${alertsText}${firstTitle && parts.length ? `, first: ${firstTitle}` : ''}${extra.length ? ` (${extra.join(', ')})` : ''}`}
-            className={cn(chip, 'cursor-pointer hover:border-line-hot font-semibold max-lg:min-w-10 max-lg:basis-10 max-lg:grow max-lg:shrink-0 max-lg:max-w-max lg:min-w-0', crit ? TONE.crit : warn ? TONE.warn : TONE.neutral)}
+            className={cn(chip, 'cursor-pointer hover:border-line-hot font-semibold min-w-10 lg:min-w-40 basis-10 grow shrink-0 max-w-max', crit ? TONE.crit : warn ? TONE.warn : TONE.neutral)}
             aria-label={`${alertsText}${firstTitle && parts.length ? ` first: ${firstTitle}` : ''}${extra.length ? ` (${extra.join(', ')})` : ''}, ${stageStops && !counts.critical && !counts.warn && !abortTrips ? 'show guided checks' : 'show alerts'}`}
           >
-            {crit ? <AlertOctagon className="w-4 h-4 shrink-0" aria-hidden="true" /> : warn ? <AlertTriangle className="w-4 h-4 max-lg:shrink-0" aria-hidden="true" /> : <CheckCircle2 className={cn('w-4 h-4 max-lg:shrink-0', aux ? 'text-ok' : 'text-ink-muted')} aria-hidden="true" />}
+            {crit ? <AlertOctagon className="w-4 h-4 shrink-0" aria-hidden="true" /> : warn ? <AlertTriangle className="w-4 h-4 shrink-0" aria-hidden="true" /> : <CheckCircle2 className={cn('w-4 h-4 shrink-0', aux ? 'text-ok' : 'text-ink-muted')} aria-hidden="true" />}
             <span className="min-w-0 truncate" aria-hidden="true">
               {alertsText}
               {firstTitle && parts.length > 0 && <span className="font-normal hidden lg:inline"> first: {firstTitle}</span>}
@@ -193,10 +193,11 @@ export function StatusBar({
           </button>
           </div>
 
-          <div className={cn(chip, stateLost ? TONE.crit : TONE.neutral, 'font-mono tabular-nums shrink-0', !stateLost && 'max-lg:hidden')} role="group" aria-label={link ? (replayIdle ? 'Rates not shown while the replay is not playing' : `Robot state ${link.lowstateHz.toFixed(0)} hertz, commands ${link.lowcmdHz.toFixed(0)} hertz${stateLost ? ', state lost' : ''}`) : 'Link: no data'}>
+          {/* 62rem is the header's inside at 1024 px with normal text: narrower, or with larger text, the rates give their room to the alerts, and only a lost state shows. */}
+          <div className={cn(chip, stateLost ? TONE.crit : TONE.neutral, 'font-mono tabular-nums shrink-0', !stateLost && '@max-[62rem]:hidden')} role="group" aria-label={link ? (replayIdle ? 'Rates not shown while the replay is not playing' : `Robot state ${link.lowstateHz.toFixed(0)} hertz, commands ${link.lowcmdHz.toFixed(0)} hertz${stateLost ? ', state lost' : ''}`) : 'Link: no data'}>
             <Radio className="w-4 h-4" aria-hidden="true" />
             <span aria-hidden="true">
-              {link ? (replayIdle ? 'state — Hz · cmd — Hz' : `state ${link.lowstateHz.toFixed(0)} Hz · cmd ${link.lowcmdHz.toFixed(0)} Hz`) : 'no link data'}
+              {link ? (replayIdle ? 'state — Hz · cmd — Hz' : <>state<span className="@max-[62rem]:hidden">{` ${link.lowstateHz.toFixed(0)} Hz · cmd ${link.lowcmdHz.toFixed(0)} Hz`}</span></>) : 'no link data'}
             </span>
             {stateLost && <span aria-hidden="true">LOST</span>}
           </div>
