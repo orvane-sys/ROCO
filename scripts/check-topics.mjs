@@ -1229,7 +1229,7 @@ run().catch((e) => { window.__out = { error: String(e) } })
   const cov0 = T.coverageOf(joints, links4, null)
   check(cov0.moving === 0 && cov0.rows.every((r) => r.why === 'the topic has no data yet' && r.value === null) && T.coverageNote(cov0, null) === 'The topic has no data yet.', 'coverage: before the first message no joint is said to move')
   const g1Sample = { names: g1Names, positions: new Float64Array(29) }
-  check(T.coverageNote(T.coverageOf(G1, all29, g1Sample), g1Sample) === 'All 29 joints move with the topic.', 'coverage: all 29 joints of the G1')
+  check(T.coverageNote(T.coverageOf(G1, all29, g1Sample), g1Sample) === 'All 29 joints are linked to the topic.', 'coverage: all 29 joints of the G1')
   check(T.coverageNote(T.coverageOf(joints, [], { names: [], positions: [] }), { names: [], positions: [] }).includes('name no joints'), 'coverage: messages that name no joints are not called missing data')
 
   // the order audit (P6)

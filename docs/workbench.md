@@ -22,7 +22,8 @@ ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
 
 - **On the start screen,** under "What do you want to look at?", press **Open a recording** or **Topic workbench** on the
   *A recording* card.
-- **In the top bar,** press the **Topics** button (on windows at least 1024 px wide). **G1 monitor** goes back.
+- **In the top bar,** press the **Topics** button. It is there on windows at least 1024 px wide, and shows only its icon below
+  1536 px. The same button, then named **G1 monitor**, goes back.
 - **From the command palette** (`Ctrl+K`), choose *Topic workbench*.
 
 ## Recordings

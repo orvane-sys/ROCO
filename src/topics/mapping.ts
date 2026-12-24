@@ -257,7 +257,7 @@ export function coverageNote(c: Coverage, sample: JointSample | null): string {
   if (sample.names.length === 0) return 'The topic’s messages name no joints, so none can be matched.'
   const still = c.rows.filter((r) => r.why !== '').map((r) => r.joint)
   const n = still.length
-  if (n === 0) return `All ${c.rows.length} joints move with the topic.`
+  if (n === 0) return `All ${c.rows.length} joints are linked to the topic.`
   return `${n} joint${n === 1 ? ' has' : 's have'} no data from the topic and ${n === 1 ? 'does' : 'do'} not move: ${listNames(still)}.`
 }
 

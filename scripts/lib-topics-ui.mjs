@@ -182,7 +182,7 @@ export async function openMapping(browser, url, width, height, theme, { choose =
   if (choose) {
     await rig.pick(JOINT_TOPIC, 1)
     await rig.send()
-    await page.getByText('All 29 joints move with the topic.').waitFor({ timeout: 10000 }).catch(() => {})
+    await page.getByText('All 29 joints are linked to the topic.').waitFor({ timeout: 10000 }).catch(() => {})
   }
   return rig
 }
@@ -895,7 +895,7 @@ const partsOf = (page) => {
 
 export async function topicsMappingCases({ browser, url, check }) {
   const F = await fixtures()
-  const ALL = 'All 29 joints move with the topic.'
+  const ALL = 'All 29 joints are linked to the topic.'
   const FROM = `From topic ${JOINT_TOPIC}`
   const LAST = `Last values from topic ${JOINT_TOPIC}`
   /** Sends the first frames of the sample recording to the page's own socket, as the bridge sends the G1's. */
@@ -1185,7 +1185,7 @@ export async function topicsMappingCases({ browser, url, check }) {
       await importRobot('lift_bot')
       await r.pick(JOINT_TOPIC, 1)
       await r.send({ 'robot/shoulder': 0.3, 'robot/lift': 0.1 }, JOINT_TOPIC, ['robot/lift', 'robot/shoulder'])
-      check(await q.sees('All 2 joints move with the topic.'), 'mapping, imported: a prefix and a missing _joint are matched')
+      check(await q.sees('All 2 joints are linked to the topic.'), 'mapping, imported: a prefix and a missing _joint are matched')
       check((await q.shows('lift_joint', '0.1000 m')) && (await q.shows('shoulder_joint', '0.300 rad')), 'mapping, imported: the sliding joint is read in metres, the turning one in radians')
       await q.btn('Use this mapping').click()
       await menu.getByLabel('Layout name').fill('Arm')
@@ -1562,7 +1562,7 @@ export async function topicsPlaybackPoseCases({ browser, url, check }) {
     await p.is('Paused')
     check((await rig.topic.inputValue()) === '', 'pose from a recording: no topic is chosen by itself')
     await rig.topic.selectOption(JOINT_TOPIC)
-    check(await m.sees('All 29 joints move with the topic.'), 'pose from a recording: the 29 joints are matched')
+    check(await m.sees('All 29 joints are linked to the topic.'), 'pose from a recording: the 29 joints are matched')
     check(await m.says(FROM), `pose from a recording: the mapping saved for the bridge's topic is in use (${await m.badge()})`)
 
     // b. paused is not silent: only the file's own time counts
@@ -1653,7 +1653,7 @@ async function sampleCases({ browser, url, check }) {
     check((await p.is('Paused')) && (await says('workbench-sample.mcap: 2 topics, 1002 messages over 20.0 s')), 'sample recording: the button opens it, paused')
     check((await button.count()) === 0, 'sample recording: the button is gone while a recording is open')
     await page.getByRole('combobox', { name: 'Joint topic' }).selectOption(JOINT_TOPIC)
-    check(await m.sees('All 29 joints move with the topic.'), 'sample recording: all 29 joints are linked')
+    check(await m.sees('All 29 joints are linked to the topic.'), 'sample recording: all 29 joints are linked')
     await m.btn('Use this mapping').click()
     check((await m.loaded()) && (await m.says(`From topic ${JOINT_TOPIC}`)), 'sample recording: it moves the 3D model')
 
