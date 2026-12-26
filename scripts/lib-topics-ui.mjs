@@ -1022,8 +1022,11 @@ export async function topicsMappingCases({ browser, url, check }) {
         const held = await settled(p.view)
         // the same values once more: the robot stands still, but the topic is alive
         await rig.send({ left_knee_joint: 0.1 })
-        check((await p.says(FROM)) && (await picture(p.view)).equals(held), `mapping: a message with the same values makes the view say "From topic" again, and nothing moves (${await p.badge()})`)
-        check((await p.row('left_knee_joint'))[4] === 'Receiving', `mapping: the row of a knee that stands still then says "Receiving" (${await p.row('left_knee_joint')})`)
+        const alive = await p.says(FROM)
+        // read before the picture: on a slow computer that takes over 2 s, and then the topic is rightly called silent again
+        const knee = await p.row('left_knee_joint')
+        check(alive && (await picture(p.view)).equals(held), `mapping: a message with the same values makes the view say "From topic" again, and nothing moves (${await p.badge()})`)
+        check(knee[4] === 'Receiving', `mapping: the row of a knee that stands still then says "Receiving" (${knee})`)
         await rig.send({ left_knee_joint: 0.2 })
         check((await p.shows('left_knee_joint', '0.300 rad')) && !(await p.box.innerText()).includes('has sent nothing') && (await p.row('left_knee_joint'))[4] === 'Receiving', 'mapping: a new message takes that back')
       }
