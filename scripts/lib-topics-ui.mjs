@@ -439,10 +439,10 @@ export async function topicsInspectorCases({ browser, url, check }) {
       check((await page.getByRole('button', { name: 'Plot ok', exact: true }).count()) === 1, 'plot: a boolean is offered (it plots as 0 and 1)')
       check((await page.locator('li[data-series]').count()) === 2 && (await page.getByRole('button', { name: 'Plotted x', exact: true }).isDisabled()), 'plot: x and yaw were added by a click each, and x now says Plotted')
       await page.getByRole('button', { name: 'Plot nested.a', exact: true }).click()
-      await page.waitForTimeout(300)
+      await series('nested.a').first().waitFor({ timeout: 5000 }).catch(() => {})
       check((await page.locator('li[data-series]').count()) === 3 && (await series('nested.a').count()) === 1, `plot: a click on a nested number adds a third series (${await page.locator('li[data-series]').count()})`)
       await page.getByRole('button', { name: /^Remove .*nested\.a/ }).click()
-      await page.waitForTimeout(300)
+      await series('nested.a').first().waitFor({ state: 'detached', timeout: 5000 }).catch(() => {})
       check((await page.locator('li[data-series]').count()) === 2, `plot: Remove takes the series away (${await page.locator('li[data-series]').count()})`)
 
       // the plotted values, as drawn, against numbers worked out by hand (x counts up by 1 every 0.05 s)
@@ -746,6 +746,8 @@ export async function topicsSavedLayoutCases({ browser, url, check }) {
         await btn('Apply').click()
         await settle()
         await rig.publish(10)
+        // the plot shows them one update later
+        for (const end = Date.now() + 5000; Date.now() < end && (await heldNow()) < 10; ) await sleep(40)
         const heldA = await heldNow()
         const from3 = fake.allFrames().length
         await pick.selectOption('Slow')
@@ -1484,7 +1486,8 @@ export async function topicsPlaybackReadingCases({ browser, url, check }) {
     await p.row.waitFor({ timeout: 15000 })
     check(await p.slider.isDisabled(), 'reading: the slider is off while the file is read')
     check(/Reading the file, \d+ %\. Jumping is available when that is done\./.test(await p.row.innerText()), 'reading: the row says why')
-    check(/no-index\.mcap: reading the file; \d+ topics so far\./.test(await page.locator('#topics').innerText()), 'reading: the status line says so too')
+    // the row can be there one update (50 ms) before the sentence
+    check(await p.until(async () => /no-index\.mcap: reading the file; \d+ topics so far\./.test(await page.locator('#topics').innerText())), 'reading: the status line says so too')
     await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
     await p.btn('Play').click()
     await page.locator('[data-value=x]').waitFor({ timeout: 8000 })
