@@ -10,6 +10,8 @@ import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, drawCheaply, guardCsp, openImportReport, runSections, startBrowser, tally } from './lib-browser.mjs'
+import { headerSourceCases, headerSourceLiveCases, headerSourceSizeCases } from './lib-header-source.mjs'
+import { backToMonitorCases, missingPartCases, missingReaderCases, missingWorkbenchCases, reloadAddressCases, reloadAsksFirstCases, reloadSentenceCases } from './lib-missing-parts.mjs'
 import { newBridge, openLive, openRecording, openStart, playable, topicsLayoutCases, topicsMappingCases, topicsPlaybackCases, topicsPlaybackPoseCases, topicsPlaybackPoseEndCases, topicsPlaybackReadingCases, topicsPlaybackSizeCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
@@ -388,10 +390,17 @@ try {
       await page.locator('header').getByText('LOST', { exact: true }).waitFor({ timeout: PAGE_READY_MS })
       return page
     }
+    const one = [{ id: 1, topic: '/one', encoding: 'cdr', schemaName: 'std_msgs/msg/String', schema: 'string data', schemaEncoding: 'ros2msg' }]
     const views = [
       ['start screen', false, () => openStart(browser, url, 1440, 900)],
       ['workbench with a recording', false, async () => openRecording(browser, url, 1440, 900, await playable())],
-      ['workbench on a live bridge', true, async () => openLive(browser, url, 1440, 900, await newBridge([{ id: 1, topic: '/one', encoding: 'cdr', schemaName: 'std_msgs/msg/String', schema: 'string data', schemaEncoding: 'ros2msg' }]))],
+      ['workbench on a live bridge', true, async () => openLive(browser, url, 1440, 900, await newBridge(one))],
+      ['workbench with a recording on a live robot', true, async () => {
+        const page = await openLive(browser, url, 1440, 900, await newBridge(one, { source: 'robot', iface: 'eth0' }))
+        await page.locator('#topics input[type=file][accept=".mcap"]').setInputFiles({ name: 'walk.mcap', mimeType: 'application/octet-stream', buffer: await playable() })
+        await page.getByRole('button', { name: 'Close the recording' }).waitFor()
+        return page
+      }],
       ['G1 monitor', true, () => open(1440, 900)],
       ['G1 monitor, state lost', true, openLost],
     ]
@@ -472,6 +481,12 @@ try {
       await page.close()
     }
   })
+
+  // 7c. The line above the workbench while a recording is open: whose state and alerts the header shows, and which recording the workbench
+  // shows (scripts/lib-header-source.mjs). The header itself stays as it is without a recording.
+  section('7c.1', () => headerSourceCases({ browser, url, check }))
+  section('7c.2', () => headerSourceLiveCases({ browser, url, check }))
+  section('7c.3', () => headerSourceSizeCases({ browser, url, check }))
 
   // 8. Every palette command has a control on screen (src/config/actions.ts says where): visible on its workspace, or in its dialog.
   section('8', async () => {
@@ -1472,6 +1487,16 @@ try {
   section('18', () => topicsPlaybackPoseCases({ browser, url, check }))
   section('18.2', () => topicsPlaybackPoseEndCases({ browser, url, check }))
   section('19', () => topicsPlaybackSizeCases({ browser, url, check }))
+
+  // 20. A part of the page that cannot be loaded, as after an update of ROCO while the page was open (scripts/lib-missing-parts.mjs): the header, the
+  // robot's state and the alerts stay, the message says what a reload does, and the reload loses neither the page nor a secret.
+  section('20.1', () => missingWorkbenchCases({ browser, url, check }))
+  section('20.2', () => missingPartCases({ browser, url, check }))
+  section('20.3', () => missingReaderCases({ browser, url, check }))
+  section('20.4', () => reloadAsksFirstCases({ browser, url, check }))
+  section('20.5', () => reloadAddressCases({ browser, url, check }))
+  section('20.6', () => reloadSentenceCases({ browser, url, check }))
+  section('20.7', () => backToMonitorCases({ browser, url, check }))
 
   await runSections('check-layout', sections, check)
 } finally {

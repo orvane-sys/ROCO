@@ -34,11 +34,12 @@ import {
 } from '../../topics/mapping'
 import { setTopicPose, stopTopicPose } from '../../topics/topicPose'
 import { downloadText, fileStamp } from '../../utils/download'
+import { loadPart } from '../../utils/loadPart'
 import type { SceneQuality } from '../DigitalTwin'
 import { ErrorBoundary } from '../ErrorBoundary'
 import { useThrottled } from './useThrottled'
 
-const DigitalTwin = lazy(() => import('../DigitalTwin').then((m) => ({ default: m.DigitalTwin })))
+const DigitalTwin = lazy(() => loadPart(() => import('../DigitalTwin')).then((m) => ({ default: m.DigitalTwin })))
 
 /** The table of joints is drawn at most this often, whatever the rate of the topic. The 3D view does not wait for it. */
 const TABLE_EVERY_MS = 250
@@ -316,9 +317,9 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
         <>
           {inUse && (
             <div className="h-[26rem]">
-              <ErrorBoundary label="The 3D view">
+              <ErrorBoundary label="The 3D view" inWorkbench>
                 <Suspense fallback={<div role="status" className="h-full flex items-center justify-center text-sm text-ink-soft">Loading 3D view…</div>}>
-                  <DigitalTwin status={status} activeProfile={profile} quality={quality} canPose={canPose} onFilesDropped={onFilesDropped} />
+                  <DigitalTwin status={status} activeProfile={profile} quality={quality} canPose={canPose} onFilesDropped={onFilesDropped} inWorkbench />
                 </Suspense>
               </ErrorBoundary>
             </div>
@@ -385,7 +386,7 @@ function JointTable({ joints, links, sample, silent, inFile }: { joints: readonl
                     <td className={`${cell} font-mono`}>{r.source ?? '—'}</td>
                     <td className={cell}>{o.dataIndex === null ? '—' : `${o.dataIndex}${o.moved ? ' (moved)' : ''}`}</td>
                     <td className={`${cell} font-mono whitespace-nowrap`}>{r.value === null ? '—' : fmt(r.value, joints[i].slides)}</td>
-                    <td className={cell}>{r.why ? `No data: ${r.why}` : silent ? 'Last value' : 'Moving'}</td>
+                    <td className={cell}>{r.why ? `No data: ${r.why}` : silent ? 'Last value' : 'Receiving'}</td>
                   </tr>
                 )
               })}

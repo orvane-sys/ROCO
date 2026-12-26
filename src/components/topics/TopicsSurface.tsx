@@ -23,11 +23,14 @@ import { LayoutMenu } from './LayoutMenu'
 import { MappingPanel } from './MappingPanel'
 import { RecordingControls } from './RecordingControls'
 import { useRecording } from './useRecording'
+import { PartNotLoaded } from '../ErrorBoundary'
 
 interface TopicsSurfaceProps {
   /** The sample recording plays in place of a bridge: no socket is opened then. */
   sample: boolean
   wsUrl: string
+  /** Whose state and alerts the page's header shows (utils/monitorFormat.ts, headerSource). */
+  headerSource: string
   /** A recording chosen on the start screen. */
   initialFile: File | null
   /** The robot whose layouts and joint mapping are kept, and whose 3D model a topic can move. */
@@ -69,7 +72,7 @@ const noTransport = () => null
  * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens and plays. It is a separate surface
  * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
  */
-export default function TopicsSurface({ sample, wsUrl, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
+export default function TopicsSurface({ sample, wsUrl, headerSource, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
   // one store (one second socket and one worker) per page address; the app keys this component by the address
   const store = useMemo(
     () =>
@@ -187,8 +190,16 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
       setView({ note: 'The dropped files could not be read.' })
     }
   }
+  // the workbench and the line above it take dropped files; anywhere else the browser opens them itself
+  const takesDrops = {
+    onDragOver: (e: DragEvent) => {
+      if (hasFiles(e)) e.preventDefault()
+    },
+    onDrop: (e: DragEvent) => void onDrop(e),
+  }
 
   const live = recording === null
+  const notLoaded = rec.state.phase === 'failed' && rec.state.notLoaded ? rec.state.message : null
   let status: string
   if (recording && snap.state !== 'ready') status = `Reading ${recording.name}…`
   else if (recording && transport)
@@ -197,7 +208,7 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
         ? `${recording.name}: reading the file; ${snap.channels.length} topics so far.`
         : `${recording.name}: ${snap.channels.length} topics, ${recording.messageCount} messages over ${fmtSpan(transport.endNs - transport.startNs)} (${fmtBytes(recording.size)}).`
   else if (rec.state.phase === 'opening') status = `Reading ${rec.state.name}… ${Math.round(rec.state.fraction * 100)} %`
-  else if (rec.state.phase === 'failed') status = `${rec.state.name} could not be opened. ${rec.state.message}`
+  else if (rec.state.phase === 'failed') status = `${rec.state.name} could not be opened.${notLoaded ? '' : ` ${rec.state.message}`}`
   else if (sample) status = 'The sample recording is playing, so there is no bridge to ask for topics. Open a recording here, or leave the sample (Settings, Reconnect) to list a bridge\'s topics.'
   else if (snap.state === 'unsupported') status = snap.stateNote ?? 'This bridge does not list topics: it does not speak protocol 2.'
   else if (snap.state === 'reconnecting') status = `The bridge went away; trying again. ${snap.stateNote ?? ''}`.trim()
@@ -205,122 +216,141 @@ export default function TopicsSurface({ sample, wsUrl, initialFile, profile, sta
   else status = `Connecting to ${wsUrl}…`
 
   return (
-    <main
-      id="topics"
-      tabIndex={-1}
-      onDragOver={(e) => {
-        if (hasFiles(e)) e.preventDefault()
-      }}
-      onDrop={(e) => void onDrop(e)}
-      className={`flex-1 min-h-0 overflow-y-auto p-4 outline-none ${recording ? 'md:scroll-pt-24' : ''}`}
-    >
-      <div className="mx-auto max-w-5xl flex flex-col gap-4 py-2">
-        <div className="flex flex-wrap items-center gap-3">
-          <Layers className="w-6 h-6 text-accent" aria-hidden="true" />
-          <h1 className="text-xl font-semibold text-ink">Topic workbench</h1>
-          <button
-            type="button"
-            onClick={onBack}
-            className="ml-auto inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
-          >
-            <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-            G1 monitor
-          </button>
-        </div>
+    <>
+      {/* The header goes on with the robot, simulator or sample while a recording is open here. Always in the page, so a screen reader says it when it fills. */}
+      <p role="status" {...takesDrops} className={recording ? 'shrink-0 flex flex-wrap gap-x-1 px-4 py-1.5 border-b border-line bg-surface/80 text-sm text-ink-soft' : ''}>
+        {recording && (
+          <>
+            <span className="max-w-full break-words">
+              <strong className="font-semibold text-ink">Header and alerts:</strong> {headerSource} ·
+            </span>{' '}
+            <span>
+              <strong className="font-semibold text-ink">Workbench:</strong> the recording
+            </span>{' '}
+            {/* its own item: a name that does not fit takes the next row, and only the name is cut */}
+            <span className="max-w-full truncate" title={recording.name}>{recording.name}</span>
+          </>
+        )}
+      </p>
+      <main
+        id="topics"
+        tabIndex={-1}
+        {...takesDrops}
+        className={`flex-1 min-h-0 overflow-y-auto p-4 outline-none ${recording ? 'md:scroll-pt-24' : ''}`}
+      >
+        <div className="mx-auto max-w-5xl flex flex-col gap-4 py-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <Layers className="w-6 h-6 text-accent" aria-hidden="true" />
+            <h1 className="text-xl font-semibold text-ink">Topic workbench</h1>
+            <button
+              type="button"
+              onClick={onBack}
+              className="ml-auto inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
+            >
+              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+              G1 monitor
+            </button>
+          </div>
 
-        <div className="rounded-xl border border-line bg-surface/80 p-3 flex flex-col gap-2">
-          <p role="status" className="text-sm text-ink-soft">{status}</p>
-          {rec.state.phase === 'opening' && <progress aria-label="Reading the recording" value={rec.state.fraction} max={1} className="w-full max-w-sm h-2" />}
-          {recording?.warning && <p role="status" className="text-sm text-warn-ink">{recording.warning}</p>}
-          <div className="flex flex-wrap items-center gap-2">
-            <McapOpen onFile={openFile} label={recording ? 'Open another recording' : 'Open a recording'} />
-            {!recording && (
-              <button type="button" onClick={() => void trySample()} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
-                <Play className="w-4 h-4" aria-hidden="true" />
-                Try a sample recording
-              </button>
+          <div className="rounded-xl border border-line bg-surface/80 p-3 flex flex-col gap-2">
+            <p role="status" className="text-sm text-ink-soft break-words">{status}</p>
+            {notLoaded && (
+              <div className="p-3 rounded-lg bg-crit-soft/60 border border-crit-line/60 text-sm text-crit-ink">
+                <PartNotLoaded text={notLoaded} inWorkbench />
+              </div>
             )}
-            {recording && (
-              <button type="button" onClick={rec.close} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
-                <X className="w-4 h-4" aria-hidden="true" />
-                Close the recording
-              </button>
+            {rec.state.phase === 'opening' && <progress aria-label="Reading the recording" value={rec.state.fraction} max={1} className="w-full max-w-sm h-2" />}
+            {recording?.warning && <p role="status" className="text-sm text-warn-ink">{recording.warning}</p>}
+            <div className="flex flex-wrap items-center gap-2">
+              <McapOpen onFile={openFile} label={recording ? 'Open another recording' : 'Open a recording'} />
+              {!recording && (
+                <button type="button" onClick={() => void trySample()} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
+                  <Play className="w-4 h-4" aria-hidden="true" />
+                  Try a sample recording
+                </button>
+              )}
+              {recording && (
+                <button type="button" onClick={rec.close} className="inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot">
+                  <X className="w-4 h-4" aria-hidden="true" />
+                  Close the recording
+                </button>
+              )}
+            </div>
+            {!recording && (
+              <p className="text-xs text-ink-muted">
+                The sample to try is computed, not from a robot: 20 s of joint angles for the G1. All 29 joints can be linked to the 3D model; 9 of them move, 2 are held at a fixed angle and 18 stay at 0.
+              </p>
+            )}
+            {sampleNote && <p role="status" className="text-sm text-warn-ink">{sampleNote}</p>}
+            {snap.notes.length > 0 && (
+              <ul aria-label={live ? 'Notes from the bridge' : 'Notes from the recording'} className="text-xs text-ink-muted list-disc pl-5">
+                {snap.notes.map((n, i) => (
+                  <li key={`${i}-${n}`}>{n}</li>
+                ))}
+              </ul>
             )}
           </div>
-          {!recording && (
-            <p className="text-xs text-ink-muted">
-              The sample to try is computed, not from a robot: 20 s of joint angles for the G1. All 29 joints can be linked to the 3D model; 9 of them move, 2 are held at a fixed angle and 18 stay at 0.
-            </p>
-          )}
-          {sampleNote && <p role="status" className="text-sm text-warn-ink">{sampleNote}</p>}
-          {snap.notes.length > 0 && (
-            <ul aria-label={live ? 'Notes from the bridge' : 'Notes from the recording'} className="text-xs text-ink-muted list-disc pl-5">
-              {snap.notes.map((n, i) => (
-                <li key={`${i}-${n}`}>{n}</li>
-              ))}
-            </ul>
-          )}
-        </div>
 
-        {source && transport && <RecordingControls source={source} transport={transport} />}
-        <LayoutMenu key={live ? 'bridge' : 'recording'} robotKey={robotKey} robotLabel={profile.name} capture={capture} apply={applySaved} onBuiltIn={onBack} />
-        {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
-        <FieldSearch channels={snap.channels} onPlot={plot} onInspect={inspect} />
-        {note && <p role="status" className="text-sm text-warn-ink">{note}</p>}
-        {snap.shown.length > 1 && (
-          <label className="flex flex-wrap items-center gap-2 text-sm text-ink-soft">
-            Inspect topic
-            <select
-              value={inspected ?? ''}
-              onChange={(ev) => setPicked(ev.target.value)}
-              className="rounded-md border border-line-bold bg-raised px-2 min-h-9 text-sm text-ink font-mono max-w-full"
-            >
-              {snap.shown.map((s) => (
-                <option key={s.topic} value={s.topic}>{s.topic}</option>
-              ))}
-            </select>
-          </label>
-        )}
-        {inspected && (
-          <Inspector
-            key={live ? 'inspector-bridge' : 'inspector-recording'}
-            topic={inspected}
-            message={snap.latest.get(inspected)}
-            plotted={plottedHere}
-            onPlot={(path) => plotField(inspected, path)}
-            recording={transport ? { startNs: transport.startNs, windowS } : undefined}
-          />
-        )}
-        {snap.shown.length > 0 && (
-          <TopicPlot
+          {source && transport && <RecordingControls source={source} transport={transport} />}
+          <LayoutMenu key={live ? 'bridge' : 'recording'} robotKey={robotKey} robotLabel={profile.name} capture={capture} apply={applySaved} onBuiltIn={onBack} />
+          {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
+          <FieldSearch channels={snap.channels} onPlot={plot} onInspect={inspect} />
+          {note && <p role="status" className="text-sm text-warn-ink">{note}</p>}
+          {snap.shown.length > 1 && (
+            <label className="flex flex-wrap items-center gap-2 text-sm text-ink-soft">
+              Inspect topic
+              <select
+                value={inspected ?? ''}
+                onChange={(ev) => setPicked(ev.target.value)}
+                className="rounded-md border border-line-bold bg-raised px-2 min-h-9 text-sm text-ink font-mono max-w-full"
+              >
+                {snap.shown.map((s) => (
+                  <option key={s.topic} value={s.topic}>{s.topic}</option>
+                ))}
+              </select>
+            </label>
+          )}
+          {inspected && (
+            <Inspector
+              key={live ? 'inspector-bridge' : 'inspector-recording'}
+              topic={inspected}
+              message={snap.latest.get(inspected)}
+              plotted={plottedHere}
+              onPlot={(path) => plotField(inspected, path)}
+              recording={transport ? { startNs: transport.startNs, windowS } : undefined}
+            />
+          )}
+          {snap.shown.length > 0 && (
+            <TopicPlot
+              store={active}
+              plotted={snap.plotted}
+              windowS={windowS}
+              onWindow={setWindowS}
+              opts={opts}
+              onOpts={(next) => setView({ opts: next })}
+              recording={transport ? { startS: Number(transport.startNs) / 1e9, endS: Number(transport.positionNs) / 1e9 } : undefined}
+            />
+          )}
+          <MappingPanel
+            key={profile.id}
             store={active}
-            plotted={snap.plotted}
-            windowS={windowS}
-            onWindow={setWindowS}
-            opts={opts}
-            onOpts={(next) => setView({ opts: next })}
-            recording={transport ? { startS: Number(transport.startNs) / 1e9, endS: Number(transport.positionNs) / 1e9 } : undefined}
+            snap={snap}
+            profile={profile}
+            status={feed}
+            quality={quality}
+            canPose={canPose}
+            onFilesDropped={takeFiles}
+            positionNs={transport?.positionNs}
           />
-        )}
-        <MappingPanel
-          key={profile.id}
-          store={active}
-          snap={snap}
-          profile={profile}
-          status={feed}
-          quality={quality}
-          canPose={canPose}
-          onFilesDropped={takeFiles}
-          positionNs={transport?.positionNs}
-        />
-        <TopicList
-          channels={snap.channels}
-          shown={snap.shown}
-          live={live}
-          onShow={showTopic}
-          onHide={(t) => active.hide(t)}
-        />
-      </div>
-    </main>
+          <TopicList
+            channels={snap.channels}
+            shown={snap.shown}
+            live={live}
+            onShow={showTopic}
+            onHide={(t) => active.hide(t)}
+          />
+        </div>
+      </main>
+    </>
   )
 }

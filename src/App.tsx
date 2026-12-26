@@ -6,18 +6,19 @@ import { Cockpit } from './components/Cockpit'
 import { AppearanceDialog } from './components/AppearanceDialog'
 import { SettingsDialog } from './components/SettingsDialog'
 import { CommandPalette, type PaletteCommand } from './components/CommandPalette'
+import { loadPart } from './utils/loadPart'
 // three.js, urdf-loader and the mesh loaders make up most of the bundle; load them after the cockpit shell
 // so the status bar, drive controls and E-stop are interactive immediately.
 const DigitalTwin = lazy(() =>
-  import('./components/DigitalTwin').then((m) => ({ default: m.DigitalTwin }))
+  loadPart(() => import('./components/DigitalTwin')).then((m) => ({ default: m.DigitalTwin }))
 )
 // The plot (its sets, drawing and CSV export) is only used in Analyze, so it loads when that workspace opens. The samples it shows are
 // kept by services/plotRing whether it is on screen or not, so nothing is missed meanwhile.
-const TopicsSurface = lazy(() => import('./components/topics/TopicsSurface'))
-const JointPlot = lazy(() => import('./components/JointPlot').then((m) => ({ default: m.JointPlot })))
+const TopicsSurface = lazy(() => loadPart(() => import('./components/topics/TopicsSurface')))
+const JointPlot = lazy(() => loadPart(() => import('./components/JointPlot')).then((m) => ({ default: m.JointPlot })))
 // The importer pulls in the mesh loaders and parsers, so it loads only when the dialog is opened.
 const ImportRobotDialog = lazy(() =>
-  import('./components/ImportRobotDialog').then((m) => ({ default: m.ImportRobotDialog }))
+  loadPart(() => import('./components/ImportRobotDialog')).then((m) => ({ default: m.ImportRobotDialog }))
 )
 import { MotorTelemetryGrid } from './components/MotorTelemetryGrid'
 import { TeleopControls } from './components/TeleopControls'
@@ -47,7 +48,7 @@ import { buildAlertView, evaluateAbortChecks } from './utils/alertModel'
 import { evaluateProcedure, newReachedOk, type ReachedOk } from './utils/procedureModel'
 import { buildTimeline } from './utils/timelineModel'
 import { buildReport } from './utils/sessionReport'
-import { alertTitle } from './utils/monitorFormat'
+import { alertTitle, headerSource } from './utils/monitorFormat'
 import { motorOrderNote } from './utils/motorMatch'
 import { addMarkNow } from './services/addMark'
 import { marksStore, useMarks, type MarkScope } from './services/marksStore'
@@ -451,6 +452,11 @@ export function App() {
     setIsSettingsOpen(false)
     setIsImportOpen(true)
   }, [])
+  const handleCloseImport = useCallback(() => {
+    setIsImportOpen(false)
+    setDroppedFiles(null)
+    setSharedModel(null)
+  }, [])
   const handleOpenWorkbench = useCallback(() => {
     setMcapFile(null)
     setSurface('topics')
@@ -771,15 +777,17 @@ export function App() {
       )}
 
       {showTopics && (
-        <Suspense
-          fallback={
-            <div role="status" className="flex-1 flex items-center justify-center text-sm text-ink-soft">
-              Loading the topic workbench…
-            </div>
-          }
-        >
-          <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
-        </Suspense>
+        <ErrorBoundary label="The topic workbench" onBack={handleLeaveWorkbench} mainId="topics" inWorkbench>
+          <Suspense
+            fallback={
+              <div role="status" className="flex-1 flex items-center justify-center text-sm text-ink-soft">
+                Loading the topic workbench…
+              </div>
+            }
+          >
+            <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} headerSource={headerSource(monitor, isMonitor)} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
+          </Suspense>
+        </ErrorBoundary>
       )}
 
       {showConnectScreen && !showTopics && (
@@ -874,19 +882,18 @@ export function App() {
         />
       )}
       {isImportOpen && (
-        <Suspense fallback={null}>
-          <ImportRobotDialog
-            isOpen={isImportOpen}
-            initialFiles={droppedFiles}
-            initialGithub={sharedModel}
-            onClose={() => {
-              setIsImportOpen(false)
-              setDroppedFiles(null)
-              setSharedModel(null)
-            }}
-            onImportSuccess={(prof) => handleSelectProfile(prof.id)}
-          />
-        </Suspense>
+        <ErrorBoundary label="The import dialog" onClose={handleCloseImport} inWorkbench={showTopics}>
+          <Suspense fallback={null}>
+            <ImportRobotDialog
+              isOpen={isImportOpen}
+              initialFiles={droppedFiles}
+              initialGithub={sharedModel}
+              onClose={handleCloseImport}
+              onImportSuccess={(prof) => handleSelectProfile(prof.id)}
+              inWorkbench={showTopics}
+            />
+          </Suspense>
+        </ErrorBoundary>
       )}
       {isPaletteOpen && <CommandPalette commands={commands} onClose={() => setIsPaletteOpen(false)} />}
     </div>

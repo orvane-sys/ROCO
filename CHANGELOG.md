@@ -23,6 +23,11 @@ them. [docs/workbench.md](docs/workbench.md) describes it. It is ready for a bri
 - **Move the 3D model with a topic:** a joint mapping from JointState or Unitree LowState messages, suggested by name or motor
   number, with direction, unit and offset for each joint.
 - Layouts and joint mappings, kept in the browser for each robot, with export and import as files.
+- While a recording is open in the workbench, a line above it says whose state and alerts the header shows.
+
+### Fixed
+- A part of the page that cannot be loaded, as after an update of ROCO while the page was open, no longer leaves the page blank
+  with the robot's state and alerts gone. The page says why, and **Reload the page** first checks that ROCO's server answers.
 
 ## [0.2.0] - 2026-12-17
 
