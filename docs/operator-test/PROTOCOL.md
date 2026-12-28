@@ -25,7 +25,8 @@ ROCO is read-only. Nothing in this test sends anything to a robot.
    "Preparing numbers for jumps"; both give the same status bar (checked for scenes C to E on the 2026-10-24 squat recording).
    A jump made while that text is shown restarts the numbers at the target and the page says "since X s".
 4. Start from a clean browser profile for each participant (no saved plot sets, tour not yet seen, text size 100 %).
-5. Wi-Fi does not matter for the test, but ROCO makes no external requests anyway.
+5. Wi-Fi does not matter for the test: ROCO contacts another site only when a robot is imported from a GitHub link, and no
+   task does that.
 
 ## Say this, and nothing more
 

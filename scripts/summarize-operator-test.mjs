@@ -24,6 +24,10 @@ export function parseResults(text) {
   })
 }
 
+// Workbench tasks V1 to V6 (docs/operator-test/TASKS-V2.md): the limit in seconds for each scene. A screen-reader row has no time target.
+const WORKBENCH_LIMIT_S = { V1: 120, V2: 60, V3: 60, V4: 60, V5: 60, V6: 30 }
+const workbenchMet = (r) => r.ok && !r.helped && (r.condition === 'screenreader' || r.s <= WORKBENCH_LIMIT_S[r.scene])
+
 const median = (xs) => {
   const v = xs.filter(Number.isFinite).sort((a, b) => a - b)
   if (v.length === 0) return null
@@ -44,6 +48,9 @@ export function summarize(rows) {
   add('New user reaches live sim data', 'under 3 min, no help', by('launch'), (r) => r.ok && r.s <= 180 && !r.helped)
   add('Ankle left vs right peak found', 'under 30 s', by('peak'), (r) => r.ok && r.s <= 30)
   add('Keyboard only / screen reader: task completed', 'all completable', rows.filter((r) => r.condition === 'keyboard' || r.condition === 'screenreader'), (r) => r.ok && !r.helped)
+  // a scene that is not V1 to V6 has no limit, so it never counts as met
+  add('Workbench tasks V1 to V6: done without help, inside the limit', 'V1 2 min, V2 to V5 1 min, V6 30 s; screen reader has no time target', by('workbench'), workbenchMet)
+  add('Workbench by keyboard alone: done without help', 'every task V1 to V6, time recorded', by('workbench').filter((r) => r.condition === 'keyboard'), (r) => workbenchMet(r) && Number.isFinite(r.s))
   return targets
 }
 
@@ -82,6 +89,21 @@ function selfTest() {
   check(t[2].hit === 1 && t[2].n === 2, 'launch: a helped run does not count')
   check(t[3].hit === 1 && t[3].n === 2, 'peak: exactly 30 s counts, a wrong answer does not')
   check(t[4].hit === 0 && t[4].n === 1, 'keyboard row that failed is counted as a miss')
+  // workbench rows (TASKS-V2.md) in their own file, so the cases above keep their counts
+  const wb = summarize(parseResults([
+    'participant,condition,task,scene,pass,seconds,help,notes',
+    'P1,mouse,workbench,V1,yes,120,no,',
+    'P1,mouse,workbench,V3,yes,61,no,one second over',
+    'P2,keyboard,workbench,V5,yes,45,no,',
+    'P2,keyboard,workbench,V6,yes,,no,time not written',
+    'P3,screenreader,workbench,V4,yes,300,no,slow but done',
+    'P3,screenreader,workbench,V2,yes,20,yes,asked where the file button was',
+    'P3,mouse,workbench,V9,yes,5,no,scene is not a workbench task',
+    'P3,mouse,workbench,V2,no,30,no,wrong answer',
+  ].join('\n')))
+  check(wb[5].n === 8 && wb[5].hit === 3, 'workbench: exactly the limit and a screen reader over the limit count; one second over, a helped row, a wrong answer and an unknown scene do not')
+  check(wb[6].n === 2 && wb[6].hit === 1, 'workbench by keyboard: a done task with no time written does not count')
+  check(wb[4].n === 4 && wb[4].hit === 3, 'the keyboard and screen-reader target includes workbench rows: three done without help, the helped screen-reader row is a miss')
   check(summarize([]).every((x) => x.n === 0), 'empty file: no data, no crash')
   check(!/%/.test(render(t)), 'prints counts, not percentages')
   check(/NOT met/.test(render(t)) && /no data yet/.test(render(summarize([]))), 'says NOT met and no data yet in words')
