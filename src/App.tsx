@@ -143,6 +143,7 @@ export function App() {
   // the topic workbench replaces the main area; the G1 monitor is the other surface and stays the default
   const [surface, setSurface] = useState<'g1' | 'topics'>('g1')
   const [mcapFile, setMcapFile] = useState<File | null>(null)
+  const [workbenchRecording, setWorkbenchRecording] = useState(false)
   const [tourManual, setIsTourOpen] = useState(false)
   const [tourDismissed, setTourDismissed] = useState(false)
   // an element id to focus once the next render has put it on the page (after a workspace switch)
@@ -666,6 +667,25 @@ export function App() {
       ? { left: 'per-state numbers', center: '3D view', right: 'right column' }
       : { left: 'left column', center: '3D view and controls', right: 'joint motors' }
 
+  const sampleBanner = monitor.hello?.demo ? (
+    <div className="bg-demo-soft/70 text-demo-ink px-4 py-1.5 border-b border-demo/60 text-sm font-semibold flex items-center gap-x-3 gap-y-1 flex-wrap">
+      <p role="status" className="min-w-0">
+        {/* in the workbench it stands above the controls of the recording opened there, so it says what it is about */}
+        {showTopics && workbenchRecording ? 'The header shows a sample recording' : 'Sample recording'} · {monitor.hello.demo.title} · recorded {monitor.hello.demo.recorded} · not a live robot
+      </p>
+      {isMonitor && (
+        <button
+          type="button"
+          data-action="tour"
+          onClick={() => setIsTourOpen(true)}
+          className="shrink-0 px-2.5 min-h-8 rounded-lg border border-demo/70 bg-surface/60 text-ink text-sm font-semibold hover:bg-surface"
+        >
+          Take the tour
+        </button>
+      )}
+    </div>
+  ) : null
+
   return (
     <div className="flex flex-col h-dvh w-screen bg-canvas text-ink overflow-hidden">
       <a
@@ -758,23 +778,8 @@ export function App() {
         </div>
       )}
 
-      {monitor.hello?.demo && (
-        <div className="bg-demo-soft/70 text-demo-ink px-4 py-1.5 border-b border-demo/60 text-sm font-semibold flex items-center gap-x-3 gap-y-1 flex-wrap">
-          <p role="status" className="min-w-0">
-            Sample recording · {monitor.hello.demo.title} · recorded {monitor.hello.demo.recorded} · not a live robot
-          </p>
-          {isMonitor && (
-            <button
-              type="button"
-              data-action="tour"
-              onClick={() => setIsTourOpen(true)}
-              className="shrink-0 px-2.5 min-h-8 rounded-lg border border-demo/70 bg-surface/60 text-ink text-sm font-semibold hover:bg-surface"
-            >
-              Take the tour
-            </button>
-          )}
-        </div>
-      )}
+      {/* while a recording is open in the workbench, the workbench shows it */}
+      {!(showTopics && workbenchRecording) && sampleBanner}
 
       {showTopics && (
         <ErrorBoundary label="The topic workbench" onBack={handleLeaveWorkbench} mainId="topics" inWorkbench>
@@ -785,7 +790,7 @@ export function App() {
               </div>
             }
           >
-            <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} headerSource={headerSource(monitor, isMonitor)} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
+            <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} headerSource={headerSource(monitor, isMonitor)} sampleBanner={sampleBanner} onRecordingOpen={setWorkbenchRecording} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
           </Suspense>
         </ErrorBoundary>
       )}
@@ -806,9 +811,9 @@ export function App() {
 
       {/* From xl the page does not scroll: the workspace fills what is left, each column scrolls on its own, and the replay row and the
           timeline sit under it in a dock that is always on screen. Below xl everything is stacked in one scroll and the replay row sticks
-          to the bottom edge. The order here is the order seen, so the keyboard goes cockpit, replay, timeline. */}
+          to the bottom edge while it leaves enough room. The order here is the order seen, so the keyboard goes cockpit, replay, timeline. */}
       {!showConnectScreen && !showTopics && (
-        <main className="flex-1 min-h-0 overflow-y-auto scroll-pb-24 xl:scroll-pb-0 p-3 flex flex-col gap-3">
+        <main className="flex-1 min-h-0 overflow-y-auto max-xl:has-[[data-stuck]]:scroll-pb-24 p-3 flex flex-col gap-3">
           {workspace && !ui.intros.includes(workspace) && (
             <p role="note" className="shrink-0 flex items-center gap-2 rounded-lg border border-line bg-sunken/50 pl-3 pr-1 text-sm text-ink-soft">
               <CircleHelp className="w-4 h-4 shrink-0" aria-hidden="true" />

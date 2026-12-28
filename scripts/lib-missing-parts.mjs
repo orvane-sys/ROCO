@@ -38,6 +38,7 @@ const WAIT = 8000
  *   rig.missing  files that answer 404          rig.instead  [file, script] pairs answered with another script
  *   rig.index    how the server answers when the page asks for itself: 'same', 'updated' (another entry file), 'refused', 500, 'portal' (a
  *                login page) or 'slow' (as 'same', once `rig.answer()` is called)
+ *   rig.replay   the bridge's playback message, for a feed that is a replay
  *   rig.silent   the robot's data stops; the bridge stays connected
  *   rig.down     the page itself cannot be opened either, as when the server has gone: a reload then shows the browser's error page
  *   rig.unplug() ends every connection to the bridge and refuses new ones, until `rig.unplugged` is false again
@@ -46,7 +47,7 @@ const WAIT = 8000
 export async function openRobot(browser, url, { width = 1440, height = 900, ws = BRIDGE, query, ui = {}, missing = [], feed = {}, word = 'ROBOT', unplugged = false } = {}) {
   const F = await fixtures()
   const page = await browser.newPage({ viewport: { width, height } })
-  const rig = { page, missing, instead: [], silent: false, index: 'same', down: false, answer: null, asked: [], requests: [], said: [], sockets: [], errors: [], state: 'Velocity', alert: false, unplugged }
+  const rig = { page, missing, instead: [], silent: false, replay: null, index: 'same', down: false, answer: null, asked: [], requests: [], said: [], sockets: [], errors: [], state: 'Velocity', alert: false, unplugged }
   page.on('pageerror', (e) => rig.errors.push(String(e)))
   page.on('console', (m) => rig.said.push(m.text()))
   page.on('request', (r) => rig.requests.push([r.url(), JSON.stringify(r.headers()), r.postData() ?? ''].join(' ')))
@@ -110,6 +111,7 @@ export async function openRobot(browser, url, { width = 1440, height = 900, ws =
       if (c.closed || c.welcomed) continue // a topic connection gets no robot frames
       fake.text(c, { ...fsm, state: rig.state, events: [] })
       fake.text(c, { ...aux, source: feed.source ?? 'robot', alerts: rig.alert ? [tilt] : [] })
+      if (rig.replay) fake.text(c, rig.replay)
       fake.binary(c, robot)
     }
   }, 80)
@@ -202,7 +204,7 @@ export async function on(browser, url, check, at, options, run) {
  * Both ends of it can be brought on screen, with nothing over them: the top end scrolled to the top, the bottom end to the bottom. `scrolling`:
  * for a part of the G1 monitor, whose playback row stays at the bottom of the page over what is under it, the page may then be scrolled on.
  */
-const reachable = (at, scrolling = false) =>
+export const reachable = (at, scrolling = false) =>
   at.evaluate((el, on) => {
     const main = el.closest('main')
     return ['start', 'end'].every((block) => {
@@ -340,10 +342,9 @@ export async function missingPartCases({ browser, url, check }) {
       ok((await view.getByText(NEITHER).count()) === 1 && (await rig.reloads().count()) === 1 && (await rig.button('Try again').count()) === 0, 'the message stands in the view, with one "Reload the page" button')
       const notes = inWorkbench ? 'recording lost' : 'lost'
       ok((await rig.notes()) === notes, `it says what a reload does: ${notes} (${await rig.notes()})`)
-      for (const [width, heights] of [[1440, [900, 900]], [320, [640, 844]]]) {
-        for (const [i, percent] of [100, 130].entries()) {
-          // 640 px is too low for 130 %: there the sample's playback row covers the whole G1 monitor, the working joint panel too
-          await page.setViewportSize({ width, height: heights[i] })
+      for (const [width, height] of [[1440, 900], [320, 640]]) {
+        for (const percent of [100, 130]) {
+          await page.setViewportSize({ width, height })
           await textSize(page, percent)
           const at = `${width} px, text at ${percent} %`
           const fit = await view.evaluate((v) => {

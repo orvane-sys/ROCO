@@ -1,17 +1,41 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react'
 import { Pause, Play, RotateCcw, Film } from 'lucide-react'
 import type { MonitorState } from '../types/monitor'
 import { telemetryService } from '../services/telemetryStream'
 import { statsPassNote } from '../utils/monitorFormat'
+import { cn } from '../utils/cn'
+
+/** The row stays at the bottom of the scroll area only while it takes at most this part of it: a taller one covers what is under it. */
+const STUCK_MAX_SHARE = 0.35
 
 /**
  * Transport for a recording the bridge replays (`roco_dds_bridge.py --replay`): one row, so it fits in the dock under the workspace.
- * Below xl it is stuck to the bottom of the page and the row wraps.
+ * Below xl the row wraps and is stuck to the bottom of the page, unless it is too tall for that (large text on a small screen): then it scrolls with the page.
+ * There its button, time and state have least widths, so it wraps the same whatever it says: a click on Play must not make it taller and take it off the screen.
  */
 export function ReplayControls({ state }: { state: MonitorState }) {
   const r = state.replay
   // slider position while dragging; the seek is sent once, on release
   const [drag, setDrag] = useState<number | null>(null)
+  const row = useRef<HTMLElement>(null)
+  const noteLine = useRef<HTMLSpanElement>(null)
+  const [stuck, setStuck] = useState(true)
+  const shown = r !== null
+  useLayoutEffect(() => {
+    const el = row.current
+    const area = el?.closest('main')
+    if (!el || !area) return
+    const measure = () => {
+      // without the line of the note, which comes and goes by itself while the recording is prepared
+      const note = noteLine.current ? noteLine.current.offsetHeight + parseFloat(getComputedStyle(el).rowGap) : 0
+      setStuck(el.offsetHeight - note <= area.clientHeight * STUCK_MAX_SHARE)
+    }
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    ro.observe(area)
+    return () => ro.disconnect()
+  }, [shown])
   if (!r) return null
   const span = r.t1 !== null ? r.t1 - r.t0 : null
   const pos = drag ?? r.t - r.t0
@@ -24,8 +48,13 @@ export function ReplayControls({ state }: { state: MonitorState }) {
 
   return (
     <section
+      ref={row}
       aria-labelledby="replay-heading"
-      className="sticky -bottom-3 z-20 bg-surface border border-line/90 rounded-xl px-3 py-2 flex flex-wrap xl:flex-nowrap items-center gap-x-3 gap-y-1.5 xl:relative xl:bottom-auto xl:z-0 xl:bg-transparent xl:border-0 xl:rounded-none xl:p-0"
+      data-stuck={stuck ? '' : undefined}
+      className={cn(
+        'bg-surface border border-line/90 rounded-xl px-3 py-2 flex flex-wrap xl:flex-nowrap items-center gap-x-3 gap-y-1.5 xl:relative xl:bottom-auto xl:z-0 xl:bg-transparent xl:border-0 xl:rounded-none xl:p-0',
+        stuck && 'max-xl:sticky max-xl:-bottom-3 max-xl:z-20'
+      )}
     >
       <h2 id="replay-heading" className="sr-only">
         Replay {r.file}
@@ -36,7 +65,7 @@ export function ReplayControls({ state }: { state: MonitorState }) {
         data-action="replay-toggle"
         onClick={() => telemetryService.sendReplayControl(r.playing ? 'pause' : 'play')}
         disabled={!!r.busy}
-        className="px-3 min-h-9 rounded-lg bg-accent-solid text-on-accent font-semibold text-sm flex items-center gap-1.5 disabled:opacity-50 shrink-0"
+        className="px-2 xl:px-3 min-h-9 rounded-lg bg-accent-solid text-on-accent font-semibold text-sm flex items-center justify-center gap-1.5 disabled:opacity-50 shrink-0 max-xl:min-w-[7.75rem]"
       >
         {r.playing ? <Pause className="w-4 h-4" aria-hidden="true" /> : r.ended ? <RotateCcw className="w-4 h-4" aria-hidden="true" /> : <Play className="w-4 h-4" aria-hidden="true" />}
         {r.playing ? 'Pause' : r.ended ? 'Play again' : 'Play'}
@@ -55,7 +84,10 @@ export function ReplayControls({ state }: { state: MonitorState }) {
           ))}
         </select>
       </label>
-      <span className="text-sm font-mono text-ink tabular-nums shrink-0 max-xl:ml-auto">
+      <span
+        className="text-sm font-mono text-ink tabular-nums shrink-0 max-xl:ml-auto max-xl:min-w-(--time-width) max-xl:text-right"
+        style={{ '--time-width': `${2 * (span ?? 0).toFixed(1).length + 7}ch` } as CSSProperties}
+      >
         {pos.toFixed(1)} s / {span !== null ? `${span.toFixed(1)} s` : '…'}
       </span>
       <input
@@ -73,12 +105,12 @@ export function ReplayControls({ state }: { state: MonitorState }) {
         aria-valuetext={`${pos.toFixed(1)} of ${span?.toFixed(1) ?? 'unknown'} seconds`}
         className="h-6 accent-accent max-xl:order-last max-xl:basis-full xl:flex-1 xl:min-w-24"
       />
-      <span className="text-xs text-ink-soft shrink-0 xl:w-28 xl:text-right max-xl:ml-auto" aria-live="polite">
+      <span className="text-xs text-ink-soft shrink-0 xl:w-28 text-right max-xl:min-w-28 max-xl:ml-auto" aria-live="polite">
         {r.busy ? 'Seeking…' : r.ended ? 'Ended' : r.playing ? `Playing at ${r.speed}×` : 'Paused'}
         {r.indexing ? ' · indexing' : ''}
       </span>
       {note && (
-        <span className="text-xs text-ink-soft min-w-0 truncate max-xl:basis-full xl:max-w-[14rem]" title={note}>
+        <span ref={noteLine} className="text-xs text-ink-soft min-w-0 truncate max-xl:basis-full xl:max-w-[14rem]" title={note}>
           {note}
         </span>
       )}

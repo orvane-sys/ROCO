@@ -12,6 +12,7 @@ import { rolldown } from 'rolldown'
 import { PAGE_READY_MS, REPORT_XACRO, drawCheaply, guardCsp, openImportReport, runSections, startBrowser, tally } from './lib-browser.mjs'
 import { headerSourceCases, headerSourceLiveCases, headerSourceSizeCases } from './lib-header-source.mjs'
 import { backToMonitorCases, missingPartCases, missingReaderCases, missingWorkbenchCases, reloadAddressCases, reloadAsksFirstCases, reloadSentenceCases } from './lib-missing-parts.mjs'
+import { playbackNoteCases, playbackRowCases, playbackRowStaysCases, smallMonitorCases, smallWorkbenchCases } from './lib-small-screen.mjs'
 import { newBridge, openLive, openRecording, openStart, playable, topicsLayoutCases, topicsMappingCases, topicsPlaybackCases, topicsPlaybackPoseCases, topicsPlaybackPoseEndCases, topicsPlaybackReadingCases, topicsPlaybackSizeCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
@@ -1497,6 +1498,14 @@ try {
   section('20.5', () => reloadAddressCases({ browser, url, check }))
   section('20.6', () => reloadSentenceCases({ browser, url, check }))
   section('20.7', () => backToMonitorCases({ browser, url, check }))
+
+  // 21. The smallest screen with large text, 320x640 px at 130 % (scripts/lib-small-screen.mjs): the toolbar is whole, every control of the G1
+  // monitor and of the workbench can be reached, the playback row covers nothing, and the workbench keeps a useful height.
+  section('21.1', () => smallMonitorCases({ browser, url, check }))
+  section('21.2', () => playbackRowCases({ browser, url, check }))
+  section('21.2b', () => playbackRowStaysCases({ browser, url, check }))
+  section('21.2c', () => playbackNoteCases({ browser, url, check }))
+  section('21.3', () => smallWorkbenchCases({ browser, url, check }))
 
   await runSections('check-layout', sections, check)
 } finally {

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from 'react'
 import { ArrowLeft, Layers, Play, X } from 'lucide-react'
 import { TopicStore, type WorkerLike } from '../../topics/topicStore'
 import { bridgeSocketAllowed } from '../../topics/bridgeV2'
@@ -31,6 +31,10 @@ interface TopicsSurfaceProps {
   wsUrl: string
   /** Whose state and alerts the page's header shows (utils/monitorFormat.ts, headerSource). */
   headerSource: string
+  /** The page's sample banner, or null. While a recording is open it stands here, at the top of what scrolls: above the page it would leave too little room. */
+  sampleBanner: ReactNode
+  /** Tells the page whether a recording is open here, and so where the sample banner stands. */
+  onRecordingOpen: (open: boolean) => void
   /** A recording chosen on the start screen. */
   initialFile: File | null
   /** The robot whose layouts and joint mapping are kept, and whose 3D model a topic can move. */
@@ -72,7 +76,7 @@ const noTransport = () => null
  * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens and plays. It is a separate surface
  * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
  */
-export default function TopicsSurface({ sample, wsUrl, headerSource, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
+export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanner, onRecordingOpen, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
   // one store (one second socket and one worker) per page address; the app keys this component by the address
   const store = useMemo(
     () =>
@@ -85,6 +89,12 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, initialFile
   const rec = useRecording(initialFile)
   const recording = rec.state.phase === 'open' ? rec.state.recording : null
   const source = recording?.source ?? null
+  // before the browser draws, so the banner is never shown twice or not at all; also when this surface leaves the page or fails
+  const isOpen = recording !== null
+  useLayoutEffect(() => {
+    onRecordingOpen(isOpen)
+    return () => onRecordingOpen(false)
+  }, [isOpen, onRecordingOpen])
   // everything below shows this one: the recording while one is open, else the bridge, which goes on in the background
   const active = recording?.store ?? store
   const snap = useSyncExternalStore(active.subscribe, active.getSnapshot)
@@ -238,6 +248,7 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, initialFile
         {...takesDrops}
         className={`flex-1 min-h-0 overflow-y-auto p-4 outline-none ${recording ? 'md:scroll-pt-24' : ''}`}
       >
+        {recording && sampleBanner && <div className="-mx-4 -mt-4">{sampleBanner}</div>}
         <div className="mx-auto max-w-5xl flex flex-col gap-4 py-2">
           <div className="flex flex-wrap items-center gap-3">
             <Layers className="w-6 h-6 text-accent" aria-hidden="true" />

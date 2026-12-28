@@ -24,7 +24,10 @@ const iconButton =
 // Icon and word from 768 px, icon only on phones (the name stays in aria-label)
 const labelled = cn(iconButton, 'xl:w-auto xl:px-3 gap-2 text-sm font-semibold')
 
-/** The workspace tabs (keys 1, 2, 3) and the buttons that open the palette, help and settings. */
+/**
+ * The workspace tabs (keys 1, 2, 3) and the buttons that open the palette, help and settings. Below 640 px the gaps are smaller, so that
+ * every button is whole on a 320 px screen with text at 130 %.
+ */
 export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp, onOpenDisplay, onOpenSettings, onOpenTopics, topicsOpen = false, tools }: WorkspaceBarProps) {
   const tabs = useRef<(HTMLButtonElement | null)[]>([])
 
@@ -41,9 +44,9 @@ export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp
   }
 
   return (
-    <nav aria-label="Workspaces and settings" className="border-b border-line/80 bg-surface/60 px-3 lg:px-4 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0">
+    <nav aria-label="Workspaces and settings" className="border-b border-line/80 bg-surface/60 px-2 sm:px-3 lg:px-4 py-1.5 flex flex-wrap items-center gap-x-2 gap-y-1.5 shrink-0">
       {workspace !== null ? (
-        <div role="tablist" aria-label="Workspace" data-action="ws" className="flex items-center gap-1.5">
+        <div role="tablist" aria-label="Workspace" data-action="ws" className="flex items-center gap-1 sm:gap-1.5">
           {WORKSPACES.map((w, i) => {
             const on = w.id === workspace
             return (
@@ -62,7 +65,7 @@ export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp
                 onClick={() => onWorkspace(w.id)}
                 onKeyDown={(e) => onKeyDown(e, i)}
                 className={cn(
-                  'min-h-11 px-2.5 md:px-3 lg:px-4 rounded-lg border text-base font-semibold flex items-center gap-2 transition-colors',
+                  'min-h-11 px-2 sm:px-2.5 md:px-3 lg:px-4 rounded-lg border text-base font-semibold flex items-center gap-2 transition-colors',
                   on ? 'bg-accent-solid border-accent text-on-accent' : 'bg-surface/80 border-line-strong text-ink hover:border-line-hot hover:bg-raised'
                 )}
               >
@@ -74,7 +77,7 @@ export function WorkspaceBar({ workspace, onWorkspace, onOpenPalette, onOpenHelp
         </div>
       ) : null}
 
-      <div className="ml-auto flex items-center gap-1.5">
+      <div className="ml-auto flex items-center gap-1 sm:gap-1.5">
         {tools}
         {onOpenTopics ? (
           <button
