@@ -21,10 +21,12 @@ Supported: the latest release only.
   `ssh -L 8765:127.0.0.1:8765 -L 8780:127.0.0.1:8780 testpc`, then open the link the launcher printed. The page sends no
   referrer, so the address with the token is not passed on to other sites.
 - **The launcher** (`scripts/roco`) serves the built page on 127.0.0.1 only, and only files inside `dist/`.
-- **The page** keeps marks, ticks and alert history in the browser's own storage for the day. It sends nothing anywhere
-  except to the bridge address it was given. After **Reload the page**, a bridge address typed in Settings may stand in the
-  page's own address, so the server of the page sees its host and port. That button never puts an address with a token or a
-  login there.
+- **The page** keeps marks, ticks and alert history in the browser's own storage for the day. Apart from loading its own
+  files, it connects only to the bridge address it was given and, if you import a robot from a GitHub link, to GitHub
+  (`api.github.com` and `raw.githubusercontent.com`). That happens only after you press **Look up**: GitHub then sees your
+  IP address and which repository and files you ask for. No token, telemetry or recording is sent to it. After **Reload the
+  page**, a bridge address typed in Settings may stand in the page's own address, so the server of the page sees its host
+  and port. That button never puts an address with a token or a login there.
 - `tools/sim-drive/` is a simulator bridge that **does accept drive commands**. It has the same loopback and token rules.
   Never connect it to a robot.
 
