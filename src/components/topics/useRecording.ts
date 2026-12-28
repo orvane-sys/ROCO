@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { TopicReply, TopicRequest } from '../../workers/topicWorker'
 import { RecordingSource } from '../../topics/recordingSource'
 import { TopicStore, type WorkerLike } from '../../topics/topicStore'
+import { partText, whyNotLoaded, workerFailure } from '../../utils/loadPart'
 
 export interface OpenedRecording {
   name: string
@@ -17,7 +18,8 @@ export interface OpenedRecording {
 export type RecordingState =
   | { phase: 'none' }
   | { phase: 'opening'; name: string; fraction: number }
-  | { phase: 'failed'; name: string; message: string }
+  /** `notLoaded`: the reader's own file is missing, so `message` is about the page and not about the recording. */
+  | { phase: 'failed'; name: string; message: string; notLoaded?: boolean }
   | { phase: 'open'; recording: OpenedRecording }
 
 const newWorker = () => new Worker(new URL('../../workers/topicWorker.ts', import.meta.url), { type: 'module' })
@@ -45,8 +47,8 @@ export function useRecording(initial: File | null): { state: RecordingState; ope
     setState({ phase: 'opening', name: file.name, fraction: 0 })
     const w = newWorker()
     worker.current = w
-    const fail = (message: string) => {
-      setState({ phase: 'failed', name: file.name, message })
+    const fail = (message: string, notLoaded = false) => {
+      setState({ phase: 'failed', name: file.name, message, notLoaded })
       stop()
     }
     w.onmessage = (e: MessageEvent<TopicReply>) => {
@@ -64,8 +66,14 @@ export function useRecording(initial: File | null): { state: RecordingState; ope
         setState({ phase: 'open', recording: { name: file.name, size: file.size, messageCount: done ? m.messageCount : null, warning: done ? m.warning : undefined, ...p } })
       }
     }
-    w.onerror = () => {
-      if (worker.current === w) fail(player.current ? 'The reader for recordings stopped.' : 'The reader for recordings could not start.')
+    w.onerror = (e) => {
+      if (worker.current !== w) return
+      if (player.current) fail('The reader for recordings stopped.')
+      else if (workerFailure(e) === 'crashed') fail('The reader for recordings could not start.')
+      else
+        void whyNotLoaded().then((why) => {
+          if (worker.current === w) fail(partText(why), true) // not when the file was closed or replaced meanwhile
+        })
     }
     const request: TopicRequest = { type: 'open', file }
     w.postMessage(request)

@@ -22,7 +22,9 @@ Supported: the latest release only.
   referrer, so the address with the token is not passed on to other sites.
 - **The launcher** (`scripts/roco`) serves the built page on 127.0.0.1 only, and only files inside `dist/`.
 - **The page** keeps marks, ticks and alert history in the browser's own storage for the day. It sends nothing anywhere
-  except to the bridge address it was given.
+  except to the bridge address it was given. After **Reload the page**, a bridge address typed in Settings may stand in the
+  page's own address, so the server of the page sees its host and port. That button never puts an address with a token or a
+  login there.
 - `tools/sim-drive/` is a simulator bridge that **does accept drive commands**. It has the same loopback and token rules.
   Never connect it to a robot.
 

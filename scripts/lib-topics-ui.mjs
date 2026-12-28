@@ -439,10 +439,10 @@ export async function topicsInspectorCases({ browser, url, check }) {
       check((await page.getByRole('button', { name: 'Plot ok', exact: true }).count()) === 1, 'plot: a boolean is offered (it plots as 0 and 1)')
       check((await page.locator('li[data-series]').count()) === 2 && (await page.getByRole('button', { name: 'Plotted x', exact: true }).isDisabled()), 'plot: x and yaw were added by a click each, and x now says Plotted')
       await page.getByRole('button', { name: 'Plot nested.a', exact: true }).click()
-      await page.waitForTimeout(300)
+      await series('nested.a').first().waitFor({ timeout: 5000 }).catch(() => {})
       check((await page.locator('li[data-series]').count()) === 3 && (await series('nested.a').count()) === 1, `plot: a click on a nested number adds a third series (${await page.locator('li[data-series]').count()})`)
       await page.getByRole('button', { name: /^Remove .*nested\.a/ }).click()
-      await page.waitForTimeout(300)
+      await series('nested.a').first().waitFor({ state: 'detached', timeout: 5000 }).catch(() => {})
       check((await page.locator('li[data-series]').count()) === 2, `plot: Remove takes the series away (${await page.locator('li[data-series]').count()})`)
 
       // the plotted values, as drawn, against numbers worked out by hand (x counts up by 1 every 0.05 s)
@@ -746,6 +746,8 @@ export async function topicsSavedLayoutCases({ browser, url, check }) {
         await btn('Apply').click()
         await settle()
         await rig.publish(10)
+        // the plot shows them one update later
+        for (const end = Date.now() + 5000; Date.now() < end && (await heldNow()) < 10; ) await sleep(40)
         const heldA = await heldNow()
         const from3 = fake.allFrames().length
         await pick.selectOption('Slow')
@@ -1022,9 +1024,13 @@ export async function topicsMappingCases({ browser, url, check }) {
         const held = await settled(p.view)
         // the same values once more: the robot stands still, but the topic is alive
         await rig.send({ left_knee_joint: 0.1 })
-        check((await p.says(FROM)) && (await picture(p.view)).equals(held), `mapping: a message with the same values makes the view say "From topic" again, and nothing moves (${await p.badge()})`)
+        const alive = await p.says(FROM)
+        // read before the picture: on a slow computer that takes over 2 s, and then the topic is rightly called silent again
+        const knee = await p.row('left_knee_joint')
+        check(alive && (await picture(p.view)).equals(held), `mapping: a message with the same values makes the view say "From topic" again, and nothing moves (${await p.badge()})`)
+        check(knee[4] === 'Receiving', `mapping: the row of a knee that stands still then says "Receiving" (${knee})`)
         await rig.send({ left_knee_joint: 0.2 })
-        check((await p.shows('left_knee_joint', '0.300 rad')) && !(await p.box.innerText()).includes('has sent nothing') && (await p.row('left_knee_joint'))[4] === 'Moving', 'mapping: a new message takes that back')
+        check((await p.shows('left_knee_joint', '0.300 rad')) && !(await p.box.innerText()).includes('has sent nothing') && (await p.row('left_knee_joint'))[4] === 'Receiving', 'mapping: a new message takes that back')
       }
 
       // the G1's own data (frames of the sample, on the page's own socket) does not mix with the topic's pose
@@ -1058,7 +1064,7 @@ export async function topicsMappingCases({ browser, url, check }) {
         const n = model.length - 15
         check(await p.sees(`${29 - n} joints have no data from the topic and do not move: ${model.slice(0, 4).join(', ')}, ….`), `mapping: a topic with ${n} of the joints says how many do not move, and names them`)
         check(await p.sees(`Joints: ${n} of 29 linked`, 1000), `mapping: the heading of the joint table then counts ${n} of 29 linked`)
-        check((await p.row(first))[4] === 'No data: no topic joint is matched to it' && (await p.row(model[20]))[4] === 'Moving', `mapping: the table gives the reason for a joint without data (${await p.row(first)})`)
+        check((await p.row(first))[4] === 'No data: no topic joint is matched to it' && (await p.row(model[20]))[4] === 'Receiving', `mapping: the table gives the reason for a joint without data (${await p.row(first)})`)
         check((await p.btn('Use this mapping').count()) === 1 && (await p.box.locator('canvas').count()) === 0, 'mapping: the mapping saved for the first topic is not used for the second')
       }
 
@@ -1480,7 +1486,8 @@ export async function topicsPlaybackReadingCases({ browser, url, check }) {
     await p.row.waitFor({ timeout: 15000 })
     check(await p.slider.isDisabled(), 'reading: the slider is off while the file is read')
     check(/Reading the file, \d+ %\. Jumping is available when that is done\./.test(await p.row.innerText()), 'reading: the row says why')
-    check(/no-index\.mcap: reading the file; \d+ topics so far\./.test(await page.locator('#topics').innerText()), 'reading: the status line says so too')
+    // the row can be there one update (50 ms) before the sentence
+    check(await p.until(async () => /no-index\.mcap: reading the file; \d+ topics so far\./.test(await page.locator('#topics').innerText())), 'reading: the status line says so too')
     await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
     await p.btn('Play').click()
     await page.locator('[data-value=x]').waitFor({ timeout: 8000 })
@@ -1826,6 +1833,19 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       await p.until(async () => (await p.at()) > 0.1)
       return page
     },
+    // the workbench's file is gone from the server, as after an update of ROCO: the message is the main area
+    missing: async (w, h, theme) => {
+      const page = await newPage(browser, 1440, 900, theme)
+      const fake = await newBridge([], { source: 'robot', iface: 'eth0' })
+      await page.routeWebSocket(/^ws:\/\/bridge\.test:8765\//, (ws) => attachRoute(fake, ws))
+      await page.route(/\/assets\/TopicsSurface-/, (route) => route.fulfill({ status: 404 }))
+      await page.goto(url.replace('?demo=1', '?ws=' + encodeURIComponent(BRIDGE)))
+      await page.locator('button[data-action=topics]').click({ timeout: PAGE_READY_MS })
+      await page.getByRole('button', { name: 'Reload the page', exact: true }).waitFor({ timeout: 10000 })
+      await page.setViewportSize({ width: w, height: h })
+      await page.waitForTimeout(300)
+      return page
+    },
   }
   let runs = 0
   for (const theme of ['dark', 'light', 'contrast']) {
@@ -1842,13 +1862,22 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
           runs++
           for (const v of await axeOn(page)) check(false, `${at}: axe ${v}`)
           check(page.errors.length === 0, `${at}: no page errors (${page.errors[0] ?? ''})`)
+          if (kind === 'missing') {
+            const mains = await page.locator('main, [role=main]').evaluateAll((els) => els.map((e) => e.id))
+            check(mains.join() === 'topics', `${at}: the message is in the page's one main area, #topics (${mains.join() || 'none'})`)
+            const skip = page.getByRole('link', { name: 'Skip to the topic workbench' })
+            await skip.focus()
+            await page.keyboard.press('Enter')
+            const on = await page.evaluate(() => `${document.activeElement.tagName.toLowerCase()}#${document.activeElement.id}`)
+            check(on === 'main#topics', `${at}: the skip link moves the focus into it (${on})`)
+          }
         } finally {
           await page.close()
         }
       }
     }
   }
-  check(runs === 63, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu, the joint mapping and a playing recording`)
+  check(runs === 72, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu, the joint mapping, a playing recording and a workbench that could not be loaded`)
 
   // the keyboard: Tab from the top of the surface; each stop has a name, is on screen, is not covered and shows a focus mark
   for (const [kind, make] of Object.entries(KINDS)) {
@@ -1863,7 +1892,8 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
         if (s === null) break
         stops.push(s)
       }
-      check(stops.length >= 6, `keyboard, ${kind}: Tab reaches the controls (${stops.length} stops)`)
+      // the message has two controls; both are asked for by name below
+      check(stops.length >= (kind === 'missing' ? 2 : 6), `keyboard, ${kind}: Tab reaches the controls (${stops.length} stops)`)
       for (const s of stops) {
         check(s.named, `keyboard, ${kind}: ${s.what} has a name`)
         check(s.sized && s.inView, `keyboard, ${kind}: ${s.what} is on screen when focused`)
@@ -1880,6 +1910,9 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       if (kind === 'mapping') {
         for (const name of ['Stop', 'Export mapping', 'Import mapping', 'Forget the saved mapping']) check(stops.some((s) => s.what.includes(name)), `keyboard, mapping: ${name} is reached`)
         check(stops.filter((s) => s.what.startsWith('select')).length >= 4 && stops.some((s) => /Reversed/.test(s.what)) && stops.some((s) => /Offset/.test(s.what)) && stops.some((s) => s.what.startsWith('summary')), 'keyboard, mapping: the topic, the joint, its topic joint, sign, unit, offset and the table are reached')
+      }
+      if (kind === 'missing') {
+        for (const name of ['Reload the page', 'G1 monitor']) check(stops.some((s) => s.what === `button "${name}"`), `keyboard, missing: ${name} is reached (${stops.map((s) => s.what).join(' | ')})`)
       }
       if (kind === 'playing') {
         for (const name of ['Pause', 'Recording position']) check(stops.some((s) => s.what.includes(name)), `keyboard, playing: ${name} is reached`)

@@ -1433,6 +1433,155 @@ run().catch((e) => { window.__out = { error: String(e) } })
   }
 }
 
+// --- a part of the page that cannot be loaded: why, what a reload does, and that no secret reaches the page's address ------------
+{
+  // that this bundle runs here at all shows that loadPart.ts pulls in nothing that opens a socket (telemetryStream, importedAssets)
+  const page = (src) => `<!doctype html><html><head><script>var a = 1</script><script type="module" crossorigin src="${src}"></script></head><body><div id="root"></div></body></html>`
+  const portal = '<!doctype html><html><body><form action="/login"></form></body></html>'
+  for (const base of ['/assets/', '/ROCO/assets/', './assets/', 'assets/']) {
+    check(T.readsAsUpdate(page(base + 'index-NEW_1-a.js'), 'index-Old.js'), `update: another entry file under ${base} is one`)
+    check(!T.readsAsUpdate(page(base + 'index-Old.js'), 'index-Old.js'), `update: the same entry file under ${base} is not`)
+  }
+  for (const [what, html, entry] of [
+    ['a login portal', portal, 'index-Old.js'],
+    ['a page with an entry file but no root', page('/assets/index-New.js').replace('id="root"', 'id="app"'), 'index-Old.js'],
+    ['an empty answer', '', 'index-Old.js'],
+    ['the development page', page('/src/main.tsx'), 'main.tsx'],
+    ['a page whose own entry file is not known', page('/assets/index-New.js'), ''],
+  ]) check(!T.readsAsUpdate(html, entry), `update: not claimed for ${what}`)
+  check(T.readsAsRoco(page('/assets/index-New.js')) && !T.readsAsRoco(portal) && !T.readsAsRoco(''), "ROCO's own page is told from a login portal and an empty answer")
+
+  check(T.partText('updated') === 'ROCO was updated since this page was opened. Reload the page to use this part.', 'part text: updated')
+  check(T.partText('unreachable', 'x') === 'This part of ROCO could not be loaded: its server could not be reached or returned an error. Check the connection, then reload the page.', 'part text: unreachable')
+  check(T.partText('same', 'Failed to fetch') === 'This part of ROCO could not be loaded (Failed to fetch). Reload the page to try again.', 'part text: neither, with the reason')
+  check(T.partText('same') === 'This part of ROCO could not be loaded. Reload the page to try again.', 'part text: neither, without a reason')
+
+  check(T.workerFailure(new Event('error')) === 'missing' && T.workerFailure({ message: '' }) === 'missing', 'worker: an error without a message is a missing file')
+  check(T.workerFailure({ message: 'Uncaught Error: x' }) === 'crashed', 'worker: an error with a message is a crash')
+
+  // the plan for a reload. `page` is what the page was opened with, so `start` follows from it as telemetryStream.ts reads it
+  const HOME = 'http://localhost:8780/'
+  const DEFAULT = 'ws://localhost:8765'
+  const live = (wsUrl) => ({ wsUrl, sample: false })
+  const sample = (wsUrl) => ({ wsUrl, sample: true })
+  const plan = (href, start, now) => T.reloadPlan(href, start, now)
+  const kept = (r) => r.href === null && !r.reenter
+  const param = (r, name) => (r.href === null ? undefined : new URL(r.href).searchParams.getAll(name).join())
+  const at = (ws, rest = '') => `${HOME}?ws=${encodeURIComponent(ws)}${rest}`
+
+  let r = plan(HOME, live(DEFAULT), live('ws://robot:9000'))
+  check(param(r, 'ws') === 'ws://robot:9000' && !r.reenter, `reload: a plain typed address goes into the page's address (${r.href})`)
+  r = plan(HOME, live(DEFAULT), live('wss://[fd00::1]:9000/'))
+  check(param(r, 'ws') === 'wss://[fd00::1]:9000' && !r.reenter, `reload: so does an IPv6 one over wss (${r.href})`)
+  r = plan(at('ws://a:1', '&demo=1&demo=1'), sample('ws://a:1'), live('ws://robot:9000'))
+  check(param(r, 'ws') === 'ws://robot:9000' && param(r, 'demo') === '', `reload: it replaces another ws= and takes demo out (${r.href})`)
+  r = plan(`${HOME}?monitor=1&model=a%2Fb&ws=x&ws=y#here`, live(DEFAULT), live('ws://robot:9000'))
+  check(param(r, 'monitor') === '1' && param(r, 'model') === 'a/b' && param(r, 'ws') === 'ws://robot:9000' && r.href.endsWith('#here'), `reload: the other parameters and the # stay (${r.href})`)
+
+  for (const own of ['ws://a:1', 'ws://localhost:8765/?token=SECRET']) check(kept(plan(at(own), live(own), live(own))), `reload: the address the page was opened with stays as it is (${own})`)
+  check(kept(plan(HOME, live(DEFAULT), live(DEFAULT))) && kept(plan(at('nonsense'), live(DEFAULT), live(DEFAULT))), 'reload: the default address, with no ws= or a wrong one, changes nothing')
+  check(kept(plan(HOME, sample(DEFAULT), sample(DEFAULT))) && kept(plan(`${HOME}?demo=1`, sample(DEFAULT), sample('ws://robot/?token=SECRET'))), 'reload: a page opened on the sample and still on it changes nothing')
+  r = plan(`${HOME}?demo=1`, sample(DEFAULT), live(DEFAULT))
+  check(param(r, 'ws') === DEFAULT && param(r, 'demo') === '' && !r.reenter, `reload: the default address after leaving the sample is put in (${r.href})`)
+  r = plan(`${HOME}?monitor=1`, live(DEFAULT), sample('ws://robot/?token=SECRET'))
+  check(param(r, 'demo') === '1' && param(r, 'ws') === '' && param(r, 'monitor') === '1' && !r.reenter && !r.href.includes('SECRET'), `reload: the sample started with its button adds demo=1 and no address (${r.href})`)
+
+  for (const typed of [
+    'ws://robot:9000/?token=SECRET',
+    'ws://robot:9000?SECRET',
+    'ws://user:SECRET@robot:9000',
+    'ws://SECRET@robot:9000',
+    'ws://:SECRET@robot:9000',
+    'ws://robot:9000/SECRET',
+    'ws://robot:9000/#SECRET',
+    'ws://robot:99999/?token=SECRET',
+    'http://robot:9000/?token=SECRET',
+    'SECRET',
+    '',
+  ]) {
+    for (const [href, start] of [
+      [HOME, live(DEFAULT)],
+      [`${HOME}?demo=1`, sample(DEFAULT)],
+      [at('ws://a:1'), live('ws://a:1')],
+    ]) {
+      const got = plan(href, start, live(typed))
+      check(got.href === null && got.reenter && !JSON.stringify(got).includes('SECRET'), `reload: "${typed}" typed on ${href} never reaches the page's address and has to be typed again (${JSON.stringify(got)})`)
+    }
+  }
+
+  // the sentences: each alone, all, none; the last one is always there, one way or the other
+  const none = { reenter: false, importedRobot: false, sound: false, inWorkbench: false, live: true }
+  const KEPT = 'Marks and guided-check ticks are kept.'
+  const EACH = {
+    reenter: 'Enter the bridge address again in Settings after the reload. Until then this page may show another robot or the sample.',
+    importedRobot: 'Import your robot again after the reload.',
+    sound: 'Alert sound may need a click on the page after the reload.',
+    inWorkbench: 'An open recording has to be opened again after the reload.',
+  }
+  check(same(T.reloadNotes(none), [KEPT]), 'reload text: nothing is lost on a live robot but what is named')
+  for (const [k, text] of Object.entries(EACH)) check(same(T.reloadNotes({ ...none, [k]: true }), [text, KEPT]), `reload text: ${k} alone adds its own sentence`)
+  check(same(T.reloadNotes({ reenter: true, importedRobot: true, sound: true, inWorkbench: true, live: false }), [...Object.values(EACH), 'Marks and guided-check ticks made here are lost.']), 'reload text: all of them, on a replay')
+
+  // asking the page's server, with the browser's own names faked; the page was opened with a token in its address
+  const had = Object.fromEntries(['fetch', 'location', 'document'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  const fake = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true })
+  const asked = []
+  const serves = (status, html) => fake('fetch', async (u, o) => (asked.push([String(u), o]), new Response(html, { status })))
+  const consoleError = console.error
+  try {
+    fake('location', new URL('http://user:SECRET@localhost:8780/ROCO/?ws=ws%3A%2F%2Fa%2F%3Ftoken%3DSECRET#SECRET'))
+    fake('document', { querySelector: () => ({ getAttribute: () => '/ROCO/assets/index-Old.js' }) })
+    const refused = () => fake('fetch', async () => Promise.reject(new TypeError('Failed to fetch')))
+    const loadError = async () => {
+      console.error = () => {}
+      try {
+        return await T.loadPart(() => Promise.reject(new Error('gone'))).then(() => null, (e) => e)
+      } finally {
+        console.error = consoleError
+      }
+    }
+    for (const [what, set, answers, why] of [
+      ['a newer ROCO', () => serves(200, page('/ROCO/assets/index-New.js')), true, 'updated'],
+      ['the same ROCO', () => serves(200, page('/ROCO/assets/index-Old.js')), true, 'same'],
+      ['a login portal', () => serves(200, portal), false, 'same'],
+      ["an error with ROCO's page", () => serves(500, page('/ROCO/assets/index-New.js')), false, 'unreachable'],
+      ['nothing (refused)', refused, false, 'unreachable'],
+    ]) {
+      set()
+      check((await T.serverAnswers()) === answers, `server: ${what} ${answers ? 'allows' : 'does not allow'} a reload`)
+      check((await T.whyNotLoaded()) === why, `server: ${what} reads as "${why}"`)
+      const e = await loadError()
+      check(e instanceof T.PartLoadError && e.message === T.partText(why, 'gone') && e.cause?.message === 'gone', `server: ${what}: a part that fails says so and keeps the cause (${e?.message})`)
+    }
+    check(asked.length === 12 && asked.every(([u, o]) => u === 'http://localhost:8780/ROCO/' && o.cache === 'no-store' && o.signal instanceof AbortSignal), `server: it is asked for the page alone, with no query, login or #, not from the cache, with a time limit (${asked.length}, ${asked[0]?.[0]})`)
+    // the message left the screen while the server was being asked, before its answer
+    const c = new AbortController()
+    let reply
+    fake('fetch', () => new Promise((yes) => (reply = yes)))
+    const answer = T.serverAnswers(c.signal)
+    c.abort()
+    reply(new Response(page('/assets/index-Old.js')))
+    check((await answer) === false, 'server: a question that was cancelled allows no reload, whatever the answer')
+    // the build is made for Chrome 111, Firefox 114 and Safari 16.4, which have no AbortSignal.any
+    const any = Object.getOwnPropertyDescriptor(AbortSignal, 'any')
+    delete AbortSignal.any
+    try {
+      serves(200, page('/assets/index-Old.js'))
+      check(AbortSignal.any === undefined && (await T.serverAnswers(new AbortController().signal)) === true, 'server: a browser without AbortSignal.any reloads too')
+      check((await T.whyNotLoaded()) === 'same', 'server: and it reads the reason')
+    } finally {
+      if (any) Object.defineProperty(AbortSignal, 'any', any)
+    }
+    check((await T.loadPart(async () => 7)) === 7, 'a part that loads is handed on as it is')
+  } finally {
+    console.error = consoleError
+    for (const [k, d] of Object.entries(had)) {
+      if (d) Object.defineProperty(globalThis, k, d)
+      else delete globalThis[k]
+    }
+  }
+}
+
 // --- no eval in the decoder or its libraries (the page's CSP forbids it, and a worker's own eval is not covered by it) ----------
 function usesEvalText(text) {
   return /\beval\s*\(|new\s+Function\b|\bFunction\s*\(/.test(text)

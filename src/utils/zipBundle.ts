@@ -1,6 +1,7 @@
 // Unpacks an imported zip in a worker (src/workers/zipWorker.ts) and hands its files to the importer as File objects
 // whose `webkitRelativePath` is their path inside the zip, the same shape a folder import has.
 import { LIMITS, refuse, refusalMessage, ImportRefused, type RefusalReason } from './importLimits'
+import { PartLoadError, partText, whyNotLoaded, workerFailure } from './loadPart'
 import type { ZipReply } from '../workers/zipWorker'
 
 export const isZip = (f: File): boolean => /\.zip$/i.test(f.name)
@@ -24,7 +25,11 @@ export async function unpackZip(file: File, onProgress?: (done: number, total: n
           end(() => reject(new ImportRefused(reason, data.detail, refusalMessage(reason, data.detail))))
         } else end(() => reject(new Error(`The zip could not be unpacked: ${data.detail}`)))
       }
-      worker.onerror = (e) => end(() => reject(new Error(`The zip could not be unpacked: ${e.message || 'the unzip worker failed'}`)))
+      worker.onerror = (e) =>
+        end(() => {
+          if (workerFailure(e) === 'crashed') reject(new Error(`The zip could not be unpacked: ${e.message}`))
+          else void whyNotLoaded().then((why) => reject(new PartLoadError(partText(why))))
+        })
       worker.postMessage({ buf }, [buf])
     })
     return files.map(({ path, buf: bytes }) => {

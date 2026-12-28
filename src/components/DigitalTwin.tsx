@@ -28,11 +28,13 @@ import {
 import { collectDroppedFiles } from '../utils/droppedFiles'
 import { configureMultiFormatMeshLoader } from '../utils/meshLoaders'
 import { getImportedAssetResolver } from '../utils/importedAssets'
+import { loadPart } from '../utils/loadPart'
+import { ErrorBoundary } from './ErrorBoundary'
 import { freeViewJoints, getPose, posableJoints, startPose, stopPose, subscribePose, unposableJoints, unposableNote, type PoseJoint } from '../utils/manualPose'
 import { applyPose, getTopicPose, newPoseState, subscribeTopicPose, topicPoseNote } from '../topics/topicPose'
 import { acceptUnitsFix, acceptedUnitsFix, applyUnitsFix, checkUnits, type UnitsFix, type UnitsOffer } from '../utils/unitsCheck'
 
-const PosePanel = lazy(() => import('./PosePanel').then((m) => ({ default: m.PosePanel })))
+const PosePanel = lazy(() => loadPart(() => import('./PosePanel')).then((m) => ({ default: m.PosePanel })))
 
 // Standard/physical materials expose `emissive`; others (basic, line) do not, which the code checks at runtime.
 type EmissiveMaterial = THREE.Material & { emissive: THREE.Color; emissiveIntensity: number }
@@ -47,6 +49,8 @@ interface DigitalTwinProps {
   onFilesDropped?: (files: File[]) => void
   /** No live robot feed is on (no bridge, the sample, or a replay), so the joints may be posed by hand. See `poseAllowed`. */
   canPose?: boolean
+  /** The view stands in the topic workbench, where a reload also closes an open recording. */
+  inWorkbench?: boolean
 }
 
 export type SceneQuality = 'full' | 'low' | 'off'
@@ -110,7 +114,7 @@ function supportsWebGL(): boolean {
 const WEBGL_UNAVAILABLE_MESSAGE =
   '3D view unavailable: WebGL could not start in this browser. Teleop and telemetry still work.'
 
-export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 'full', onFilesDropped, canPose = false }: DigitalTwinProps) {
+export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 'full', onFilesDropped, canPose = false, inWorkbench }: DigitalTwinProps) {
   const containerRef = useRef<HTMLElement | null>(null)
   const mountRef = useRef<HTMLDivElement | null>(null)
   // Recolours the scene (background, floor, grid, markers) from the --scene-* tokens; set while the scene exists.
@@ -1082,9 +1086,12 @@ export function DigitalTwin({ status, activeProfile, selectedJointId, quality = 
           </div>
         </div>
         {posing && (
-          <Suspense fallback={null}>
-            <PosePanel note={unposableNote(unposable)} />
-          </Suspense>
+          // a boundary of its own, in the panel's place: the view and its Pose joints button stay, and posing off takes the message away
+          <ErrorBoundary label="The joint panel" inWorkbench={inWorkbench} place="shrink-0 h-1/2 sm:h-auto sm:w-72 sm:pt-14 flex flex-col">
+            <Suspense fallback={null}>
+              <PosePanel note={unposableNote(unposable)} />
+            </Suspense>
+          </ErrorBoundary>
         )}
       </div>
 

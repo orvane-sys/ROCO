@@ -128,6 +128,18 @@ export function sourceBadge(state: MonitorState): string | null {
   return `${h.source === 'robot' ? 'ROBOT' : 'SIM'} via DDS (${h.iface})`
 }
 
+/**
+ * Whose state and alerts the header shows, in words: said while the topic workbench shows a recording. It names the source only; whether that
+ * is live, lost or halted is the header's to say. The sample is a replay with `demo` added, so that is asked first.
+ */
+export function headerSource(state: MonitorState, isMonitor: boolean): string {
+  const h = state.hello
+  if (!h || !isMonitor) return 'the bridge connection'
+  if (h.demo) return 'the G1 sample recording'
+  if (h.source === 'replay') return `the replay ${state.replay?.file ?? h.replay?.file ?? ''}`.trim()
+  return h.source === 'robot' ? 'the robot' : 'the simulator'
+}
+
 /** Plain names for the alert kinds the bridge raises. */
 export const KIND_LABEL: Record<string, string> = {
   pd_demand: 'PD demand',

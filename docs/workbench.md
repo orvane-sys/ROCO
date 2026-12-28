@@ -31,6 +31,9 @@ ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
 Press **Open a recording**, or drop an `.mcap` file on the workbench or its 3D view. It opens paused, with a fresh view. A
 bridge connection goes on in the background and comes back when you close the recording.
 
+While a recording is open, the header and the alerts still describe the robot, simulator, replay or sample ROCO is connected
+to; a line above the workbench says so.
+
 No recording at hand? In the workbench, press **Try a sample recording**: 20 s of G1 joint angles that are computed, not from a
 robot. Choose `/joint_states` under [Moving the 3D model](#moving-the-3d-model): all 29 joints are linked, and 9 of them move
 (2 are held at a fixed angle and 18 stay at 0).

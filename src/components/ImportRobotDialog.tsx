@@ -1,11 +1,13 @@
 import { useEffect, useState, useRef } from 'react'
 import { Dialog } from './Dialog'
+import { PartNotLoaded } from './ErrorBoundary'
 import { FolderUp, FileCode, Upload, CheckCircle2, AlertCircle, Loader2, Download, RotateCcw, Link2 } from 'lucide-react'
 import { collectDroppedFiles, importFailure, importRobotFiles, type ImportOptions, type XacroArg } from '../utils/robotImporter'
 import { REPORT_KINDS, type ImportReport, type ReportKind } from '../utils/importReport'
 import type { CheckFinding } from '../utils/modelChecker'
 import type { GithubPlan } from '../utils/githubSource'
 import { downloadText, fileStamp } from '../utils/download'
+import { loadPart, PartLoadError } from '../utils/loadPart'
 import type { RobotProfile } from '../config/robotRegistry'
 
 // webkitdirectory picks a folder (Chrome, Edge, Firefox, Safari). @types/react types it only from 19.3.3; a spread attribute is not
@@ -20,6 +22,8 @@ interface ImportRobotDialogProps {
   initialFiles?: File[] | null
   /** A shared link's `?model=` value: it only fills the GitHub field; nothing is downloaded until Look up is clicked. */
   initialGithub?: string | null
+  /** Opened over the topic workbench: a reload would close a recording opened there. */
+  inWorkbench?: boolean
 }
 
 const KIND_LABEL: Record<ReportKind, string> = {
@@ -61,10 +65,14 @@ type LeftOut = { lfs: string[]; links: string[] }
 const NONE_LEFT: LeftOut = { lfs: [], links: [] }
 const mb = (bytes: number) => (bytes / 2 ** 20).toFixed(1)
 
-export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFiles, initialGithub }: ImportRobotDialogProps) {
+/** Shown in the error boxes: a part of ROCO that could not be loaded is kept as it is, for its reload button; any other error as its text. */
+type Problem = string | PartLoadError
+const problemOf = (e: unknown, fallback: string): Problem => (e instanceof PartLoadError ? e : e instanceof Error && e.message ? e.message : fallback)
+
+export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFiles, initialGithub, inWorkbench }: ImportRobotDialogProps) {
   const [isDragging, setIsDragging] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
+  const [error, setError] = useState<Problem | null>(null)
   const [successProfile, setSuccessProfile] = useState<RobotProfile | null>(null)
   const [details, setDetails] = useState<Details>(NO_DETAILS)
   // the argument values typed into the form, by name; only these are sent again, so defaults that use other args follow them
@@ -84,7 +92,7 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
   const [ghUrl, setGhUrl] = useState(initialGithub ?? '')
   const [ghBusy, setGhBusy] = useState<'look' | 'fetch' | null>(null)
   const [ghPlan, setGhPlan] = useState<GithubPlan | null>(null)
-  const [ghError, setGhError] = useState<string | null>(null)
+  const [ghError, setGhError] = useState<Problem | null>(null)
   const [ghProgress, setGhProgress] = useState<{ done: number; total: number } | null>(null)
   const [shareLink, setShareLink] = useState<{ url: string; copied: boolean } | null>(null)
   const ghAbort = useRef<AbortController | null>(null)
@@ -131,9 +139,7 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
       setError(
         gone
           ? 'A chosen file changed, moved or was deleted after it was chosen, so it could not be read. Choose the files again.'
-          : err instanceof Error && err.message
-            ? err.message
-            : 'Failed to parse and import robot description.'
+          : problemOf(err, 'Failed to parse and import robot description.')
       )
       const failed = importFailure(err)
       if (failed) addLeftOut(failed.report)
@@ -170,14 +176,14 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
   const githubFailed = (c: AbortController, e: unknown, fallback: string) => {
     if (c.signal.aborted) return
     console.error('GitHub import error:', e)
-    setGhError(e instanceof Error && e.message ? e.message : fallback)
+    setGhError(problemOf(e, fallback))
   }
   const lookUpGithub = async () => {
     const c = startGithub()
     setGhPlan(null)
     setGhBusy('look')
     try {
-      const { lookUp } = await import('../utils/githubSource')
+      const { lookUp } = await loadPart(() => import('../utils/githubSource'))
       const plan = await lookUp(ghUrl, c.signal)
       if (!c.signal.aborted) setGhPlan(plan)
     } catch (e) {
@@ -192,7 +198,7 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
     setGhBusy('fetch')
     setGhProgress(null)
     try {
-      const { fetchPlan } = await import('../utils/githubSource')
+      const { fetchPlan } = await loadPart(() => import('../utils/githubSource'))
       const got = await fetchPlan(ghPlan, c.signal, (done, total) => setGhProgress({ done, total }))
       if (c.signal.aborted) return
       setGhBusy(null)
@@ -222,7 +228,7 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
       'ROCO import report',
       `Model: ${successProfile ? `${successProfile.name} (${successProfile.joints.length} joint${successProfile.joints.length === 1 ? '' : 's'})` : 'not imported'}`,
       ...(details.mainFile ? [`Main file: ${details.mainFile}`] : []),
-      ...(error ? [`Error: ${error}`] : []),
+      ...(error ? [`Error: ${typeof error === 'string' ? error : error.message}`] : []),
       ...details.xacroArgs.map((a) => `xacro arg ${a.name} = ${a.value ?? '(no value)'}`),
       '',
     ]
@@ -316,7 +322,7 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
         {error && (
           <div className="flex items-start gap-2 p-3 rounded-lg bg-crit-soft/60 border border-crit-line/60 text-xs text-crit-ink">
             <AlertCircle className="w-4 h-4 text-crit shrink-0 mt-0.5" />
-            <span className="flex-1 break-words min-w-0">{error}</span>
+            {typeof error === 'string' ? <span className="flex-1 break-words min-w-0">{error}</span> : <PartNotLoaded text={error.message} inWorkbench={inWorkbench} />}
           </div>
         )}
 
@@ -567,13 +573,20 @@ export function ImportRobotDialog({ isOpen, onClose, onImportSuccess, initialFil
           <div aria-live="polite" className="text-xs">
             {ghBusy === 'look' && <p className="text-ink-soft">Looking up the link…</p>}
             {ghBusy === 'fetch' && <p className="text-ink-soft">Downloading{ghProgress ? ` ${ghProgress.done} of ${ghProgress.total} files` : ''}…</p>}
-            {ghError && (
+            {typeof ghError === 'string' && (
               <div className="flex items-start gap-2 p-3 rounded-lg bg-crit-soft/60 border border-crit-line/60 text-crit-ink">
                 <AlertCircle className="w-4 h-4 text-crit shrink-0 mt-0.5" aria-hidden="true" />
                 <span className="flex-1 break-words min-w-0">{ghError}</span>
               </div>
             )}
           </div>
+          {/* outside the polite region above: its message is an alert of its own */}
+          {ghError instanceof PartLoadError && (
+            <div className="flex items-start gap-2 p-3 rounded-lg bg-crit-soft/60 border border-crit-line/60 text-xs text-crit-ink">
+              <AlertCircle className="w-4 h-4 text-crit shrink-0 mt-0.5" aria-hidden="true" />
+              <PartNotLoaded text={ghError.message} inWorkbench={inWorkbench} />
+            </div>
+          )}
           {ghPlan && (
             <section aria-label="GitHub files" className="p-3 rounded-lg bg-raised border border-line-strong text-xs flex flex-col gap-2">
               <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-0.5">

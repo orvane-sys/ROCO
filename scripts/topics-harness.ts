@@ -23,6 +23,7 @@ export * from '../src/topics/recordingSource.ts'
 export * from '../src/topics/layouts.ts'
 export * from '../src/topics/mapping.ts'
 export * from '../src/topics/topicPose.ts'
+export * from '../src/utils/loadPart.ts'
 export { matchMotorSlots } from '../src/utils/motorMatch.ts'
 export { G1_29DOF_PROFILE } from '../src/config/robotRegistry.ts'
 

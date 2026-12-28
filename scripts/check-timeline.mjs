@@ -467,8 +467,6 @@ const viewOf = ({ active = [], closed = [], info = [] } = {}) => ({
   check(!stale[1].ok, 'robot state that stopped arriving is not "OK"')
 }
 
-console.log(`check-timeline: ${passed} checks passed${failed ? `, ${failed} FAILED` : ''}`)
-
 // -- wording that depends on the replay position (3D badge, idle plots, position corner) ------------------------------------------
 {
   const rp = (extra = {}) => live({ replay: { type: 'replay', file: 'f', store: 's', t0: 1000, t1: 1236.2, t: 1198.8, speed: 1, playing: true, ended: false, indexing: false, busy: null, speeds: [1], ...extra } })
@@ -489,4 +487,20 @@ console.log(`check-timeline: ${passed} checks passed${failed ? `, ${failed} FAIL
   check(fmtMod.positionText(live(), pose, 2).x === '0.00', 'live data keeps showing the position')
 }
 
+// -- whose state the header shows, while the workbench shows a recording ---------------------------------------------------------
+{
+  const of = (hello, replay = null, isMonitor = true) => fmtMod.headerSource({ hello, replay }, isMonitor)
+  const replayHello = { source: 'replay', replay: { file: 'stand_cal16' } }
+  const demo = { title: 'Simulated G1', recorded: '2026-11-11' }
+  check(of({ source: 'robot', iface: 'eth0' }) === 'the robot', 'header source: a robot')
+  check(of({ source: 'sim', iface: 'lo' }) === 'the simulator', 'header source: a simulator')
+  check(of(replayHello, { file: 'walk_2' }) === 'the replay walk_2', 'header source: a replay, by the file that plays now')
+  check(of(replayHello) === 'the replay stand_cal16', 'header source: a replay before its first status, by the file of its hello')
+  check(of({ source: 'replay' }) === 'the replay', 'header source: a replay without a file name')
+  check(of({ ...replayHello, demo }, { file: 'g1-sample' }) === 'the G1 sample recording', 'header source: the sample is a replay hello with `demo`, and is called the sample')
+  check(of(null) === 'the bridge connection' && of(null, { file: 'walk_2' }) === 'the bridge connection', 'header source: no hello yet, or the link was lost and the page has forgotten the old bridge')
+  check(of({ source: 'robot', iface: 'eth0' }, null, false) === 'the bridge connection', 'header source: not a monitor feed')
+}
+
+console.log(`check-timeline: ${passed} checks passed${failed ? `, ${failed} FAILED` : ''}`)
 if (failed) process.exit(1)
