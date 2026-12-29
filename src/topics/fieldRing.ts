@@ -4,13 +4,15 @@ export const RING_CAPACITY = 4096
 export const MAX_FIELDS = 64
 /** Topics faster than 200 Hz keep one point per 5 ms. */
 export const MIN_GAP_S = 0.005
+/** Messages of different senders of one topic can change places on the way, mostly by less than 0.3 s, by more with many senders on a slow link. A point up to this much older is left out. */
+export const LATE_S = 5
 
 export interface Window {
   t: Float64Array
   v: Float64Array
 }
 
-/** A fixed-size ring of (time, value) points for one plotted field. Time is in seconds and must not go backwards. */
+/** A fixed-size ring of (time, value) points for one plotted field. Time is in seconds and never goes backwards in it. */
 export class FieldRing {
   readonly capacity: number
   private t: Float64Array
@@ -18,7 +20,7 @@ export class FieldRing {
   private head = 0
   private size = 0
   private last = -Infinity
-  /** Points dropped because they came less than 5 ms after the one before. */
+  /** Points left out because they came less than 5 ms after the one before, or were a little older than it. */
   decimated = 0
 
   constructor(capacity = RING_CAPACITY) {
@@ -33,7 +35,7 @@ export class FieldRing {
 
   push(t: number, v: number): boolean {
     if (!Number.isFinite(t) || !Number.isFinite(v)) return false
-    if (t < this.last) this.clear() // a seek or a new recording: start again rather than draw a line backwards
+    if (t < this.last - LATE_S) this.clear() // the bridge's clock was set back, or a very late message: start again rather than draw a line backwards
     if (t - this.last < MIN_GAP_S) {
       this.decimated++
       return false

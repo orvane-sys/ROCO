@@ -16,7 +16,7 @@ import socket
 import struct
 import time
 from collections import deque
-from typing import Deque, Dict, Iterable, Optional, Tuple
+from typing import Callable, Deque, Dict, Iterable, Optional, Tuple, Union
 from urllib.parse import parse_qs, urlparse
 
 # The repository root, so the profiles' model paths work from any working directory
@@ -280,17 +280,25 @@ class _Client:
         self.wake = asyncio.Event()
         self.draining_since: Optional[float] = None        # set while drain() waits for a full socket
         self.task: Optional[asyncio.Task] = None
+        # Protocol v2 only (roco_v2.Hub): asked for the next message whenever the client can take one; None = nothing to send now.
+        self.pull: Optional[Callable[[], Union[str, bytes, None]]] = None
+        self.pong: Optional[bytes] = None                  # with pull set: the answer to the newest ping
 
 
 class BuiltinWebSocketServer:
     """Minimal, robust RFC-6455 WebSocket server implemented on asyncio.start_server."""
 
-    def __init__(self, host: str, port: int, on_message_cb, policy: Optional[AccessPolicy] = None, on_connect=None):
+    def __init__(self, host: str, port: int, on_message_cb, policy: Optional[AccessPolicy] = None, on_connect=None,
+                 on_client_message=None, on_client_gone=None):
         self.host = host
         self.port = port
         # Optional () -> list of str/bytes messages sent to each new client right after the handshake.
         self.on_connect = on_connect
         self.on_message_cb = on_message_cb
+        # Optional, for a caller that has to know who sent a message: (client, payload, is_text) in place of on_message_cb(payload),
+        # and (client) once when a connected client has gone.
+        self.on_client_message = on_client_message
+        self.on_client_gone = on_client_gone
         self.policy = policy or AccessPolicy(host)
         self.clients: Dict[asyncio.StreamWriter, _Client] = {}
         self.server: Optional[asyncio.Server] = None
@@ -328,19 +336,27 @@ class BuiltinWebSocketServer:
     async def broadcast_binary(self, data: bytes):
         await self.broadcast(data)
 
-    async def broadcast(self, data):
-        """Queues the frame for every client and returns at once; each client's own task writes it."""
+    async def broadcast(self, data, skip=()):
+        """Queues the frame for every client (but those in `skip`) and returns at once; each client's own task writes it."""
         if not self.clients:
             return
         frame = self._frame(data)
         now = time.monotonic()
         for c in list(self.clients.values()):
-            # Only a client whose socket is full counts as behind: after a stall of the bridge itself, every queue has
-            # old frames but no writer has had a turn yet.
-            if c.draining_since is not None and c.queue and now - c.queue[0][0] > MAX_CLIENT_LAG_S:
-                self._drop_slow(c, now - c.queue[0][0])
-            else:
-                self._enqueue(c, frame, now)
+            if c not in skip:
+                self._queue_or_drop(c, frame, now)
+
+    def send(self, c: _Client, data):
+        """Queues one message for one client."""
+        self._queue_or_drop(c, self._frame(data), time.monotonic())
+
+    def _queue_or_drop(self, c: _Client, frame: bytes, now: float):
+        # Only a client whose socket is full counts as behind: after a stall of the bridge itself, every queue has
+        # old frames but no writer has had a turn yet.
+        if c.draining_since is not None and c.queue and now - c.queue[0][0] > MAX_CLIENT_LAG_S:
+            self._drop_slow(c, now - c.queue[0][0])
+        else:
+            self._enqueue(c, frame, now)
 
     @staticmethod
     def _enqueue(c: _Client, frame: bytes, now: float):
@@ -355,21 +371,55 @@ class BuiltinWebSocketServer:
               "it can reconnect")
         c.writer.transport.abort()   # close() would wait to flush to a reader that is not reading
 
+    # -- a client whose messages are put together on request (protocol v2) --
+    @staticmethod
+    def start_pull(c: _Client, pull):
+        """From now on `pull` gives this client's messages, one at a time, each asked for only when the one before has left. What is
+        in the queue goes first. The write buffer's limit is 0, because otherwise drain() returns with up to 64 KB still unsent."""
+        c.writer.transport.set_write_buffer_limits(high=0)
+        c.pull = pull
+        c.wake.set()
+
+    @staticmethod
+    def unsent(c: _Client) -> int:
+        """Bytes of the message being written that the socket has not taken yet."""
+        return c.writer.transport.get_write_buffer_size()
+
+    def drop(self, c: _Client, why: str):
+        """Ends one client's connection at once."""
+        if self.clients.pop(c.writer, None) is None:
+            return
+        self.dropped_slow += 1
+        print(f"[ROCO Bridge] Disconnected a client: {why} (peer {c.writer.get_extra_info('peername')}); it can reconnect")
+        c.writer.transport.abort()
+
     @staticmethod
     async def _send_loop(c: _Client):
         w = c.writer
         try:
             while True:
-                while not c.queue:
-                    c.wake.clear()
-                    await c.wake.wait()
-                _, frame = c.queue.popleft()
+                if c.queue:
+                    _, frame = c.queue.popleft()
+                elif c.pong is not None:
+                    frame, c.pong = c.pong, None
+                else:
+                    c.wake.clear()   # before pull(), which may itself ask to be called again
+                    data = c.pull() if c.pull is not None else None
+                    if data is None:
+                        await c.wake.wait()
+                        continue
+                    frame = BuiltinWebSocketServer._frame(data)
                 w.write(frame)
                 c.draining_since = time.monotonic()
                 await w.drain()
                 c.draining_since = None
+                if c.pull is not None:
+                    await asyncio.sleep(0)   # drain() of a socket with room does not give the others a turn, and pull() may go on for long
         except (ConnectionError, OSError):
             pass   # the reader side sees the same loss and cleans up
+        except Exception as e:   # a fault in pull(): end the connection, or the client would wait for ever
+            print(f"[ROCO Bridge] Disconnected a client after an error while sending: {type(e).__name__}: {e}")
+            w.transport.abort()
 
     @staticmethod
     async def _reject(writer: asyncio.StreamWriter, status: str):
@@ -466,9 +516,20 @@ class BuiltinWebSocketServer:
                     break
                 elif opcode == 0x09:  # Ping: echo the payload in the pong (control frames are <= 125 B)
                     payload = payload[:125]
-                    self._enqueue(client, bytes([0x8A, len(payload)]) + payload, time.monotonic())
+                    pong = bytes([0x8A, len(payload)]) + payload
+                    if client.pull is None:
+                        self._enqueue(client, pong, time.monotonic())
+                    else:   # only the newest is answered (RFC 6455 5.5.3), so pings from a client that does not read cannot pile up
+                        client.pong = pong
+                        client.wake.set()
                 elif opcode in (0x02, 0x01):  # Binary or Text
-                    self.on_message_cb(payload)
+                    if self.on_client_message is not None:
+                        self.on_client_message(client, payload, opcode == 0x01)
+                        await asyncio.sleep(0)   # the others get a turn, also while this client's next messages are already here
+                        if writer not in self.clients:
+                            break   # dropped: what it sent before that is not for anybody
+                    else:
+                        self.on_message_cb(payload)
 
         except (
             asyncio.IncompleteReadError,
@@ -482,6 +543,8 @@ class BuiltinWebSocketServer:
             self.clients.pop(writer, None)
             if client is not None and client.task is not None:
                 client.task.cancel()
+                if self.on_client_gone is not None:
+                    self.on_client_gone(client)
             writer.close()
             try:
                 await asyncio.wait_for(writer.wait_closed(), CLOSE_TIMEOUT_S)

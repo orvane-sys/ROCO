@@ -27,6 +27,21 @@ export function encodeBatch(records) {
   return out
 }
 
+/** The RCP2 parts of one message: tag, [u32 subscription][u64 receive ns][u32 whole length][u32 offset], then at most 64 KB. */
+export function encodeParts({ sub, ns, payload }) {
+  const parts = []
+  for (let at = 0; at < payload.length; at += 65536) {
+    const head = Buffer.alloc(24)
+    head.write('RCP2', 0, 'ascii')
+    head.writeUInt32LE(sub, 4)
+    head.writeBigUInt64LE(BigInt(ns ?? 0), 8)
+    head.writeUInt32LE(payload.length, 16)
+    head.writeUInt32LE(at, 20)
+    parts.push(Buffer.concat([head, payload.subarray(at, at + 65536)]))
+  }
+  return parts
+}
+
 /** Unitree's checksum: CRC-32 (0x04c11db7, highest bit first) over the little-endian words before the last one. */
 function crcOf(f) {
   let crc = 0xffffffff
@@ -127,6 +142,12 @@ export class FakeV2Bridge {
     this.binary(client, encodeBatch(records))
   }
 
+  /** One message of a subscription as the bridge sends it: over 64 KB in parts. */
+  send(client, record) {
+    if (record.payload.length > 65536) for (const part of encodeParts(record)) this.binary(client, part)
+    else this.sendBatch(client, [record])
+  }
+
   /** One message of a topic, to every client that subscribed to it. */
   publish(topic, payload, ns = 0n) {
     const channel = [...this.channels.values()].find((c) => c.topic === topic)
@@ -135,7 +156,7 @@ export class FakeV2Bridge {
     for (const c of this.clients) {
       for (const [id, s] of c.subs) {
         if (s.channel === channel.id) {
-          this.sendBatch(c, [{ sub: id, ns, payload }])
+          this.send(c, { sub: id, ns, payload })
           n++
         }
       }
@@ -171,7 +192,7 @@ export class FakeV2Bridge {
     } else if (m.type === 'subscribe') {
       for (const s of m.subscriptions ?? []) {
         if (!this.channels.has(s.channel)) this.error(client, 'unknown_channel')
-        else if (client.subs.has(s.id)) this.error(client, 'duplicate_subscription')
+        else if (client.subs.has(s.id) || [...client.subs.values()].some((o) => o.channel === s.channel)) this.error(client, 'duplicate_subscription')
         else if (client.subs.size >= this.maxSubscriptions) this.error(client, 'too_many_subscriptions')
         else if (!(s.maxHz >= 0.1 && s.maxHz <= 1000)) this.error(client, 'rate_limit')
         else client.subs.set(s.id, { channel: s.channel, maxHz: s.maxHz })

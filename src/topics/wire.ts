@@ -23,6 +23,8 @@ export const WIRE = {
   maxHz: 1000,
   minHz: 0.1,
   defaultHz: 50,
+  /** A larger message comes in parts of this size (protocol-v2 §4). */
+  partBytes: 64 * 1024,
   /** The G1 frame travels on this subscription id, and is not an ordinary channel. */
   g1: 0,
 }
@@ -31,7 +33,7 @@ export const WIRE = {
 export const G1_FRAME_BYTES = 2092
 export const G1_TICK_OFFSET = 12
 
-export type WireErrorCode = 'forbidden-type' | 'too-long' | 'bad-batch' | 'bad-message'
+export type WireErrorCode = 'forbidden-type' | 'too-long' | 'bad-batch' | 'bad-part' | 'oversize' | 'bad-message'
 
 export class WireError extends Error {
   code: WireErrorCode
@@ -138,6 +140,76 @@ export function parseBatch(buf: Uint8Array): Batch {
   }
   if (at !== buf.length) throw new WireError('bad-batch', 'A batch has bytes after its last record.')
   return { records, oversize }
+}
+
+// --- binary: the RCP2 part ---------------------------------------------------------------------------------------------------
+
+export interface Part {
+  subscription: number
+  receiveNs: bigint
+  /** Bytes of the whole message. */
+  whole: number
+  offset: number
+  bytes: Uint8Array
+}
+
+const PART_HEAD = 24
+
+/** True for a frame that starts with the tag of a part. */
+export function isPart(buf: Uint8Array): boolean {
+  return buf.length >= PART_HEAD && buf[0] === 0x52 && buf[1] === 0x43 && buf[2] === 0x50 && buf[3] === 0x32
+}
+
+/**
+ * Reads one `RCP2` part. Every part but the last holds exactly 64 KB, so its place and the whole length fix its size; any other size
+ * is an error. The bytes are a view on `buf`.
+ */
+export function parsePart(buf: Uint8Array): Part {
+  if (!isPart(buf)) throw new WireError('bad-part', 'Not a part of a message.')
+  const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  const whole = view.getUint32(16, true)
+  const offset = view.getUint32(20, true)
+  const bytes = buf.subarray(PART_HEAD)
+  if (offset >= whole || offset % WIRE.partBytes !== 0 || bytes.length !== Math.min(WIRE.partBytes, whole - offset)) throw new WireError('bad-part', 'A part of a large message has the wrong length.')
+  return { subscription: view.getUint32(4, true), receiveNs: view.getBigUint64(8, true), whole, offset, bytes }
+}
+
+/**
+ * Joins the parts of one large message at a time (protocol-v2 §4). It holds only bytes that came: the whole message is made when its
+ * last part is there, so a bridge that says "16 MB" again and again costs nothing.
+ */
+export class PartJoiner {
+  private now: { subscription: number; receiveNs: bigint; whole: number; got: number; bytes: Uint8Array[] } | null = null
+
+  /** The message this part completes, or null. Throws for one that does not follow the part before it; the message is then given up. */
+  add(p: Part): BatchRecord | null {
+    if (p.offset === 0) {
+      this.now = null
+      if (p.whole > LIMITS.record) throw new WireError('oversize', 'A message is over 16 MB.')
+      this.now = { subscription: p.subscription, receiveNs: p.receiveNs, whole: p.whole, got: 0, bytes: [] }
+    } else if (p.whole > LIMITS.record) return null // its first part was refused
+    const m = this.now
+    if (!m || m.subscription !== p.subscription || m.receiveNs !== p.receiveNs || m.whole !== p.whole || m.got !== p.offset) {
+      this.now = null
+      throw new WireError('bad-part', 'A part of a large message is missing.')
+    }
+    m.bytes.push(p.bytes)
+    m.got += p.bytes.length
+    if (m.got < m.whole) return null
+    this.now = null
+    const payload = new Uint8Array(m.whole)
+    let at = 0
+    for (const b of m.bytes) {
+      payload.set(b, at)
+      at += b.length
+    }
+    return { subscription: m.subscription, receiveNs: m.receiveNs, payload }
+  }
+
+  /** Gives up the unfinished message, or only one of this subscription. */
+  forget(subscription?: number): void {
+    if (subscription === undefined || this.now?.subscription === subscription) this.now = null
+  }
 }
 
 // --- text: what the bridge sends ----------------------------------------------------------------------------------------------

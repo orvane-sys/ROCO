@@ -7,7 +7,7 @@ import { G1_CHANNEL, g1Channel, g1ModeMachine, g1TypeKnown } from './g1Frame.ts'
 import type { SourceEvents, SourceRecord, SourceState, TopicSource } from './source.ts'
 import type { ChannelInfo } from './types.ts'
 import { LIMITS } from './types.ts'
-import { G1_FRAME_BYTES, WIRE, WireError, clampHz, errorNote, helloMessage, parseBatch, parseServerMessage, subscribeMessages, unsubscribeMessage, isBatch, type SubscriptionStats } from './wire.ts'
+import { G1_FRAME_BYTES, PartJoiner, WIRE, WireError, clampHz, errorNote, helloMessage, isBatch, isPart, parseBatch, parsePart, parseServerMessage, subscribeMessages, unsubscribeMessage, type SubscriptionStats } from './wire.ts'
 
 /** The part of a WebSocket this file uses, so a check can stand in for the network. */
 export interface WebSocketLike {
@@ -84,6 +84,7 @@ export class BridgeV2Source implements TopicSource {
   private g1Mode: number | null = null
   /** When the G1 frame's rate was last worked out, and the frames until then: the bridge gives rates of its topics only. */
   private g1Rate: { atMs: number; frames: number } | null = null
+  private readonly joiner = new PartJoiner()
   private warnedBatch = false
   private warnedOversize = false
   private warnedText = false
@@ -143,6 +144,7 @@ export class BridgeV2Source implements TopicSource {
     this.active.clear()
     this.subByTopic.clear()
     this.statsBySub.clear()
+    this.joiner.forget()
     this.nextId = 1
     this.g1Frames = 0
     this.g1Last = this.g1Mode = this.g1Rate = null
@@ -300,7 +302,10 @@ export class BridgeV2Source implements TopicSource {
       // a topic that came back may have a new channel id; its subscription is kept by the bridge, so follow it
       const sub = this.subByTopic.get(c.topic)
       const a = sub === undefined ? undefined : this.active.get(sub)
-      if (a) a.channelId = c.id
+      if (sub !== undefined && a && a.channelId !== c.id) {
+        a.channelId = c.id
+        this.joiner.forget(sub) // half a message of the old type
+      }
     }
     this.o.events.channels(this.list())
     this.subscribeWanted()
@@ -326,6 +331,7 @@ export class BridgeV2Source implements TopicSource {
 
   private onBinary(buf: Uint8Array): void {
     if (!this.welcomed) return
+    if (isPart(buf)) return this.onPart(buf)
     if (!isBatch(buf)) {
       if (!this.warnedBatch) this.o.events.note('The bridge sent data this page does not read.')
       this.warnedBatch = true
@@ -339,11 +345,7 @@ export class BridgeV2Source implements TopicSource {
       this.warnedBatch = true
       return
     }
-    if (batch.oversize.length) {
-      this.oversizeDropped += batch.oversize.length
-      if (!this.warnedOversize) this.o.events.note(`The bridge sent a message over ${LIMITS.record / 1024 / 1024} MB, which this page does not take.`)
-      this.warnedOversize = true
-    }
+    if (batch.oversize.length) this.tooLarge(batch.oversize.length)
     const out: SourceRecord[] = []
     for (const r of batch.records) {
       if (r.subscription === WIRE.g1) {
@@ -368,6 +370,27 @@ export class BridgeV2Source implements TopicSource {
       out.push({ subscription: r.subscription, channelId: a.channelId, receiveNs: r.receiveNs, payload: r.payload.slice() })
     }
     if (out.length) this.o.events.records(out)
+  }
+
+  /** One part of a message over 64 KB. */
+  private onPart(buf: Uint8Array): void {
+    try {
+      const part = parsePart(buf)
+      const a = this.active.get(part.subscription)
+      if (!a) return // on its way when the page unsubscribed
+      const r = this.joiner.add(part)
+      if (r) this.o.events.records([{ ...r, channelId: a.channelId }])
+    } catch (e) {
+      if (e instanceof WireError && e.code === 'oversize') return this.tooLarge(1)
+      if (!this.warnedBatch) this.o.events.note(e instanceof WireError ? e.message : 'The bridge sent a damaged message.')
+      this.warnedBatch = true
+    }
+  }
+
+  private tooLarge(messages: number): void {
+    this.oversizeDropped += messages
+    if (!this.warnedOversize) this.o.events.note(`The bridge sent a message over ${LIMITS.record / 1024 / 1024} MB, which this page does not take.`)
+    this.warnedOversize = true
   }
 
   /** Lists the G1 frame when the first one comes, and again when its robot type changes, because the joints are then others. */
@@ -417,6 +440,7 @@ export class BridgeV2Source implements TopicSource {
     this.subByTopic.delete(topic)
     this.active.delete(sub)
     this.statsBySub.delete(sub)
+    this.joiner.forget(sub)
     if (this.welcomed) this.send(unsubscribeMessage([sub]))
   }
 

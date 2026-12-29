@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
-import { FakeV2Bridge, encodeBatch, g1Frame, g1Motor, memorySocket } from './lib-fake-v2.mjs'
+import { FakeV2Bridge, encodeBatch, encodeParts, g1Frame, g1Motor, memorySocket } from './lib-fake-v2.mjs'
 
 const root = new URL('..', import.meta.url)
 let passed = 0
@@ -149,6 +149,65 @@ check(T.clampHz(0) === 0.1 && T.clampHz(5000) === 1000 && T.clampHz(25) === 25 &
   check(p.oversize.length === 1 && p.oversize[0].subscription === 7 && p.records.length === 1 && p.records[0].subscription === 8, 'a record over 16 MB is skipped and listed; the next one is kept')
   const exact = encodeBatch([{ sub: 7, ns: 1n, payload: new Uint8Array(16 * 1024 * 1024) }])
   check(T.parseBatch(new Uint8Array(exact.buffer, exact.byteOffset, exact.length)).records.length === 1, 'a record of exactly 16 MB is kept')
+}
+
+// 2b. a message over 64 KB in parts, read against the fake's own writer
+const noise = (n, seed = 1) => Uint8Array.from({ length: n }, (_, i) => (i * 31 + (i >> 8) * 7 + seed) & 255)
+const same = (a, b) => Buffer.compare(Buffer.from(a.buffer, a.byteOffset, a.length), Buffer.from(b.buffer, b.byteOffset, b.length)) === 0
+const u8 = (buf) => new Uint8Array(buf) // its own buffer, as a socket gives it
+{
+  const join = (j, parts) => parts.map((p) => j.add(T.parsePart(u8(p)))).filter(Boolean)
+  for (const n of [1, 65535, 65536, 65537, 131072, 921600, 16 * 1024 * 1024]) {
+    const payload = noise(n)
+    const parts = encodeParts({ sub: 7, ns: 123456789012345678n, payload })
+    const out = join(new T.PartJoiner(), parts)
+    check(out.length === 1 && out[0].subscription === 7 && out[0].receiveNs === 123456789012345678n && same(out[0].payload, payload), `a message of ${n} bytes in ${parts.length} parts comes back byte for byte`)
+  }
+  const [p0, p1, p2] = encodeParts({ sub: 7, ns: 5n, payload: noise(140000) })
+  const change = (part, at, v) => {
+    const c = Buffer.from(part)
+    c.writeUInt32LE(v, at)
+    return c
+  }
+  const bad = (part, what) => check(throwsCode(() => T.parsePart(u8(part)), 'bad-part'), what)
+  bad(p0.subarray(0, 24), 'a part without bytes is refused')
+  bad(p0.subarray(0, 23), 'a part cut in its header is refused')
+  bad(p0.subarray(0, p0.length - 1), 'a first part one byte short is refused')
+  bad(Buffer.concat([p2, Buffer.alloc(1)]), 'a last part one byte long is refused')
+  bad(change(p0, 16, 0), 'a whole length of 0 is refused')
+  bad(change(p0, 16, 65535), 'a whole length below what the part holds is refused')
+  bad(change(p1, 20, 65535), 'an offset that is no multiple of 64 KB is refused')
+  bad(change(p1, 20, 0xffff0000), 'an offset past the end is refused')
+  bad(encodeBatch([{ sub: 1, ns: 1n, payload: new Uint8Array(40) }]), 'a batch is not a part')
+  check(T.isPart(u8(p0)) && !T.isBatch(u8(p0)) && !T.isPart(new Uint8Array(2092)), 'isPart tells a part by its tag')
+
+  const gap = (parts, what) => {
+    const j = new T.PartJoiner()
+    check(throwsCode(() => join(j, parts), 'bad-part'), `${what} is refused`)
+    check(join(j, [p0, p1, p2]).length === 1, `and the next whole message is taken (${what})`)
+  }
+  gap([p0, p2], 'a missing part')
+  gap([p1], 'a message without its beginning')
+  gap([p0, p1, p1], 'the same part twice')
+  gap([p0, change(p1, 4, 8)], 'a part of another subscription in between')
+  gap([p0, change(p1, 8, 6)], 'a part of another message (its time)')
+  gap([p0, change(p1, 16, 150000)], 'a whole length that changes')
+  const j = new T.PartJoiner()
+  check(join(j, [p0, p1, p0, p1, p2]).length === 1, 'a part with offset 0 ends an unfinished message')
+  check(throwsCode(() => join(j, [change(p0, 16, 16 * 1024 * 1024 + 1)]), 'oversize'), 'a message of 16 MB + 1 byte is refused at its first part')
+  check(join(j, [change(p1, 16, 16 * 1024 * 1024 + 1), p0, p1, p2]).length === 1, 'its other parts are ignored, and the next message is taken')
+  join(j, [p0, p1])
+  j.forget(8)
+  check(join(j, [p2]).length === 1, 'forgetting another subscription changes nothing')
+  join(j, [p0, p1])
+  j.forget(7)
+  check(throwsCode(() => join(j, [p2]), 'bad-part'), 'a forgotten message does not go on')
+  // "16 MB" announced again and again must not take 16 MB each time
+  const flood = u8(change(p0, 16, 16 * 1024 * 1024))
+  const before = process.memoryUsage().arrayBuffers
+  const t0 = Date.now()
+  for (let i = 0; i < 20000; i++) j.add(T.parsePart(flood))
+  check(process.memoryUsage().arrayBuffers - before < 1024 * 1024 && Date.now() - t0 < 2000, 'the first part of a 16 MB message, 20 000 times, holds no memory')
 }
 
 // --- 3. wire: what the bridge says in text ----------------------------------------------------------------------------------
@@ -698,6 +757,95 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   check(snap().state === 'ready' && snap().notes.some((n) => /G1 frame of a size/.test(n)), 'a record for an unknown subscription is ignored; a G1 record of the wrong size is noted')
   store.dispose()
 }
+// 6d2. messages in parts, end to end
+{
+  const WIDE = 'float64 x\nuint8[] data\n'
+  const wide = (x, n = 200000) => T.encode(WIDE, { x, data: noise(n, x) })
+  const { fake, store, snap, client } = rig({ channels: [chan(1, '/big', { schema: WIDE }), chan(2, '/b')] })
+  const shows = (x) => until(() => snap().latest.get('/big')?.value?.x === x)
+  // what is handed on, copied, because the worker takes the buffer away
+  const seen = []
+  const records = store.source.o.events.records
+  store.source.o.events.records = (list) => {
+    seen.push(...list.map((r) => ({ ...r, payload: r.payload.slice() })))
+    records(list)
+  }
+  store.open()
+  await until(() => snap().state === 'ready')
+  store.show('/big')
+  store.show('/b')
+  await until(() => client().subs.size === 2)
+  const sub = () => [...client().subs].find(([, s]) => s.channel !== 2)[0]
+  fake.publish('/big', wide(1), NS(1))
+  check((await shows(1)) && snap().latest.get('/big').value.data.count === 200000 && seen.length === 1 && same(seen[0].payload, wide(1)), 'a 200 kB message in parts is shown whole')
+  const [p0, p1, p2, p3] = encodeParts({ sub: sub(), ns: NS(2), payload: wide(2) })
+  for (const p of [p0, p1]) fake.binary(client(), p)
+  fake.publish('/b', X(5), NS(2))
+  check(await until(() => snap().latest.get('/b')?.value?.x === 5), 'a small message between two parts is shown at once')
+  for (const p of [p2, p3]) fake.binary(client(), p)
+  check(await shows(2), 'and the large one is whole after its last part')
+  check(snap().notes.length === 0, 'without a note')
+
+  // parts of a subscription the page does not have (it unsubscribed a moment ago): no note, and the current message goes on
+  for (const p of [p0, p1]) fake.binary(client(), p)
+  for (const p of encodeParts({ sub: 99, ns: NS(3), payload: wide(9) })) fake.binary(client(), p)
+  for (const p of [p2, p3]) fake.binary(client(), p)
+  await sleep(120)
+  check(snap().notes.length === 0 && snap().latest.get('/big').value.x === 2, 'parts for an unknown subscription are dropped without a note')
+
+  for (const p of [p0, p2, p0, p3]) fake.binary(client(), p)
+  fake.publish('/big', wide(3), NS(4))
+  check(await shows(3), 'a gap does not stop the next message')
+  check(snap().notes.length === 1 && /large message is missing/.test(snap().notes[0]), 'two gaps give one note')
+  fake.send(client(), { sub: sub(), ns: NS(5), payload: new Uint8Array(16 * 1024 * 1024 + 1) })
+  fake.publish('/big', wide(4), NS(6))
+  check((await shows(4)) && store.source.oversizeDropped === 1 && snap().notes.length === 2, 'a message over 16 MB in parts is counted and noted once, and the next one is shown')
+
+  // half a message, then the topic is hidden and shown again
+  const old = encodeParts({ sub: sub(), ns: NS(7), payload: wide(7) })
+  for (const p of old.slice(0, 2)) fake.binary(client(), p)
+  check(await until(() => store.source.joiner.now !== null), 'half a message is held')
+  store.hide('/big')
+  check(store.source.joiner.now === null, 'and given up as soon as its topic is hidden')
+  store.show('/big')
+  await until(() => client().subs.size === 2 && sub() !== old[0].readUInt32LE(4))
+  for (const p of old.slice(2)) fake.binary(client(), p)
+  fake.publish('/big', wide(8), NS(8))
+  check((await shows(8)) && snap().notes.length === 2, 'the rest of a message from before it was hidden changes nothing')
+
+  // half a message, then a new type
+  const half = encodeParts({ sub: sub(), ns: NS(9), payload: wide(9) })
+  seen.length = 0
+  for (const p of half.slice(0, 2)) fake.binary(client(), p)
+  fake.advertise([chan(5, '/big')])
+  for (const p of half.slice(2)) fake.binary(client(), p)
+  await sleep(120)
+  check(!seen.some((r) => r.payload.length > 65536), 'a message that began with the old type is not read with the new one')
+
+  // half a message, then the connection ends; ids start again, so the rest would fit the new subscription
+  fake.unadvertise([5])
+  fake.advertise([chan(1, '/big', { schema: WIDE })])
+  await until(() => snap().channels.some((c) => c.id === 1))
+  const reconnect = async () => {
+    const before = client()
+    fake.sockets.at(-1).drop()
+    await until(() => client() !== before && client().subs.size === 2)
+  }
+  await reconnect()
+  const lost = encodeParts({ sub: sub(), ns: NS(10), payload: wide(10) })
+  for (const p of lost.slice(0, 2)) fake.binary(client(), p)
+  await sleep(30)
+  await reconnect()
+  check(sub() === lost[0].readUInt32LE(4), 'after a reconnect the topic has the same subscription id as before')
+  seen.length = 0
+  for (const p of lost.slice(2)) fake.binary(client(), p)
+  await sleep(120)
+  check(seen.length === 0, 'the rest of a message from the lost connection is not joined to anything')
+  fake.publish('/big', wide(11), NS(11))
+  check(await until(() => seen.some((r) => r.payload.length > 65536)), 'and large messages come again after the reconnect')
+  store.dispose()
+}
+
 // 6e. a slow worker: the page's queue stays bounded, and the loss is shown
 {
   const { fake, store, snap, client } = rig({}, { workerDelay: 250 })
@@ -945,6 +1093,15 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
     await until(() => client().subs.size === 1)
     fake.publish('/a', X(4), NS(8))
     check(await until(() => (store.rings.peek('/a|x')?.length ?? 0) > before), 'reconnect: the plot resumes with new points')
+    // two senders of one topic whose messages changed places on the way, then a clock that is set back
+    const plot = () => [...store.rings.peek('/a|x').window(-1, 100).v].join()
+    for (const [x, s] of [[5, 8.2], [6, 8.1], [7, 3.3], [8, 8.3]]) {
+      fake.publish('/a', X(x), NS(s))
+      await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes(`"x":${x}`))
+    }
+    check(plot().endsWith('4,5,8'), `plot: messages up to 5 s older than the newest are left out, and the history stays (${plot()})`)
+    fake.publish('/a', X(9), NS(2))
+    check(await until(() => plot() === '9'), `plot: a clock that is set back starts it again (${plot()})`)
     store.dispose()
   }
   {

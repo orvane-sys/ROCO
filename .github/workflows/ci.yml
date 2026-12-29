@@ -75,6 +75,11 @@ jobs:
       - name: Bridge self-test
         run: python scripts/roco_dds_bridge.py --self-test
 
+      - name: Protocol v2 self-test, and that it notices broken rules
+        run: |
+          python scripts/roco_v2.py --self-test
+          python scripts/check_v2_mutants.py
+
       - name: Launcher self-test
         run: python scripts/roco --self-test
 
