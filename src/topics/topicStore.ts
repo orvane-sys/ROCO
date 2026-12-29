@@ -2,6 +2,7 @@
 // plotted fields' rings, and the notes. It owns one source (a bridge or a recording) and one decoding worker and joins them, with a bound at the
 // seam: messages wait in PendingRecords (bounded) until the worker has taken the last ones, so nothing queues up while it is busy.
 // `subscribe` and `getSnapshot` are made for React's useSyncExternalStore; listeners are told at most 20 times a second.
+import { partText, whyNotLoaded, workerFailure } from '../utils/loadPart.ts'
 import type { TopicReply, TopicRequest } from '../workers/topicWorker'
 import { BridgeV2Source, type BridgeV2Options } from './bridgeV2.ts'
 import { FieldRings } from './fieldRing.ts'
@@ -15,7 +16,7 @@ import { G1_TICK_OFFSET, WIRE, type SubscriptionStats } from './wire.ts'
 export interface WorkerLike {
   postMessage(message: TopicRequest, transfer?: Transferable[]): void
   onmessage: ((e: { data: TopicReply }) => void) | null
-  /** The worker died (an uncaught error). */
+  /** The worker died (an uncaught error), or its file could not be loaded. */
   onerror: ((e: unknown) => void) | null
   terminate(): void
 }
@@ -72,6 +73,8 @@ export interface TopicSnapshot {
   joints: TopicJoints | null
   /** The newest few notes, oldest first. */
   notes: string[]
+  /** The decoder died or could not be loaded, and only a reload brings it back: what to tell the user. Null while it runs. */
+  decoderStopped: string | null
   /** The bridge sent its G1 frame on this socket (subscription id 0), and this is the tick of the first one. Null until then. */
   g1: { tick: number } | null
 }
@@ -130,6 +133,9 @@ export class TopicStore {
   private errorCount = new Map<string, number>()
   private traffic = new Map<string, { bytes: number; atMs: number }>()
   private notes: string[] = []
+  private decoderStopped: string | null = null
+  /** The worker that failed, until the store is closed or gets a new one. */
+  private failed: WorkerLike | null = null
   private g1: { tick: number } | null = null
   private version = 0
   private inFlight = false
@@ -254,6 +260,7 @@ export class TopicStore {
       jointTopic: this.jointTopic,
       joints: this.joints,
       notes: [...this.notes],
+      decoderStopped: this.decoderStopped,
       g1: this.g1,
     }
   }
@@ -271,7 +278,7 @@ export class TopicStore {
     if (!this.worker) {
       const w = this.makeWorker()
       w.onmessage = (e) => this.onReply(e.data)
-      w.onerror = () => {
+      w.onerror = (e) => {
         if (this.worker !== w) return
         // a worker that died answers nothing: without this the page would wait for its ack for ever and show nothing new
         w.terminate()
@@ -282,10 +289,19 @@ export class TopicStore {
         // in the middle of a jump: what is on the page belongs to the time before it
         if (this.held) this.latest.clear()
         this.held = null
-        this.note('The topic decoder stopped; reload the page to restart it.')
+        this.failed = w
+        if (workerFailure(e as Event) === 'crashed') this.decoderStopped = 'The topic decoder stopped; reload the page to restart it.'
+        else
+          void whyNotLoaded().then((why) => {
+            if (this.failed !== w) return // the store was closed meanwhile
+            this.decoderStopped = partText(why)
+            this.changed()
+          })
+        this.changed()
         this.stoppedListener?.()
       }
       this.worker = w
+      this.forgetFailure()
       this.syncWorker()
     }
     this.source.open()
@@ -295,10 +311,16 @@ export class TopicStore {
     this.source.close()
     this.worker?.terminate()
     this.worker = null
+    this.forgetFailure()
     this.inFlight = false
     this.held = null
     this.pending.clear()
     this.changed()
+  }
+
+  private forgetFailure(): void {
+    this.failed = null
+    this.decoderStopped = null
   }
 
   /** Stops the timer too, for a page that is being torn down. */

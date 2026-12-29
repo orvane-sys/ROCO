@@ -610,3 +610,60 @@ export async function backToMonitorCases({ browser, url, check }) {
     }
   }
 }
+
+/** 20.8: the topic decoder's file is missing, or the decoder stops: the same message and button as for the other parts, with the page's server up and down. */
+export async function decoderStoppedCases({ browser, url, check }) {
+  const STOPPED = 'The topic decoder stopped; reload the page to restart it.'
+  const DIES = 'onmessage = () => { throw new Error("check") }'
+  for (const [kind, break_, up, down] of [
+    ['no decoder file', { missing: [READER] }, NEITHER, UNREACHABLE],
+    ['a decoder that stops', { instead: [[READER, DIES]] }, STOPPED, STOPPED],
+  ]) {
+    await on(browser, url, check, `${kind}, server up`, {}, async (rig, ok) => {
+      Object.assign(rig, break_)
+      await rig.openWorkbench()
+      await failsWell(rig, ok, up, 'recording kept')
+      ok(await rig.workbenchShows(), 'the workbench stays')
+      ok(!(await rig.page.getByRole('list', { name: 'Notes from the bridge' }).isVisible()), 'it is not said a second time in the notes')
+      Object.assign(rig, { missing: [], instead: [] })
+      ok(await rig.reload(), 'the button reloads the page')
+      await rig.live()
+      await rig.openWorkbench()
+      ok(await rig.sees(/^Connected to .* 1 topics listed\.$/), 'with the file back, the workbench lists the topics after the reload')
+      ok((await rig.reloads().count()) === 0, 'and has no message')
+    })
+    await on(browser, url, check, `${kind}, server down`, {}, async (rig, ok) => {
+      Object.assign(rig, break_, { index: 'refused', down: true })
+      await rig.openWorkbench()
+      await failsWell(rig, ok, down, 'recording kept')
+      const address = rig.page.url()
+      await rig.reloads().click()
+      ok(await rig.sees(STILL_DOWN), 'the button says that the server does not answer')
+      ok(await rig.sees(GOES_ON), 'and that the robot goes on')
+      ok((await rig.stayed()) && rig.page.url() === address, `the page and its address stay (${rig.page.url()})`)
+      ok(await rig.reaches(), "after the click too, the robot's new state and a new alert reach the header")
+      Object.assign(rig, { index: 'same', down: false, missing: [], instead: [] })
+      ok(await rig.reload(), 'with the server back, the same button reloads the page')
+    })
+  }
+  // the reader for a recording is the same file: both messages would stand on the page
+  await on(browser, url, check, 'no decoder file, and a recording is chosen', { missing: [READER] }, async (rig, ok) => {
+    await rig.openWorkbench()
+    await rig.mustSee(NEITHER)
+    await rig.chooseRecording()
+    ok(await rig.page.locator('#topics').getByText('walk.mcap could not be opened.').waitFor().then(() => true, () => false), 'the file is named')
+    ok((await rig.page.getByText(NEITHER).count()) === 1 && (await rig.reloads().count()) === 1, 'one message and one button for the two')
+  })
+  // the bridge's decoder and the reader load; the third use of the file is the recording's own decoder
+  await on(browser, url, check, "a recording's decoder that stops", {}, async (rig, ok) => {
+    let uses = 0
+    await rig.page.route(READER, (route) => (++uses < 3 ? route.fallback() : route.fulfill({ status: 200, contentType: 'text/javascript', body: DIES })))
+    await rig.openWorkbench()
+    await rig.workbenchShows()
+    await rig.chooseRecording()
+    await failsWell(rig, ok, STOPPED, 'recording kept')
+    ok(uses === 3, `the file was asked for 3 times (${uses})`)
+    await rig.button('Close the recording').click()
+    ok(await rig.page.getByText(STOPPED).waitFor({ state: 'detached' }).then(() => true, () => false), "the message goes with the recording: the bridge's decoder runs")
+  })
+}

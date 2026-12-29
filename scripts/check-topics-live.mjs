@@ -523,8 +523,8 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   await until(() => snap().state === 'ready' && client().subs.size === 1)
   fake.publish('/arm', joints(['c'], [2]), NS(12))
   check(await until(() => at() === '/arm:c=2'), 'model topic: opened again, the choice still moves the model')
-  worker.onerror?.({})
-  check(await until(() => snap().notes.some((n) => /decoder stopped/.test(n))) && snap().joints === null, 'model topic: a decoder that died leaves no joints behind')
+  worker.onerror?.({ message: 'Uncaught Error: check' })
+  check(await until(() => /decoder stopped/.test(snap().decoderStopped)) && snap().joints === null, 'model topic: a decoder that died leaves no joints behind')
   store.dispose()
 }
 // the store and a saved layout with a model panel
@@ -739,14 +739,67 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   fake.publish('/a', X(1), NS(1))
   check(await until(() => store.handed >= 1), 'worker error: a batch is in the worker, which will not answer')
   check(store.inFlight === true && typeof workers[0].onerror === 'function', 'worker error: the store waits for the ack and listens for the worker\'s error event')
-  workers[0].onerror?.({})
-  check(await until(() => snap().notes.some((n) => /decoder stopped/.test(n))), 'worker error: the page says the decoder stopped')
+  check(snap().decoderStopped === null, 'worker error: nothing is said while the decoder runs')
+  workers[0].onerror?.({ message: 'Uncaught Error: check' })
+  check(await until(() => snap().decoderStopped === 'The topic decoder stopped; reload the page to restart it.'), 'worker error: the page says the decoder stopped')
   check(workers[0].terminated === true && store.inFlight === false, 'worker error: the stopped worker is ended and the page no longer waits for it')
   store.open()
   check(workers.length === 2, 'worker error: a later open makes a new worker')
   fake.publish('/a', X(2), NS(2))
   check(await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes('"x":2')), 'worker error: decoding resumes with the new worker')
+  check(snap().decoderStopped === null, 'worker error: and the page no longer says that it stopped')
   store.dispose()
+}
+// the decoder's file is missing: the page's server is asked why, and an answer that comes too late changes nothing
+{
+  const fake = new FakeV2Bridge({ channels: [chan(1, '/a')] })
+  const workers = []
+  const store = new T.TopicStore({
+    bridge: { url: 'ws://bridge.test:8765/', createSocket: memorySocket(fake), backoffMs: [10], helloTimeoutMs: 400 },
+    makeWorker: () => {
+      const w = fakeWorker(0)
+      workers.push(w)
+      return w
+    },
+  })
+  const snap = () => store.getSnapshot()
+  const had = Object.fromEntries(['document', 'location', 'fetch'].map((k) => [k, Object.getOwnPropertyDescriptor(globalThis, k)]))
+  const fake1 = (k, value) => Object.defineProperty(globalThis, k, { value, configurable: true, writable: true })
+  const waiting = []
+  fake1('document', { querySelector: () => ({ getAttribute: () => '/assets/index-Old.js' }) })
+  fake1('location', { origin: 'http://localhost:8780', pathname: '/' })
+  fake1('fetch', () => new Promise((yes, no) => waiting.push({ yes, no })))
+  const served = (entry) => new Response(`<div id="root"></div><script type="module" src="/assets/${entry}"></script>`)
+  try {
+    for (const [what, why, answer] of [
+      ['the server is down', 'unreachable', (q) => q.no(new Error('refused'))],
+      ['the server has a newer ROCO', 'updated', (q) => q.yes(served('index-New.js'))],
+      ['the server has the same ROCO', 'same', (q) => q.yes(served('index-Old.js'))],
+    ]) {
+      store.open()
+      workers.at(-1).onerror?.({})
+      check(waiting.length === 1, `no decoder file, ${what}: the server is asked once`)
+      answer(waiting.pop())
+      check(await until(() => snap().decoderStopped === T.partText(why)), `no decoder file, ${what}: the page says so (${snap().decoderStopped})`)
+      store.close()
+      check(await until(() => snap().decoderStopped === null), `no decoder file, ${what}: closing the store ends the message`)
+    }
+    for (const again of [false, true]) {
+      store.open()
+      workers.at(-1).onerror?.({})
+      store.close()
+      if (again) store.open()
+      waiting.pop()?.no(new Error('refused'))
+      await sleep(150)
+      check(snap().decoderStopped === null, `no decoder file: an answer after the store was closed${again ? ' and opened again' : ''} says nothing`)
+    }
+  } finally {
+    store.dispose()
+    for (const [k, d] of Object.entries(had)) {
+      if (d) Object.defineProperty(globalThis, k, d)
+      else delete globalThis[k]
+    }
+  }
 }
 // 6e3. a topic that changes type loses its plots; a same-type re-advertise, and a reconnect, lose nothing
 {
@@ -1034,7 +1087,7 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   // the decoder dies in the middle of the jump
   events.records([rec(1, 3, joints(['a'], [30]))])
   check(stops === 0, 'the source is not told of a stop that did not happen')
-  w.onerror({})
+  w.onerror({ message: 'Uncaught Error: check' })
   s = await now()
   check(hooks.idle() === false && stops === 1 && w.terminated, 'a dead decoder is not idle, and the source is told')
   check(s.latest.size === 0 && s.joints === null, 'a decoder that dies during a jump leaves no message of the time before it')

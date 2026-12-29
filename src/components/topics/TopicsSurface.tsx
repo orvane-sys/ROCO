@@ -210,6 +210,8 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
 
   const live = recording === null
   const notLoaded = rec.state.phase === 'failed' && rec.state.notLoaded ? rec.state.message : null
+  // the reader and the decoder are the same file, so both can be missing: one message and one button for the two
+  const needsReload = notLoaded ?? snap.decoderStopped
   let status: string
   if (recording && snap.state !== 'ready') status = `Reading ${recording.name}…`
   else if (recording && transport)
@@ -265,9 +267,9 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
 
           <div className="rounded-xl border border-line bg-surface/80 p-3 flex flex-col gap-2">
             <p role="status" className="text-sm text-ink-soft break-words">{status}</p>
-            {notLoaded && (
+            {needsReload && (
               <div className="p-3 rounded-lg bg-crit-soft/60 border border-crit-line/60 text-sm text-crit-ink">
-                <PartNotLoaded text={notLoaded} inWorkbench />
+                <PartNotLoaded text={needsReload} inWorkbench />
               </div>
             )}
             {rec.state.phase === 'opening' && <progress aria-label="Reading the recording" value={rec.state.fraction} max={1} className="w-full max-w-sm h-2" />}
