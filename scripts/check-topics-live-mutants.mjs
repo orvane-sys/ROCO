@@ -16,7 +16,7 @@ const MUTANTS = [
   ['the byte bound', 'pending.ts', 'while (this.held > PENDING.bytes)', 'while (false)'],
   ['a v1 bridge is used as if it were v2', 'bridgeV2.ts', "if (!m.protocols.includes(2)) return this.unsupported(", "if (false) return this.unsupported("],
   ['a socket is opened in sample mode', 'bridgeV2.ts', 'if (this.o.allowed && !this.o.allowed())', 'if (false)'],
-  ['unadvertise cancels the subscription', 'bridgeV2.ts', 'for (const id of m.ids) this.channels.delete(id)', 'for (const id of m.ids) { this.channels.delete(id); this.active.clear(); this.subByTopic.clear() }'],
+  ['unadvertise cancels the subscription', 'bridgeV2.ts', 'for (const id of m.ids) if (id !== WIRE.g1) this.channels.delete(id)', 'for (const id of m.ids) { if (id !== WIRE.g1) this.channels.delete(id); this.active.clear(); this.subByTopic.clear() }'],
   ['subscription ids are not restarted on a new connection', 'bridgeV2.ts', 'this.nextId = 1\n    this.g1Frames = 0', 'this.g1Frames = 0'],
   ['every G1 frame is kept', 'bridgeV2.ts', 'if (this.g1Frames === 1) this.o.events.g1Frame', 'this.o.events.g1Frame'],
   ['G1 topic: the motors are read 4 bytes too far', 'unitreeBinaryCodec.ts', 'OFFSET_MOTOR_STATE_ARRAY = 72', 'OFFSET_MOTOR_STATE_ARRAY = 76'],
