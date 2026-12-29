@@ -18,6 +18,7 @@ import argparse
 import datetime
 import gzip
 import json
+import math
 import os
 import re
 import shutil
@@ -99,7 +100,7 @@ def cut_log(log: str, dst: str, t0: float, t1: float) -> int:
 
 class Capture:
     def __init__(self, port: int):
-        self.ws, self.port = Ws(port), port
+        self.ws, self.port = Ws(port, life=math.inf), port
 
     def status(self, timeout: float = 10.0) -> dict:
         end = time.monotonic() + timeout
@@ -129,6 +130,7 @@ class Capture:
                     continue
                 f = scrub(json.loads(p))
                 if f["type"] == "hello":
+                    f.pop("protocols", None)     # what the bridge speaks is no part of a recording
                     f["demo"] = {"title": title, "recorded": recorded, **({"procedure": procedure} if procedure else {})}
                     f["replay"]["notes"] = [*f["replay"]["notes"], note]
                 out.append((0, compact(f)))

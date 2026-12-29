@@ -6,8 +6,8 @@ All notable changes to ROCO. The format follows [Keep a Changelog](https://keepa
 ## [Unreleased]
 
 A topic workbench in the page: open a recording from any robot, read its messages, plot its fields and move the 3D model from
-them. [docs/workbench.md](docs/workbench.md) describes it. It is ready for a bridge that speaks
-[protocol v2](docs/protocol-v2.md); no ROCO bridge does yet. ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
+them. [docs/workbench.md](docs/workbench.md) describes it. The G1 bridge offers it one topic, the G1 frame, over
+[protocol v2](docs/protocol-v2.md). ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
 
 ### Added
 - A start screen that asks what you want to look at: a model file, a ROS 2 robot (planned), a Unitree robot or a recording.

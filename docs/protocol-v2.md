@@ -1,8 +1,8 @@
 # ROCO wire protocol v2 (draft)
 
 **Status: design approved 2026-11-14, changed on 2026-12-28 and 2026-12-29 (section 10). No released ROCO bridge speaks v2 yet.** The
-page's side is the [topic workbench](workbench.md), checked against a test bridge. It does not use `fetchAsset` yet. The bridge's
-side is built in [roco_v2.py](../scripts/roco_v2.py) with a self-test, without `fetchAsset`; the bridges do not use it yet. Commands, flags, messages and limits marked *proposed* are the agreed design, and they can still change as they
+page's side is the [topic workbench](workbench.md). The bridge's side is [roco_v2.py](../scripts/roco_v2.py). Neither has `fetchAsset` yet.
+The G1 bridge ([roco_dds_bridge.py](../scripts/roco_dds_bridge.py)) speaks v1 and v2; in v2 it has the G1 frame and lists no topic. Commands, flags, messages and limits marked *proposed* are the agreed design, and they can still change as they
 are built and measured. Section 9 records the decisions. Line references point at ROCO v0.1.3 (commit f90d45e).
 
 Protocol v2 adds a generic topic channel, so the page can show any robot's topics, not only the Unitree G1's. Its shape
@@ -14,18 +14,18 @@ same, on the same port.
 
 | v1 fact | Where |
 |---|---|
-| The bridge is read-only: no DDS writer can be created in the process, and frames from the page are ignored except replay controls | [roco_dds_bridge.py:8-10](../scripts/roco_dds_bridge.py#L8-L10); the guard is `install_no_publisher_guard`, [line 166](../scripts/roco_dds_bridge.py#L166) |
-| The page's messages: only `{"type":"replay_control"}` is used (in replay); anything else is counted and ignored, with "ignoring dashboard commands: this bridge is read-only" printed once | `on_message`, [roco_dds_bridge.py:2061-2072](../scripts/roco_dds_bridge.py#L2061-L2072) |
-| Binary frame: a 2092-byte `LowState_` in ROCO's C layout, pelvis xyz in `reserve[0..2]`, sent whenever a new `rt/lowstate` sample arrived | [roco_dds_bridge.py:13-15](../scripts/roco_dds_bridge.py#L13-L15); `_CDR_LS_LEN = 2092`, [line 211](../scripts/roco_dds_bridge.py#L211); `pack_roco_frame`, [line 336](../scripts/roco_dds_bridge.py#L336) |
-| Frame layout: a 72-byte head `struct.Struct("<2I2B2xI4f3f3f3fh2x")` at offset 0, then 56-byte motor records; the tick is a u32 at offset 12 | [roco_dds_bridge.py:299-300](../scripts/roco_dds_bridge.py#L299-L300); `OFFSET_TICK = 12`, [roco_common.py:39](../scripts/roco_common.py#L39) |
-| Text messages: `hello` on connect, `aux` every frame, `fsm` on change, `replay` (replay only) | [roco_dds_bridge.py:16-19](../scripts/roco_dds_bridge.py#L16-L19) |
-| `timeline` (the controller states of a replay) | [roco_dds_bridge.py:1555](../scripts/roco_dds_bridge.py#L1555) |
-| `hello` already carries `"protocol": 1` and `"readOnly": True`, plus a session id and start time | `build_hello`, [roco_dds_bridge.py:2170-2186](../scripts/roco_dds_bridge.py#L2170-L2186) |
-| Port 8765 by default | [roco_dds_bridge.py:2939](../scripts/roco_dds_bridge.py#L2939) |
-| Access: the `AccessPolicy` Origin allow-list and optional token; `--allow-origin` and `--token` / `ROCO_BRIDGE_TOKEN`; a non-loopback `--host` needs a token | [roco_common.py:229](../scripts/roco_common.py#L229); [roco_dds_bridge.py:2943-2944](../scripts/roco_dds_bridge.py#L2943-L2944), [2956-2957](../scripts/roco_dds_bridge.py#L2956-L2957) |
-| Page → bridge messages are at most 4096 bytes; a larger one closes the socket with 1009 | `MAX_MESSAGE_BYTES`, [roco_common.py:217](../scripts/roco_common.py#L217); [line 443](../scripts/roco_common.py#L443) |
-| At most 8 clients | `MAX_CLIENTS`, [roco_common.py:218](../scripts/roco_common.py#L218) |
-| A client whose oldest unsent frame is over 1 s old while its socket is full is disconnected, not given gaps | `MAX_CLIENT_LAG_S`, [roco_common.py:222](../scripts/roco_common.py#L222), checked at [line 328](../scripts/roco_common.py#L328) |
+| The bridge is read-only: no DDS writer can be created in the process, and frames from the page are ignored except replay controls | [roco_dds_bridge.py](../scripts/roco_dds_bridge.py); the guard is `install_no_publisher_guard` |
+| The page's messages: only `{"type":"replay_control"}` is used (in replay); anything else is counted and ignored, with "ignoring dashboard commands: this bridge is read-only" printed once | `on_message`, [roco_dds_bridge.py](../scripts/roco_dds_bridge.py) |
+| Binary frame: a 2092-byte `LowState_` in ROCO's C layout, pelvis xyz in `reserve[0..2]`, sent whenever a new `rt/lowstate` sample arrived | [roco_dds_bridge.py](../scripts/roco_dds_bridge.py); `_CDR_LS_LEN = 2092`; `pack_roco_frame` |
+| Frame layout: a 72-byte head `struct.Struct("<2I2B2xI4f3f3f3fh2x")` at offset 0, then 56-byte motor records; the tick is a u32 at offset 12 | [roco_dds_bridge.py](../scripts/roco_dds_bridge.py); `OFFSET_TICK = 12`, [roco_common.py](../scripts/roco_common.py) |
+| Text messages: `hello` on connect, `aux` every frame, `fsm` on change, `replay` (replay only) | [roco_dds_bridge.py](../scripts/roco_dds_bridge.py) |
+| `timeline` (the controller states of a replay) | `Replayer.timeline`, [roco_dds_bridge.py](../scripts/roco_dds_bridge.py) |
+| `hello` already carries `"protocol": 1` and `"readOnly": True`, plus a session id and start time | `build_hello`, [roco_dds_bridge.py](../scripts/roco_dds_bridge.py) |
+| Port 8765 by default | [roco_dds_bridge.py](../scripts/roco_dds_bridge.py) |
+| Access: the `AccessPolicy` Origin allow-list and optional token; `--allow-origin` and `--token` / `ROCO_BRIDGE_TOKEN`; a non-loopback `--host` needs a token | [roco_common.py](../scripts/roco_common.py); [roco_dds_bridge.py](../scripts/roco_dds_bridge.py) |
+| Page → bridge messages are at most 4096 bytes; a larger one closes the socket with 1009 | `MAX_MESSAGE_BYTES`, [roco_common.py](../scripts/roco_common.py) |
+| At most 8 clients. A page with the workbench open takes two places, because the monitor and the workbench each have a connection | `MAX_CLIENTS`, [roco_common.py](../scripts/roco_common.py) |
+| A client whose oldest unsent frame is over 1 s old while its socket is full is disconnected, not given gaps | `MAX_CLIENT_LAG_S`, [roco_common.py](../scripts/roco_common.py) |
 
 v2 keeps all of this. A v1 page (one that never sends the v2 `hello` below) gets exactly today's stream.
 
@@ -52,7 +52,8 @@ that never said the v2 `hello`, because the page's first socket has no other sig
 After the handshake, every binary frame to that client is one of the three framed kinds in section 4. The G1 frame is
 then delivered inside a batch on the reserved subscription id 0, still 2092 bytes and in the same layout. This way a
 v2 page never has to guess a frame's kind from its length. Right after `welcome` the bridge sends the newest G1 frame, if it has
-one; otherwise a paused replay would show nothing. The v1 text messages (`aux`, `fsm`, `replay`, `timeline`)
+one; otherwise a paused replay would show nothing. In a replay the receive time is the time at which the bridge played the frame, not
+the time in the recording, so it does not go back after a jump. The v1 text messages (`aux`, `fsm`, `replay`, `timeline`)
 keep coming, but on a slow link only the newest `aux` and `replay` wait (section 6). A second `hello` is answered with `bad_request`.
 
 ## 3. Channels and subscriptions (proposed)
@@ -210,15 +211,16 @@ Serving files makes local data reachable from the page, so `fetchAsset` obeys th
 
 | Limit | Value | Basis |
 |---|---|---|
-| Page → bridge message | 4096 bytes (unchanged) | `MAX_MESSAGE_BYTES`, roco_common.py:217 |
-| Clients | 8 (unchanged) | `MAX_CLIENTS`, roco_common.py:218 |
+| Page → bridge message | 4096 bytes (unchanged) | `MAX_MESSAGE_BYTES`, roco_common.py |
+| Clients | 8 (unchanged); a page with the workbench open is two | `MAX_CLIENTS`, roco_common.py |
 | Subscriptions per client | 64 | proposed |
 | Messages per client | the sum of `maxHz` over its subscriptions is at most 4000. Fixed, with no flag | twice S1's load (2000 messages/s) |
 | Bytes per client | 4 MB/s, shared by need (below). Fixed, with no flag; provisional | S1 sent 1.5 MB/s |
 | One record's payload | 16 MB; larger samples are counted as `oversize` and not sent | proposed (camera images and point clouds) |
-| Slow client, v1 | disconnected at 1 s behind (unchanged) | `MAX_CLIENT_LAG_S`, roco_common.py:222 |
+| Slow client, v1 | disconnected at 1 s behind (unchanged) | `MAX_CLIENT_LAG_S`, roco_common.py |
 | Slow client, v2 | gets the newest data (below); disconnected when it takes no bytes at all for 10 s, or when over 4 MB of text that must not be lost waits for it | the 1 s rule ends a 10 Mbit/s connection with images again and again |
 | Waiting for one v2 client | 1000 records and 4 MB of small messages, 64 MB of large ones; latched ones apart, up to 128 MB | memory |
+| Replay commands that wait | 256 for all clients; more are dropped (only a jump makes them wait) | each one is answered to every client |
 | Asset | 64 MB per file, 512 MB per model, 4 in flight | S6 proposed limits |
 
 A subscribe that would take the sum of `maxHz` over 4000 is refused with `rate_limit`; nothing already flowing is cut. The
@@ -296,7 +298,7 @@ The close codes stay as they are today; for example, 1009 is still sent for an i
 - Any other `type` is answered with `unknown_type` on v2. On v1 it is ignored, as today.
 
 The bridge cannot write even if asked:
-- **v1 and the native DDS path:** they keep `install_no_publisher_guard` ([roco_dds_bridge.py:166](../scripts/roco_dds_bridge.py#L166)),
+- **v1 and the native DDS path:** they keep `install_no_publisher_guard` ([roco_dds_bridge.py](../scripts/roco_dds_bridge.py)),
   which makes every way of creating a DDS writer raise.
 - **The rclpy path (proposed):**
   - Its node is created with `enable_rosout=False` and `start_parameter_services=False`. Both are keyword arguments of
@@ -359,4 +361,5 @@ that rclpy always creates, and the test for 0 publishers (§7).
 **2026-12-29** (while it was built): latched samples count towards the byte cap, because otherwise a camera that is `transient_local`
 gets round it (§3); every part but the last holds exactly 64 KB, so the page can check each one by itself (§4); the bounds on what is
 kept and on what waits (§3, §6); one subscription per topic, so a short message cannot make the bridge hand out the same samples 64 times (§3);
-the order holds for each sender, not across the senders of a topic (§4).
+the order holds for each sender, not across the senders of a topic (§4); the receive time in a replay is when the bridge played the frame
+(§2); at most 256 replay commands wait during a jump (§6).

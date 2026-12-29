@@ -53,6 +53,7 @@ for (const p of ['Loaded motion file', 'Policy directory:']) check(!allText.some
 
 const hello = JSON.parse(sample.greeting[0])
 check(hello.type === 'hello' && hello.source === 'replay' && hello.readOnly === true, 'it starts with a read-only replay hello')
+check(hello.protocols === undefined, 'it does not carry what the bridge spoke')
 check(hello.demo?.title && /^\d{4}-\d\d-\d\d$/.test(hello.demo.recorded ?? ''), 'the hello says what it is and when it was recorded')
 check(sample.play.every((r, i) => i === 0 || r.ms >= sample.play[i - 1].ms), 'the play records are in time order')
 const seconds = Math.floor(sample.endMs / 1000)

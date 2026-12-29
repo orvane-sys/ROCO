@@ -585,9 +585,13 @@ class Hub:
         for key in [k for k, g in sub.gates.items() if g.idle(t)]:
             del sub.gates[key]
 
-    def push_g1(self, frame: bytes, recv_ns: int):
-        """The G1 frame, on subscription id 0 of every v2 client. The newest is kept for a client that comes later."""
+    def keep_g1(self, frame: bytes, recv_ns: int):
+        """The G1 frame that a client gets right after its welcome."""
         self._g1 = (frame, recv_ns)
+
+    def push_g1(self, frame: bytes, recv_ns: int):
+        """The G1 frame, on subscription id 0 of every v2 client."""
+        self.keep_g1(frame, recv_ns)
         now = self.clock()
         for st in self.clients.values():
             self._collect(st, Record(st.g1, None, recv_ns, frame, False, now))

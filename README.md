@@ -287,7 +287,7 @@ checks, the regression tests and the performance tools are in [CONTRIBUTING.md](
   own checks.
 - `src/` the page. `src/services/telemetryStream.ts` is the WebSocket client; `src/types/monitor.ts` the bridge frames.
 - `scripts/roco` the launcher. `scripts/roco_dds_bridge.py` the read-only DDS bridge. `scripts/roco_record.py` the recorder. `scripts/roco_common.py` the wire format,
-  robot profiles and WebSocket server both bridges share. `scripts/roco_v2.py` the bridge's side of protocol v2, not used by a bridge yet.
+  robot profiles and WebSocket server both bridges share. `scripts/roco_v2.py` the bridge's side of protocol v2.
 - `tools/sim-drive/` an older MuJoCo simulator bridge that accepts drive commands. It is not part of the monitor; see its README.
 
 ## Licence

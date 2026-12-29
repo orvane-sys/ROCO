@@ -17,6 +17,8 @@ To the dashboard (ws://127.0.0.1:8765):
           {"type":"aux"} every frame: lowcmd, PD demand, window maxima, link rates, alerts.
           {"type":"fsm"} g1_ctrl state from its log (--ctrl-log), on change.
           {"type":"replay"} playback position (replay only).
+A page that answers the hello with {"type":"hello","protocol":2} gets protocol v2 instead (docs/protocol-v2.md, roco_v2.py): the
+same frames in batches and the same texts, newest first when it reads slowly.
 
 PD demand = kp*(q_cmd-q) + kd*(dq_cmd-dq) + tau with the latest lowcmd before each lowstate,
 computed for every sample (about 1 kHz), the same formula and pairing as deploy_lock's real_log.py.
@@ -61,6 +63,7 @@ from roco_common import (  # noqa: E402
     calc_crc32,
     unsupported_platform,
 )
+from roco_v2 import Hub  # noqa: E402
 
 try:
     import yaml
@@ -1034,7 +1037,7 @@ class Monitor:
             frame = None
             if self.ls is not None and self.ls_count != self.sent_count:
                 frame = pack_roco_frame(self.ls, self.pelvis_position())
-                self.sent_count = self.ls_count
+                self.sent_count, self.sent_t = self.ls_count, self.ls.t
 
             dt = self.dt_med()
             c, s = self.cmd, self.ls
@@ -2077,6 +2080,9 @@ def stop_on_ctrl_c(loop: asyncio.AbstractEventLoop, task: "asyncio.Task") -> Dic
     return state
 
 
+CONTROLS_WAITING = 256      # replay_control messages kept during a jump; each one is answered to every client
+
+
 async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer], dds: Optional[DdsSource]) -> int:
     ignored = {"n": 0}
 
@@ -2087,11 +2093,25 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
             except Exception:
                 return
             if isinstance(msg, dict) and msg.get("type") == "replay_control":
-                pending_controls.append(msg)
+                if len(pending_controls) < CONTROLS_WAITING:
+                    pending_controls.append(msg)
                 return
         ignored["n"] += 1
         if ignored["n"] == 1:
             print("[ROCO DDS] ignoring dashboard commands: this bridge is read-only")
+
+    def on_client_message(client, payload: bytes, is_text: bool):
+        if not hub.on_message(client, payload, is_text):
+            on_message(payload)
+
+    def received_ns(t: float) -> int:
+        """When the bridge got a frame, for protocol v2. A replay's own times jump back with it, so there it is the time now."""
+        return time.time_ns() if replayer is not None else int(t * 1e9)
+
+    async def send_text(kind: str, text: str, keep: bool):
+        """To every client. A v2 client that reads slowly gets only the newest of its kind, but each one with `keep`."""
+        await server.broadcast(text, skip=hub.clients)
+        hub.push_text(kind, text, keep)
 
     def greeting():
         with monitor.lock:
@@ -2099,6 +2119,7 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
             msgs = [json.dumps(h), json.dumps(monitor.fsm_frame(full=True))]
             if monitor.ls is not None:      # paused or ended replay: no new frame would come otherwise
                 msgs.append(pack_roco_frame(monitor.ls, monitor.pelvis_position()))
+                hub.keep_g1(msgs[-1], received_ns(monitor.ls.t))     # the same for a page that goes on with protocol v2
         if replayer is not None:
             msgs.append(json.dumps(replayer.timeline()))
             msgs.append(json.dumps(replayer.status()))
@@ -2106,7 +2127,8 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
 
     pending_controls: List[dict] = []
     server = BuiltinWebSocketServer(args.host, args.port, on_message, AccessPolicy(args.host, args.allow_origin, args.token),
-                                    on_connect=greeting)
+                                    on_connect=greeting, on_client_message=on_client_message, on_client_gone=lambda c: hub.client_gone(c))
+    hub = Hub(server)      # protocol v2: the G1 frame and the v1 text messages, and no other topic yet
     try:
         await server.start()
     except OSError as e:
@@ -2122,6 +2144,7 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
     loop = asyncio.get_running_loop()
     next_t = time.perf_counter()
     ctrl_c = stop_on_ctrl_c(loop, asyncio.current_task())
+    stats = asyncio.ensure_future(hub.run_stats())     # its own task: it goes on during a long replay jump
     try:
         while True:
             if replayer is not None:
@@ -2140,10 +2163,10 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
                         replayer.speed = float(val)
                     elif act == "seek" and isinstance(val, (int, float)) and math.isfinite(val):
                         replayer.busy = "seeking"
-                        await server.broadcast(json.dumps(replayer.status()))
+                        await send_text("replay", json.dumps(replayer.status()), keep=False)
                         await loop.run_in_executor(None, replayer.seek, float(val))
                         replayer.busy = None
-                    await server.broadcast(json.dumps(replayer.status()))
+                    await send_text("replay", json.dumps(replayer.status()), keep=False)
                 now_wall = time.perf_counter()
                 replayer.advance(min(0.25, now_wall - last_wall))
                 last_wall = now_wall
@@ -2154,13 +2177,14 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
 
             frame, aux, fsm = monitor.snapshot(now, build=bool(server.clients))
             if frame is not None:
-                await server.broadcast(frame)
+                await server.broadcast(frame, skip=hub.clients)
+                hub.push_g1(frame, received_ns(monitor.sent_t))
             if aux is not None:
-                await server.broadcast(json.dumps(aux, separators=(",", ":")))
+                await send_text("aux", json.dumps(aux, separators=(",", ":")), keep=bool(aux["alertEvents"]))
             if fsm is not None:
-                await server.broadcast(json.dumps(fsm))
+                await send_text("fsm", json.dumps(fsm), keep=True)
             if replayer is not None and server.clients and time.perf_counter() - last_status > 0.2:
-                await server.broadcast(json.dumps(replayer.status()))
+                await send_text("replay", json.dumps(replayer.status()), keep=False)
                 last_status = time.perf_counter()
 
             if time.time() - last_print >= 5.0:
@@ -2181,6 +2205,7 @@ async def serve(args, monitor: Monitor, hello: dict, replayer: Optional[Replayer
         print("\n[ROCO DDS] stopped")
         return 0
     finally:
+        stats.cancel()
         await server.stop()
 
 
@@ -2199,6 +2224,7 @@ def build_hello(args, limits: dict, source: str, extra: dict) -> dict:
     return {
         "type": "hello",
         "protocol": 1,
+        "protocols": [1, 2],     # a page that answers with a v2 hello gets protocol v2 (docs/protocol-v2.md), any other the v1 stream
         "bridge": "roco_dds_bridge",
         "readOnly": True,
         "source": source,

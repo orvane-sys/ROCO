@@ -8,7 +8,7 @@ What works today:
 | Source | State |
 |---|---|
 | A recording (`.mcap`), from any robot | works, in the browser tab |
-| A ROCO bridge | not yet: every bridge so far, v0.2.0 included, speaks protocol 1 only. The page's side of [protocol v2](protocol-v2.md) is built; the bridge's side comes next |
+| A ROCO bridge | one topic, the G1 frame (`roco sim`, `robot` and `replay`), over [protocol v2](protocol-v2.md). Every released bridge, v0.2.0 included, speaks protocol 1 only and has none. A bridge takes 8 connections and a page with the workbench open uses two, so four such pages fill it |
 | A ROS 2 robot | planned |
 
 ROS 2 support is planned; ROCO v0.2.0 monitors Unitree G1 over DDS.
@@ -145,4 +145,4 @@ another robot is refused, and a recording that lacks some of its topics is named
 
 - Pictures from camera topics, point clouds, a TF tree, `/diagnostics` and alerts.
 - Any way to change a topic's 50 messages a second on the page.
-- Topics from a live robot: they need the bridge's side of protocol v2.
+- Topics from a live robot other than the G1 frame.
