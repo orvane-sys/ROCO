@@ -85,7 +85,7 @@ const MAX_NOTES = 8
 /** A source as the store uses it. */
 export interface StoreSource extends TopicSource {
   subscriptions(): { id: number; topic: string; channelId: number; maxHz: number }[]
-  /** What is shown, plotted or moving the model changed. A source that can read the past again fills it in; a live bridge has none. */
+  /** What is shown, plotted or moving the model changed. A source that can read the past again fills it in; a live bridge has only its newest G1 frame. */
   refresh?(): void
 }
 

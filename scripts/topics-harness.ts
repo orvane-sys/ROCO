@@ -6,6 +6,7 @@ import { McapWriter } from '@mcap/core'
 import * as lz4 from 'lz4js'
 
 export * from '../src/topics/types.ts'
+export * from '../src/topics/g1Frame.ts'
 export * from '../src/topics/messageDecoder.ts'
 export * from '../src/topics/messageTree.ts'
 export * from '../src/topics/fieldRing.ts'

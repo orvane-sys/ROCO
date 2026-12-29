@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { ChevronDown, ChevronRight, Copy } from 'lucide-react'
+import { G1_CHANNEL } from '../../topics/g1Frame'
 import { echoCommand, formatValue, type Folded } from '../../topics/messageTree'
 import type { LatestMessage } from '../../topics/topicStore'
 import { useThrottled } from './useThrottled'
@@ -118,10 +119,13 @@ export function Inspector({ topic, message, plotted, onPlot, recording }: Inspec
         <h2 id="inspector-heading" className="text-base font-semibold text-ink">
           Inspector <span className="font-mono text-sm text-ink-soft break-all">{topic}</span>
         </h2>
-        <button type="button" onClick={() => copy(echoCommand(topic), 'the command')} className={`${small} ml-auto`} aria-label={`Copy ros2 topic echo for ${topic}`}>
-          <Copy className="w-3.5 h-3.5" aria-hidden="true" />
-          Copy ros2 topic echo
-        </button>
+        {/* the G1 frame is not a ROS topic */}
+        {topic !== G1_CHANNEL.topic && (
+          <button type="button" onClick={() => copy(echoCommand(topic), 'the command')} className={`${small} ml-auto`} aria-label={`Copy ros2 topic echo for ${topic}`}>
+            <Copy className="w-3.5 h-3.5" aria-hidden="true" />
+            Copy ros2 topic echo
+          </button>
+        )}
       </div>
       <p role="status" className="text-xs text-ink-muted min-h-4">{copied}</p>
       {!value ? (

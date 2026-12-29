@@ -8,6 +8,8 @@
 //   model     the 3D model moved by the JointState topic
 //   throttle  plots again with the CPU slowed 4 times
 //   ceiling   image-sized and point-cloud-sized messages at rising rates: the MB/s taken with nothing lost
+//   latency   from the bridge's stamp to the value on the screen, for the inspector, a plot and the 3D view, over 20 s each without and with
+//             the 3D view. The bridge and the page run on this PC, so the network is not in it; the time of the screen itself is not either
 //   mcap      a generated large recording (--mcap-mb N, default 512; --no-summary leaves out its index), made in the temporary folder and
 //             deleted again: first plot, jumps, then --seconds of playing at 1x and at 8x with the heap of the page and its workers.
 //             --overlap: the worst case that is still read, chunks of 60 MB, four at a time over the same seconds; --zstd: packed chunks
@@ -39,7 +41,7 @@ const summary = !flag('--no-summary')
 const overlap = flag('--overlap')
 const zstd = flag('--zstd')
 const parts = argv.length ? argv : ci ? ['plots'] : ['plots', 'model', 'throttle']
-const unknown = parts.filter((p) => !['plots', 'model', 'throttle', 'ceiling', 'mcap'].includes(p))
+const unknown = parts.filter((p) => !['plots', 'model', 'throttle', 'ceiling', 'latency', 'mcap'].includes(p))
 if (unknown.length || !(seconds >= 20) || !(mcapMb > 0)) {
   console.error(`perf-workbench: ${unknown.length ? `no part called ${unknown.join(', ')}` : '--seconds is at least 20, --mcap-mb above 0'}`)
   process.exit(1)
@@ -146,18 +148,23 @@ const TOPICS = [
   ...Array.from({ length: 10 }, (_, i) => ({ topic: `/robot/part_${i}/state`, type: 'check/X', schema: T.FIXTURE_SCHEMA, rateHz: 20, make: (s) => ({ x: Math.sin(s + i) }) })),
 ].map((t, i) => ({ ...t, id: i + 1 }))
 
-/** Sends every topic at its rate to whoever subscribed, one batch per client and tick, as the bridge does. `T.encode` parses the schema each time, so the messages are made before. */
-function play(fake) {
+/**
+ * Sends every topic at its rate to whoever subscribed, one batch per client and tick, as the bridge does. `T.encode` parses the schema each
+ * time, so the messages are made before. With `probe` the stamps are this PC's clock, and `probe(n)` makes message `n` of the joint topic.
+ */
+function play(fake, probe) {
   const LOOP = 200
   const ready = TOPICS.map((t) => Array.from({ length: LOOP }, (_, i) => T.encode(t.schema, t.make(1000 + i / t.rateHz))))
   const start = performance.now()
+  const baseNs = probe ? BigInt(Date.now()) * 1000000n : 1000n * 1000000000n
   const sent = TOPICS.map(() => 0)
   const timer = setInterval(() => {
     const now = (performance.now() - start) / 1000
     const due = TOPICS.map((t, k) => {
       const list = []
       while (sent[k] < now * t.rateHz) {
-        list.push({ ns: 1000n * 1000000000n + BigInt(Math.round((sent[k] / t.rateHz) * 1e9)), payload: ready[k][sent[k] % LOOP] })
+        const payload = probe && t.topic === JOINT_TOPIC ? probe(sent[k]) : ready[k][sent[k] % LOOP]
+        list.push({ ns: baseNs + BigInt(Math.round((sent[k] / t.rateHz) * 1e9)), payload })
         sent[k]++
       }
       return list
@@ -168,7 +175,9 @@ function play(fake) {
       if (records.length) c.transport.send(encodeBatch(records.sort((a, b) => (a.ns < b.ns ? -1 : 1))))
     }
   }, 10)
-  return () => clearInterval(timer)
+  const stop = () => clearInterval(timer)
+  stop.baseMs = Number(baseNs / 1000000n)
+  return stop
 }
 
 // --- the page -----------------------------------------------------------------------------------------------------------------
@@ -212,13 +221,14 @@ const quantile = (list, q) => {
 }
 const f1 = (x) => (Number.isFinite(x) ? x.toFixed(1) : '–')
 
-/** Opens the workbench on a bridge of `channels`. `workers` lists the page's workers, whose message handler is timed. */
-async function openWorkbench(browser, url, channels) {
+/** Opens the workbench on a bridge of `channels`. The worker's message handler is timed. `watch` also runs in the page before anything else. */
+async function openWorkbench(browser, url, channels, watch) {
   const fake = new FakeV2Bridge({ protocols: [1, 2], channels, helloExtra: hello })
   const bridge = await serve(fake)
   const context = await browser.newContext({ viewport: { width: 1440, height: 900 } })
   await guardCsp(context)
   await context.addInitScript(instrument)
+  if (watch) await context.addInitScript(watch)
   await context.addInitScript(() => {
     try {
       localStorage.setItem('roco.tour.v1', '1')
@@ -379,10 +389,8 @@ async function plots() {
   await w.close()
 }
 
-async function model() {
-  const w = await openWorkbench(browser, url, TOPICS)
-  const stop = play(w.fake)
-  await plotFields(w)
+/** Lets the joint topic move the 3D model, and waits until the model is there. */
+async function showModel(w) {
   await w.page.locator('label', { hasText: /^Joint topic/ }).locator('select').selectOption(JOINT_TOPIC)
   await w.page.getByRole('button', { name: 'Use this mapping' }).click()
   const canvas = w.page.locator('canvas[data-engine]')
@@ -390,6 +398,13 @@ async function model() {
   await canvas.scrollIntoViewIfNeeded()
   await w.page.getByText('Loading robot model…').waitFor({ state: 'detached', timeout: PAGE_READY_MS }).catch(() => {})
   await sleep(4000)
+}
+
+async function model() {
+  const w = await openWorkbench(browser, url, TOPICS)
+  const stop = play(w.fake)
+  await plotFields(w)
+  await showModel(w)
   const renderer = await w.page.evaluate(() => {
     const gl = document.createElement('canvas').getContext('webgl2')
     const info = gl?.getExtension('WEBGL_debug_renderer_info')
@@ -412,6 +427,89 @@ async function throttle() {
   printFrames('throttle: 20 fields, no 3D view, CPU slowed 4 times', results.throttle)
   stop()
   noErrors('throttle', w)
+  await w.close()
+}
+
+/** Runs in the page before anything else: keeps when each of the three views first showed a message of the joint topic, by its number. */
+function watchViews() {
+  const P = (window.__seen = { on: false, inspector: [], plot: [], model: [] })
+  // three.js tells its developer tools of every scene; the number is read where the picture is drawn, not where the pose is set
+  window.__THREE_DEVTOOLS__ = new EventTarget()
+  window.__THREE_DEVTOOLS__.addEventListener('observe', (e) => {
+    if (!e.detail.isScene) return
+    e.detail.onAfterRender = () => {
+      const knee = e.detail.getObjectByName('left_knee_joint')
+      if (knee?.jointValue) P.drawnModel = Math.round(knee.jointValue[0] / 0.0002)
+    }
+  })
+  // the canvas of a plot is drawn after its text changed; `restore` is the last thing its drawing does
+  const restore = CanvasRenderingContext2D.prototype.restore
+  CanvasRenderingContext2D.prototype.restore = function () {
+    restore.call(this)
+    const latest = this.canvas.closest?.('[data-series="/joint_states|effort[0]"]')?.querySelector('[data-latest]')?.dataset.latest
+    if (latest !== undefined) P.drawnPlot = Number(latest)
+  }
+  const last = {}
+  const look = () => {
+    // what stands in the page now is painted in this frame; what is drawn on a canvas in this frame is known only after it
+    const text = document.querySelector('[data-value="effort[0]"]')?.textContent
+    const c = new MessageChannel()
+    c.port1.onmessage = () => {
+      const at = Date.now()
+      for (const [view, n] of [['inspector', text === undefined ? NaN : Number(text)], ['plot', P.drawnPlot], ['model', P.drawnModel]]) {
+        if (!P.on || !Number.isFinite(n) || n === last[view]) continue
+        last[view] = n
+        P[view].push([n, at])
+      }
+    }
+    c.port2.postMessage(0)
+    requestAnimationFrame(look)
+  }
+  requestAnimationFrame(look)
+}
+
+/**
+ * The delay from the bridge's stamp to the picture. Every joint message carries its number: as its first effort, for the inspector and the
+ * plot, and as the angle of the left knee. A message counts as shown at the first frame that shows it or a later one.
+ */
+async function latency() {
+  const w = await openWorkbench(browser, url, TOPICS, watchViews)
+  const joints = TOPICS.find((t) => t.topic === JOINT_TOPIC)
+  const knee = names.indexOf('left_knee_joint')
+  const still = names.map(() => 0)
+  const make = (n) => ({ header: stamp(1000), name: names, position: still.with(knee, n * 0.0002), velocity: [], effort: [n] })
+  const stop = play(w.fake, (n) => T.encode(JOINT_SCHEMA, make(n)))
+  const span = 20
+  const measure = async (title, views) => {
+    await w.page.evaluate(() => {
+      for (const k of ['inspector', 'plot', 'model']) window.__seen[k].length = 0
+      window.__seen.on = true
+    })
+    await sleep(span * 1000)
+    const seen = await w.page.evaluate(() => {
+      window.__seen.on = false
+      return { inspector: window.__seen.inspector, plot: window.__seen.plot, model: window.__seen.model }
+    })
+    console.log(title)
+    for (const view of views) {
+      const list = []
+      let next = seen[view][0]?.[0] + 1 // the first one seen may have been on the screen before
+      for (const [n, at] of seen[view].slice(1)) for (; next <= n; next++) list.push(at - (stop.baseMs + (next / joints.rateHz) * 1000))
+      console.log(`  ${view.padEnd(15)} median ${f1(quantile(list, 0.5))} ms, p99 ${f1(quantile(list, 0.99))} ms, longest ${f1(Math.max(...list))} ms (${list.length} messages, ${seen[view].length} pictures)`)
+      check(list.length > span * joints.rateHz * 0.9, `latency: only ${list.length} messages were seen in the ${view} in ${span} s`)
+      check(Math.min(...list) >= 0, `latency: a message was seen in the ${view} before the bridge had it (${f1(Math.min(...list))} ms)`)
+    }
+  }
+  await plotFields(w)
+  await w.page.getByRole('button', { name: `Show ${JOINT_TOPIC}`, exact: true }).click()
+  await w.page.getByRole('button', { name: /^effort, / }).click()
+  await w.page.getByRole('button', { name: 'Plot effort[0]', exact: true }).click()
+  await sleep(2000)
+  await measure('latency: 21 fields, no 3D view', ['inspector', 'plot'])
+  await showModel(w)
+  await measure('latency: 21 fields and the 3D model', ['inspector', 'plot', 'model'])
+  stop()
+  noErrors('latency', w)
   await w.close()
 }
 
@@ -651,7 +749,7 @@ async function writeMcap(path, bytes, summary) {
 
 console.log(`perf-workbench: ${cpus().length} CPUs, load ${loadavg()[0].toFixed(1)}, ${visible ? 'a visible window' : gpu ? 'this PC\'s graphics' : 'software drawing'}`)
 try {
-  for (const p of parts) await { plots, model, throttle, ceiling, mcap }[p]()
+  for (const p of parts) await { plots, model, throttle, ceiling, latency, mcap }[p]()
 } finally {
   await close()
 }

@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { gunzipSync } from 'node:zlib'
 import { McapWriter } from '@mcap/core'
 import { rolldown } from 'rolldown'
-import { FakeV2Bridge, attachRoute } from './lib-fake-v2.mjs'
+import { FakeV2Bridge, attachRoute, encodeBatch, g1Frame, g1Motor } from './lib-fake-v2.mjs'
 import { PAGE_READY_MS, REPORT_XACRO, guardCsp } from './lib-browser.mjs'
 
 export const BRIDGE = 'ws://bridge.test:8765/'
@@ -388,6 +388,112 @@ export async function topicsLayoutCases({ browser, url, check }) {
     }
   }
   await topicsInspectorCases({ browser, url, check })
+  await g1TopicCases({ browser, url, check })
+}
+
+/** The G1 frame as a topic: known frames give their values in the list, the search, the inspector and the plot (check-layout, section 13). */
+async function g1TopicCases({ browser, url, check }) {
+  const F = await fixtures()
+  const names = F.T.G1_29DOF_PROFILE.joints.map((j) => j.id)
+  const notIn23 = ['waist_roll_joint', 'waist_pitch_joint', ...['left', 'right'].flatMap((s) => [`${s}_wrist_pitch_joint`, `${s}_wrist_yaw_joint`])]
+  const fake = await newBridge(F.channels.slice(1, 2))
+  const page = await openLive(browser, url, 1440, 900, fake, 'dark')
+  let sent = 0
+  /** Sends a frame 100 ms of bridge time after the last one. Its tick is its number. */
+  const send = (o) => {
+    sent++
+    const batch = encodeBatch([{ sub: 0, ns: BASE_NS + BigInt(sent) * 100000000n, payload: g1Frame(sent, o) }])
+    for (const c of fake.v2clients()) fake.binary(c, batch)
+  }
+  const appears = (loc) => loc.first().waitFor({ timeout: 10000 }).then(() => true, () => false)
+  const button = (name) => page.getByRole('button', { name, exact: true })
+  const series = (path) => page.locator(`[data-series="G1 frame|${path}"] [data-latest]`)
+  /** Waits until the inspector shows every one of these values; answers with what it shows at the end. */
+  const inspected = async (want) => {
+    const read = () => page.evaluate((paths) => paths.map((p) => document.querySelector(`[data-value="${p}"]`)?.textContent ?? 'missing'), Object.keys(want))
+    const right = JSON.stringify(Object.values(want).map(String))
+    const until = Date.now() + 10000
+    while (JSON.stringify(await read()) !== right && Date.now() < until) await sleep(30)
+    const got = JSON.stringify(await read())
+    return { ok: got === right, got }
+  }
+  const motor = (joint, i, k) => Object.fromEntries(Object.entries(g1Motor(i, k)).map(([f, v]) => [`joints.${joint}.${f}`, v]))
+  try {
+    check((await page.locator('table tbody tr').count()) === 1, 'G1 topic: not in the list before the bridge sent a frame')
+    send()
+    const row = page.locator('table tbody tr', { has: button('Show G1 frame') })
+    check((await appears(row)) && /Unitree LowState_/.test(await row.innerText()), 'G1 topic: in the list with its type')
+
+    await button('Show G1 frame').click()
+    check((await inspected({ tick: 1 })).ok, 'G1 topic: the frame that came before it was shown is in the inspector')
+
+    // the search finds a joint by words, and plots it
+    await page.locator('#field-search').fill('left knee joint q')
+    check(await appears(button('Plot G1 frame joints.left_knee_joint.q')), 'G1 topic: the field search finds the angle of the left knee')
+    await button('Plot G1 frame joints.left_knee_joint.q').click()
+    await page.locator('#field-search').fill('G1 frame base yaw')
+    await button('Plot G1 frame base.yaw').click()
+
+    // the inspector: the general values, and three joints at their own motors
+    check(await appears(button('joints, 29 fields')), 'G1 topic: the inspector shows 29 joints')
+    for (const b of ['imu, 4 fields', 'imu.quaternion, 4 items', 'base, 6 fields', 'joints, 29 fields', 'joints.left_hip_pitch_joint, 4 fields', 'joints.left_knee_joint, 4 fields', 'joints.right_wrist_yaw_joint, 4 fields']) await button(b).click()
+    send()
+    send({ k: 1, base: [1.5, -2.5, 0.75] })
+    const all = await inspected({
+      tick: 3,
+      mode_machine: 5,
+      'imu.quaternion[0]': 1,
+      'imu.quaternion[3]': 0.75,
+      'imu.temperature': 41,
+      'base.x': 1.5,
+      'base.z': 0.75,
+      'base.yaw': 3,
+      ...motor('left_hip_pitch_joint', 0, 1),
+      ...motor('left_knee_joint', names.indexOf('left_knee_joint'), 1),
+      ...motor('right_wrist_yaw_joint', 28, 1),
+    })
+    check(all.ok, `G1 topic: the inspector shows the values of the frame (${all.got})`)
+    check((await button('Copy ros2 topic echo for G1 frame').count()) === 0, 'G1 topic: no ROS 2 command to copy, because it is no ROS 2 topic')
+
+    // the plot: from the first frames to the last, in degrees as for every angle
+    const drawn = (path, latest) => page.waitForFunction(([p, v]) => Math.abs(Number(document.querySelector(`[data-series="G1 frame|${p}"] [data-latest]`)?.dataset.latest) - v) < 1e-6, [path, latest], { timeout: 10000 }).then(() => true, () => false)
+    const knee = [0, 1].map((k) => (g1Motor(names.indexOf('left_knee_joint'), k).q * 180) / Math.PI)
+    check((await drawn('joints.left_knee_joint.q', knee[1])) && Math.abs(Number(await series('joints.left_knee_joint.q').getAttribute('data-min')) - knee[0]) < 1e-6, `G1 topic: the plot of the knee goes from ${knee[0].toFixed(3)} to ${knee[1].toFixed(3)} degrees (${await series('joints.left_knee_joint.q').getAttribute('data-latest')})`)
+    check(await drawn('base.yaw', (3 * 180) / Math.PI), `G1 topic: the plot of the yaw is at 3 rad (${await series('base.yaw').getAttribute('data-latest')})`)
+    for (const [w, h] of [
+      [390, 844],
+      [768, 1024],
+      [1440, 900],
+    ]) {
+      await page.setViewportSize({ width: w, height: h })
+      const s = await sideways(page)
+      check(!s.page && !s.main && !s.first, `G1 topic, ${w}x${h}: nothing runs off the side (${s.first})`)
+    }
+
+    // the G1 with 23 joints: the six it does not have are nowhere
+    send({ mode: 4 })
+    check(await appears(button('joints, 23 fields')), 'G1 topic, 23 joints: the inspector shows 23 joints')
+    const small = await inspected({ tick: 4, mode_machine: 4, ...motor('left_knee_joint', names.indexOf('left_knee_joint'), 0), ...motor('left_hip_pitch_joint', 0, 0) })
+    check(small.ok, `G1 topic, 23 joints: with their values (${small.got})`)
+    const listed = await page.getByRole('button', { name: /^joints\..*, 4 fields$/ }).evaluateAll((l) => l.map((b) => b.getAttribute('aria-label').slice(7, -10)))
+    check(JSON.stringify(listed) === JSON.stringify(names.filter((n) => !notIn23.includes(n))), `G1 topic, 23 joints: no wrist pitch, wrist yaw, waist roll or waist pitch (${listed.length} joints)`)
+    await page.locator('#field-search').fill('wrist')
+    check((await appears(button('Plot G1 frame joints.left_wrist_roll_joint.q'))) && (await page.getByRole('button', { name: /^Plot G1 frame joints\.(left|right)_wrist_(pitch|yaw)/ }).count()) === 0, 'G1 topic, 23 joints: the search finds the wrist roll and not the wrist pitch or yaw')
+
+    // a robot type this page does not know: the motors by number, and it says so
+    send({ mode: 77 })
+    check(await appears(button('joints, 35 fields')), 'G1 topic, unknown type: the inspector shows 35 motors')
+    await button('joints.motor_34, 4 fields').click()
+    const unknown = await inspected({ tick: 5, mode_machine: 77, ...motor('motor_34', 34, 0) })
+    check(unknown.ok, `G1 topic, unknown type: motor 34 has its values (${unknown.got})`)
+    check(await appears(page.getByText('This page does not know the robot type in the G1 frame (mode_machine 77), so its joints are listed as motor_0 to motor_34.')), 'G1 topic, unknown type: a note says so')
+
+    const asked = fake.allFrames().filter((f) => f.type !== 'hello')
+    check(asked.length === 0 && fake.badFrames().length === 0, `G1 topic: the page asked the bridge for nothing (${JSON.stringify(asked)})`)
+    check(page.errors.length === 0, `G1 topic: no page errors (${page.errors[0] ?? ''})`)
+  } finally {
+    await page.close()
+  }
 }
 
 /** The inspector and the plot, against a bridge that publishes numbers counting up by 1 every 50 ms of its own clock (check-layout, section 13e). */

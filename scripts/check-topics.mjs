@@ -135,8 +135,8 @@ check(T.formatValue(0.123456789) === '0.123457' && T.formatValue(900719925474099
   const e = T.extent(Float64Array.from([3, -1, 7, 2]))
   check(e.min === -1 && e.max === 7 && e.last === 2 && T.extent(new Float64Array(0)) === null, 'extent: lowest, highest, latest; none when empty')
 
-  for (const p of ['yaw', 'pose.roll', 'imu.pitch', 'angle', 'joint_yaw', 'position[3]', 'state.position[0]', 'Yaw']) check(T.isAngleField(p), `${p} is offered in degrees`)
-  for (const p of ['pose.pose.position.x', 'position', 'velocity[2]', 'effort[0]', 'yawn', 'angular_velocity.z', 'x', 'orientation.w']) check(!T.isAngleField(p), `${p} is not taken for an angle`)
+  for (const p of ['yaw', 'pose.roll', 'imu.pitch', 'angle', 'joint_yaw', 'position[3]', 'state.position[0]', 'Yaw', 'joints.left_knee_joint.q']) check(T.isAngleField(p), `${p} is offered in degrees`)
+  for (const p of ['pose.pose.position.x', 'position', 'velocity[2]', 'effort[0]', 'yawn', 'angular_velocity.z', 'x', 'orientation.w', 'joints.left_knee_joint.dq', 'q', 'motor.q']) check(!T.isAngleField(p), `${p} is not taken for an angle`)
 
   const csv = T.seriesCsv(
     [{ name: '/a x', points: { t: Float64Array.from([10, 11, 12]), v: Float64Array.from([1, 2.5, 3]) } }, { name: '/b y, rate', points: { t: Float64Array.from([11, 12, 13]), v: Float64Array.from([-4, 5, 6]) } }],
@@ -652,7 +652,7 @@ const expect = (what, code, fn) => {
   const { createServer } = await import('node:http')
   const { zstdCompressSync } = await import('node:zlib')
   const { launchChrome } = await import('./lib-browser.mjs')
-  const wb = await rolldown({ input: fileURLToPath(new URL('src/workers/topicWorker.ts', root)), logLevel: 'silent' })
+  const wb = await rolldown({ input: fileURLToPath(new URL('src/workers/topicWorker.ts', root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } } })
   const workerCode = (await wb.generate({ format: 'esm' })).output[0].code
   await wb.close()
   check(!usesEvalText(workerCode), 'the bundled recording worker (with the MCAP, zstd and lz4 libraries) uses no eval and no new Function')
@@ -660,7 +660,7 @@ const expect = (what, code, fn) => {
   {
     const { WORKER_PACKAGES, licenceFileOf } = await import('./add-licenses.mjs')
     const bundled = new Set()
-    const wb2 = await rolldown({ input: fileURLToPath(new URL('src/workers/topicWorker.ts', root)), logLevel: 'silent' })
+    const wb2 = await rolldown({ input: fileURLToPath(new URL('src/workers/topicWorker.ts', root)), logLevel: 'silent', transform: { define: { 'import.meta.env.BASE_URL': '"/"' } } })
     for (const id of Object.keys((await wb2.generate({ format: 'esm' })).output[0].modules)) {
       const m = /node_modules\/((?:@[^/]+\/)?[^/]+)/.exec(id.replaceAll('\\', '/'))
       if (m) bundled.add(m[1])

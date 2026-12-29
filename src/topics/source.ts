@@ -23,7 +23,7 @@ export interface SourceEvents {
   state(state: SourceState, note?: string): void
   /** The whole current topic list, after every advertise and unadvertise. */
   channels(list: ChannelInfo[]): void
-  /** The first G1 frame (subscription id 0) of this connection, as its own copy. Later ones are counted and not kept: the G1 path has its own socket. */
+  /** The first G1 frame (subscription id 0) of this connection, as its own copy. Later ones come as records of channel 0, while that topic is shown. */
   g1Frame?(frame: Uint8Array): void
   records(records: SourceRecord[]): void
   stats(rates: Map<number, number>, subscriptions: Map<number, SubscriptionStats & { topic: string }>): void

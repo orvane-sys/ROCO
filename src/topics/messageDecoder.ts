@@ -1,5 +1,6 @@
 import { parse } from '@foxglove/rosmsg'
 import { MessageReader } from '@foxglove/rosmsg2-serialization'
+import { G1_ENCODING, decodeG1Frame } from './g1Frame.ts'
 import { DecodeError, LIMITS, type ChannelInfo } from './types.ts'
 
 /** One parsed type, as `@foxglove/rosmsg` returns it (taken from `parse`, so ROCO needs no direct dependency on the definitions package). */
@@ -60,6 +61,7 @@ export function parseSchema(channel: Pick<ChannelInfo, 'schema' | 'schemaEncodin
  * a lying length ends in an error and not in a big allocation (checked in scripts/check-topics.mjs).
  */
 export function makeDecoder(channel: Pick<ChannelInfo, 'schema' | 'schemaEncoding' | 'encoding'>): Decoder {
+  if (channel.encoding === G1_ENCODING) return decodeG1Frame
   const reader = new MessageReader(parseSchema(channel))
   return (bytes) => {
     if (bytes.byteLength > LIMITS.record) throw new DecodeError('too-large', 'This message is larger than ROCO reads (16 MB).')

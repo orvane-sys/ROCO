@@ -1,3 +1,4 @@
+import { G1_ENCODING, g1Fields } from './g1Frame.ts'
 import { parseSchema, type MessageDefinition } from './messageDecoder.ts'
 import { LIMITS, type ChannelInfo } from './types.ts'
 
@@ -16,6 +17,7 @@ const NUMERIC = new Set(['bool', 'int8', 'uint8', 'int16', 'uint16', 'int32', 'u
 
 /** The numeric fields of one channel's schema, from the definition alone. Fixed lists up to 32 are spelled out; other lists use `[]`. */
 export function channelFields(channel: ChannelInfo, perChannel: number = LIMITS.fieldsPerChannel): FieldEntry[] {
+  if (channel.encoding === G1_ENCODING) return g1Fields(channel).slice(0, perChannel).map((f) => ({ topic: channel.topic, type: channel.type, ...f, dynamic: false }))
   let defs: MessageDefinition[]
   try {
     defs = parseSchema(channel)

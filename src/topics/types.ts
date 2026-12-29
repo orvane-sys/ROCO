@@ -1,6 +1,6 @@
 /** What the workbench knows about one topic, whatever the source (a bridge, or a recording). */
 export interface ChannelInfo {
-  /** Unique within one source. The G1 frame is reserved id 0 on a bridge and never listed here. */
+  /** Unique within one source. Id 0 of a bridge is the G1 frame (g1Frame.ts). */
   id: number
   topic: string
   /** The message type, for example `sensor_msgs/msg/JointState`. */

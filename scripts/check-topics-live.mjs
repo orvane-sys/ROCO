@@ -7,7 +7,7 @@
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
-import { FakeV2Bridge, encodeBatch, g1Frame, memorySocket } from './lib-fake-v2.mjs'
+import { FakeV2Bridge, encodeBatch, g1Frame, g1Motor, memorySocket } from './lib-fake-v2.mjs'
 
 const root = new URL('..', import.meta.url)
 let passed = 0
@@ -586,6 +586,7 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   check(await until(() => snap().g1?.tick === 777), 'the first G1 frame on subscription 0 is seen, with its tick')
   await sleep(120)
   check(snap().g1.tick === 777 && store.source.g1Ignored === 1, 'later G1 frames are counted, not kept')
+  check(snap().channels.map((c) => c.topic).join() === '/a,/b,G1 frame' && store.handed === 0, 'the G1 frame is listed, and not decoded while nobody shows it')
   check(snap().notes.length === 0 && snap().state === 'ready', 'v1 text and the G1 frame cause no note and no state change')
 
   store.show('/a', 25)
@@ -610,10 +611,10 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   // the topic goes away and comes back
   const subscribesBefore = frameTypes(client()).filter((t) => t === 'subscribe').length
   fake.unadvertise([1])
-  check(await until(() => snap().shown[0]?.gone === true && snap().channels.length === 1), 'unadvertise: the topic leaves the list and is marked gone')
+  check(await until(() => snap().shown[0]?.gone === true && snap().channels.map((c) => c.topic).join() === '/b,G1 frame'), 'unadvertise: the topic leaves the list and is marked gone')
   check(!frameTypes(client()).includes('unsubscribe') && client().subs.size === 1, 'the subscription is kept, not cancelled')
   fake.advertise([chan(1, '/a')])
-  check(await until(() => snap().shown[0]?.gone === false && snap().channels.length === 2), 'advertised again: back in the list')
+  check(await until(() => snap().shown[0]?.gone === false && snap().channels.map((c) => c.topic).join() === '/a,/b,G1 frame'), 'advertised again: back in the list')
   check(frameTypes(client()).filter((t) => t === 'subscribe').length === subscribesBefore, 'and no second subscribe was sent')
   fake.publish('/a', X(42), NS(300))
   check(await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes('"x":42')), 'messages resume')
@@ -800,6 +801,106 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
       else delete globalThis[k]
     }
   }
+}
+// 6e2. the G1 frame as a topic: its channel, its values, and that the bridge is never asked for it
+{
+  const NAMES = T.G1_29DOF_PROFILE.joints.map((j) => j.id)
+  const NOT_IN_23 = ['waist_roll_joint', 'waist_pitch_joint', ...['left', 'right'].flatMap((s) => [`${s}_wrist_pitch_joint`, `${s}_wrist_yaw_joint`])]
+  const SLOTS = [...NAMES.entries()] // on the 29-DOF G1, joint i is motor i
+  const { fake, store, snap, client } = rig()
+  store.open()
+  await until(() => snap().state === 'ready')
+  const send = (tick, o, ns) => fake.binary(client(), encodeBatch([{ sub: 0, ns, payload: g1Frame(tick, o) }]))
+  const newest = () => snap().latest.get('G1 frame')
+  const listed = () => snap().channels.find((c) => c.id === 0)
+  const fields = () => T.channelFields(listed())
+  const asked = () => fake.allFrames().filter((f) => f.type !== 'hello').length
+
+  check(!listed(), 'G1 topic: not listed before a frame came')
+  send(1, {}, NS(1))
+  check(await until(() => listed()), 'G1 topic: listed with the first frame')
+  store.show('G1 frame')
+  check(await until(() => newest()?.value.tick === 1), 'G1 topic: a frame that came before it was shown is there, as in a paused replay')
+  check(newest().receiveNs === NS(1), "G1 topic: with the bridge's receive time")
+  store.hide('G1 frame')
+  await until(() => !newest())
+  store.show('G1 frame')
+  check(await until(() => newest()?.value.tick === 1), 'G1 topic: hidden and shown again, the same frame is there again')
+
+  /** Every joint of `slots` ([motor, name]) and nothing else has the values the fake wrote for its motor. */
+  const right = (v, slots, k) => JSON.stringify(v.joints) === JSON.stringify(Object.fromEntries(slots.map(([i, n]) => [n, g1Motor(i, k)])))
+  store.plot('G1 frame', 'joints.left_knee_joint.q')
+  store.plot('G1 frame', 'base.yaw')
+  const ring = (path) => [...store.rings.peek(`G1 frame|${path}`).window(-Infinity, Infinity).v]
+  for (let i = 0; i < 5; i++) send(10 + i, { k: i, base: [1.5, -2.5, 0.75] }, NS(2 + i / 10))
+  check(await until(() => newest()?.value.tick === 14), 'G1 topic: later frames arrive while it is shown')
+  const v = newest().value
+  check(right(v, SLOTS, 4) && SLOTS.length === 29, `G1 topic: 29 joints with their own values (${JSON.stringify(v.joints.left_knee_joint)})`)
+  check(v.mode_machine === 5 && JSON.stringify(v.imu) === JSON.stringify({ quaternion: [1, 0.25, 0.5, 0.75], gyroscope: [1.25, 1.5, 1.75], accelerometer: [2.25, 2.5, 9.75], temperature: 41 }), `G1 topic: robot type and IMU (${JSON.stringify(v.imu)})`)
+  check(JSON.stringify(v.base) === JSON.stringify({ x: 1.5, y: -2.5, z: 0.75, roll: 0.125, pitch: -0.25, yaw: 3 }), `G1 topic: base (${JSON.stringify(v.base)})`)
+  check(await until(() => ring('base.yaw').length === 5), 'G1 topic: every frame is a plotted point')
+  check(ring('joints.left_knee_joint.q').join() === [0, 1, 2, 3, 4].map((k) => g1Motor(3, k).q).join(), `G1 topic: the plotted angles (${ring('joints.left_knee_joint.q').join()})`)
+
+  // the list of fields and the decoded frame are written apart: each field leads to a number, and each number is a field
+  const agree = (value) => {
+    const paths = fields().map((f) => f.path)
+    return paths.every((p) => T.readNumber(value, T.parsePath(p)) !== null) && T.numericFields(value).map((l) => l.path).sort().join() === [...paths].sort().join()
+  }
+  check(fields().length === 19 + 4 * 29 && agree(v), `G1 topic: the fields listed are the numbers of the frame (${fields().length})`)
+  check(fields().every((f) => !f.dynamic && f.topic === 'G1 frame'), 'G1 topic: every field can be plotted')
+  check(T.searchFields(T.buildFieldIndex(snap().channels), 'left knee tau')[0]?.path === 'joints.left_knee_joint.tau_est', 'G1 topic: the search finds a joint by words')
+  send(15, {}, NS(3))
+  check(await until(() => newest()?.value.tick === 15) && newest().value.base.x === null && newest().value.base.yaw === 3, 'G1 topic: a robot that gives no position has none, not an invented one')
+
+  // damaged, and of the wrong length
+  const bad = g1Frame(16)
+  bad[100] ^= 1
+  fake.binary(client(), encodeBatch([{ sub: 0, ns: NS(4), payload: bad }]))
+  check(await until(() => snap().shown[0]?.decodeErrors === 1) && newest().value.tick === 15, 'G1 topic: a damaged frame is counted and not shown')
+  fake.binary(client(), encodeBatch([{ sub: 0, ns: NS(4), payload: new Uint8Array(10) }]))
+  check(await until(() => snap().notes.some((n) => /G1 frame of a size/.test(n))), 'G1 topic: a frame of another length is noted')
+  check(throwsCode(() => T.decodeG1Frame(new Uint8Array(10)), 'truncated'), 'G1 topic: and the decoder refuses it too')
+  const inside = Buffer.concat([Buffer.alloc(12), g1Frame(17), Buffer.alloc(4)])
+  check(T.decodeG1Frame(new Uint8Array(inside.buffer, inside.byteOffset + 12, 2092)).tick === 17, 'G1 topic: a frame inside a larger buffer is read from its own place')
+
+  // the rate: the bridge gives none for the G1 frame, so the page counts between two `stats`
+  fake.stats(client(), [], [])
+  await sleep(60)
+  for (let i = 0; i < 10; i++) send(20 + i, {}, NS(5 + i / 10))
+  await sleep(140)
+  fake.stats(client(), [], [])
+  check(await until(() => (snap().shown[0]?.rateHz ?? 0) > 0) && snap().shown[0].rateHz > 10 && snap().shown[0].rateHz < 60, `G1 topic: its rate is counted by the page (${snap().shown[0]?.rateHz})`)
+
+  // another robot type: other joints, and the plots of the old ones go
+  send(30, { mode: 4 }, NS(7))
+  check(await until(() => newest()?.value.tick === 30), 'G1 topic: a 23-DOF frame is read')
+  const slots23 = SLOTS.filter(([, n]) => !NOT_IN_23.includes(n))
+  check(slots23.length === 23 && right(newest().value, slots23, 0), `G1 topic: 23 joints, without the wrists' pitch and yaw and the waist's roll and pitch (${Object.keys(newest().value.joints).length})`)
+  check(fields().length === 19 + 4 * 23 && fields().every((f) => !NOT_IN_23.some((n) => f.path.includes(n))), `G1 topic: the field list has those 23 (${fields().length})`)
+  check(snap().plotted.length === 0 && snap().notes.some((n) => /G1 frame changed type/.test(n)), 'G1 topic: the old plots go, with a note')
+  const unknown = () => snap().notes.filter((n) => /does not know the robot type in the G1 frame \(mode_machine 77\)/.test(n)).length
+  check(unknown() === 0, 'G1 topic: no note about a known type')
+  send(31, { mode: 77 }, NS(8))
+  send(32, { mode: 77 }, NS(8.1))
+  check(await until(() => newest()?.value.tick === 32) && right(newest().value, Array.from({ length: 35 }, (_, i) => [i, `motor_${i}`]), 0), 'G1 topic: an unknown type gives motor_0 to motor_34')
+  check(unknown() === 1 && fields().length === 19 + 4 * 35, 'G1 topic: with one note, and those fields')
+
+  // a bridge cannot take its place
+  fake.advertise([chan(0, '/zero'), chan(9, 'G1 frame')])
+  fake.advertise([chan(10, '/last')])
+  check(await until(() => snap().channels.some((c) => c.topic === '/last')) && !snap().channels.some((c) => c.topic === '/zero' || c.id === 9) && listed().encoding === T.G1_ENCODING, 'G1 topic: a bridge that lists id 0 or its name itself is not followed')
+
+  fake.unadvertise([0, 10])
+  check(await until(() => !snap().channels.some((c) => c.topic === '/last')) && !!listed() && !snap().shown[0].gone, 'G1 topic: a bridge that takes id 0 off its list does not take the G1 frame away')
+
+  // a lost connection: gone from the list, still shown, back with the next frame
+  fake.sockets.at(-1).drop()
+  check(await until(() => !listed()) && (await until(() => snap().shown[0].gone)), 'G1 topic: gone with the connection')
+  await until(() => snap().state === 'ready')
+  send(40, {}, NS(9))
+  check(await until(() => newest()?.value.tick === 40) && !snap().shown[0].gone, 'G1 topic: back after a reconnect, still shown')
+  check(asked() === 0 && fake.badFrames().length === 0, `G1 topic: the bridge was never asked for it (${asked()} messages)`)
+  store.dispose()
 }
 // 6e3. a topic that changes type loses its plots; a same-type re-advertise, and a reconnect, lose nothing
 {

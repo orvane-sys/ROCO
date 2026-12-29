@@ -27,10 +27,41 @@ export function encodeBatch(records) {
   return out
 }
 
-/** A 2092-byte frame that looks like the G1's: the tick is a u32 at offset 12. */
-export function g1Frame(tick) {
+/** Unitree's checksum: CRC-32 (0x04c11db7, highest bit first) over the little-endian words before the last one. */
+function crcOf(f) {
+  let crc = 0xffffffff
+  for (let at = 0; at < f.length - 4; at += 4) {
+    crc = (crc ^ f.readUInt32LE(at)) >>> 0
+    for (let b = 0; b < 32; b++) crc = (crc & 0x80000000 ? (crc << 1) ^ 0x04c11db7 : crc << 1) >>> 0
+  }
+  return crc
+}
+
+/** What motor `i` of a fake G1 frame says. Every value is a whole number of quarters, so a 32-bit float keeps it. */
+export const g1Motor = (i, k = 0) => ({ q: i / 4 + k, dq: -i / 2, tau_est: 2 * i + 1, temperature: 30 + i })
+
+/**
+ * A G1 frame (LowState_, 2092 bytes) written with its own offsets, not the page's: `mode` is the robot type (5: 29 joints, 4: 23), `k` is
+ * added to every angle, `base` is the position in the reserve words (none: a robot that does not know it).
+ */
+export function g1Frame(tick, { mode = 5, k = 0, base } = {}) {
   const f = Buffer.alloc(2092)
+  f.writeUInt8(mode, 9)
   f.writeUInt32LE(tick, 12)
+  ;[1, 0.25, 0.5, 0.75, 1.25, 1.5, 1.75, 2.25, 2.5, 9.75, 0.125, -0.25, 3].forEach((v, i) => f.writeFloatLE(v, 16 + 4 * i)) // quaternion, gyro, accelerometer, roll pitch yaw
+  f.writeInt16LE(41, 68)
+  for (let i = 0; i < 35; i++) {
+    const at = 72 + 56 * i
+    const m = g1Motor(i, k)
+    f.writeUInt8(1, at)
+    f.writeFloatLE(m.q, at + 4)
+    f.writeFloatLE(m.dq, at + 8)
+    f.writeFloatLE(m.tau_est, at + 16)
+    f.writeInt16LE(m.temperature, at + 20)
+    f.writeInt16LE(m.temperature - 3, at + 22)
+  }
+  base?.forEach((v, i) => f.writeFloatLE(v, 2072 + 4 * i))
+  f.writeUInt32LE(crcOf(f), 2088)
   return f
 }
 

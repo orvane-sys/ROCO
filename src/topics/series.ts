@@ -8,14 +8,15 @@ export const AVERAGE_POINTS = 5
 export type SeriesMode = 'raw' | 'rate' | 'average'
 
 /**
- * Fields whose name says they are an angle in radians: yaw, roll, pitch, angle, or `position[n]` (a joint position in a JointState).
+ * Fields whose name says they are an angle in radians: yaw, roll, pitch, angle, `position[n]` (a joint position in a JointState), or
+ * `joints.<name>.q` (a joint of the G1 frame).
  * `position.x` of a pose is a distance, so it is not one. This is only the starting choice: every series has its own switch.
  */
 export function isAngleField(path: string): boolean {
   const last = path.replace(/\[\d+\]$/, '')
   const name = last.slice(last.lastIndexOf('.') + 1).toLowerCase()
   if (/^(yaw|roll|pitch|angle)$/.test(name) || /(^|_)(yaw|roll|pitch|angle)$/.test(name)) return true
-  return name === 'position' && /\[\d+\]$/.test(path)
+  return (name === 'position' && /\[\d+\]$/.test(path)) || /^joints\.[^.]+\.q$/.test(path)
 }
 
 /** Change per second between each point and the one before it. The first point has no earlier one, and a repeated time is skipped. */

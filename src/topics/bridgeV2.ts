@@ -3,6 +3,7 @@
 // made by encodeClientMessage, which refuses any type outside hello, subscribe, unsubscribe, fetchAsset and replay_control, and
 // this file sends only the first three. Against a bridge that does not list protocol 2 in its hello it closes the socket at once, so
 // it never holds a client slot or receives a second copy of the G1 stream. While the sample plays it opens no socket at all.
+import { G1_CHANNEL, g1Channel, g1ModeMachine, g1TypeKnown } from './g1Frame.ts'
 import type { SourceEvents, SourceRecord, SourceState, TopicSource } from './source.ts'
 import type { ChannelInfo } from './types.ts'
 import { LIMITS } from './types.ts'
@@ -77,6 +78,12 @@ export class BridgeV2Source implements TopicSource {
   private helloTimer: ReturnType<typeof setTimeout> | null = null
   private statsBySub = new Map<number, SubscriptionStats & { topic: string }>()
   private g1Frames = 0
+  /** The newest G1 frame, and whether it was handed on. A paused replay sends one and no more, so a topic shown later still gets it. */
+  private g1Last: { record: SourceRecord; handedOn: boolean } | null = null
+  /** The robot type of the listed G1 frame. */
+  private g1Mode: number | null = null
+  /** When the G1 frame's rate was last worked out, and the frames until then: the bridge gives rates of its topics only. */
+  private g1Rate: { atMs: number; frames: number } | null = null
   private warnedBatch = false
   private warnedOversize = false
   private warnedText = false
@@ -138,6 +145,7 @@ export class BridgeV2Source implements TopicSource {
     this.statsBySub.clear()
     this.nextId = 1
     this.g1Frames = 0
+    this.g1Last = this.g1Mode = this.g1Rate = null
     this.o.events.channels([])
   }
 
@@ -267,7 +275,7 @@ export class BridgeV2Source implements TopicSource {
         this.onAdvertise(m.channels)
         return
       case 'unadvertise':
-        for (const id of m.ids) this.channels.delete(id)
+        for (const id of m.ids) if (id !== WIRE.g1) this.channels.delete(id)
         this.o.events.channels(this.list())
         return
       case 'stats':
@@ -286,6 +294,7 @@ export class BridgeV2Source implements TopicSource {
 
   private onAdvertise(list: ChannelInfo[]): void {
     for (const c of list) {
+      if (c.id === WIRE.g1 || c.topic === G1_CHANNEL.topic) continue // the page lists the G1 frame itself
       if (this.channels.size >= WIRE.channels && !this.channels.has(c.id)) break
       this.channels.set(c.id, c)
       // a topic that came back may have a new channel id; its subscription is kept by the bridge, so follow it
@@ -298,6 +307,11 @@ export class BridgeV2Source implements TopicSource {
   }
 
   private onStats(rates: Map<number, number>, subs: SubscriptionStats[]): void {
+    if (this.g1Mode !== null) {
+      const now = { atMs: performance.now(), frames: this.g1Frames }
+      if (this.g1Rate && now.atMs > this.g1Rate.atMs) rates.set(WIRE.g1, ((now.frames - this.g1Rate.frames) * 1000) / (now.atMs - this.g1Rate.atMs))
+      this.g1Rate = now
+    }
     for (const [id, hz] of rates) {
       const c = this.channels.get(id)
       if (c) c.rateHz = hz
@@ -333,12 +347,19 @@ export class BridgeV2Source implements TopicSource {
     const out: SourceRecord[] = []
     for (const r of batch.records) {
       if (r.subscription === WIRE.g1) {
-        // the G1 frame keeps its own socket and its own stream; this view only notes that it is there
+        // the G1 monitor has its own socket and stream; this one is for the workbench alone
         this.g1Frames++
         if (r.payload.length !== G1_FRAME_BYTES) {
           if (!this.warnedG1) this.o.events.note('The bridge sent a G1 frame of a size this page does not read.')
           this.warnedG1 = true
-        } else if (this.g1Frames === 1) this.o.events.g1Frame?.(r.payload.slice())
+          continue
+        }
+        if (this.g1Frames === 1) this.o.events.g1Frame?.(r.payload.slice())
+        this.listG1(g1ModeMachine(r.payload))
+        const record = { subscription: WIRE.g1, channelId: WIRE.g1, receiveNs: r.receiveNs, payload: r.payload.slice() }
+        const handedOn = this.wanted.has(G1_CHANNEL.topic)
+        this.g1Last = { record, handedOn }
+        if (handedOn) out.push({ ...record, payload: record.payload.slice() }) // its own copy: the worker takes the buffer away
         continue
       }
       const a = this.active.get(r.subscription)
@@ -347,6 +368,23 @@ export class BridgeV2Source implements TopicSource {
       out.push({ subscription: r.subscription, channelId: a.channelId, receiveNs: r.receiveNs, payload: r.payload.slice() })
     }
     if (out.length) this.o.events.records(out)
+  }
+
+  /** Lists the G1 frame when the first one comes, and again when its robot type changes, because the joints are then others. */
+  private listG1(modeMachine: number): void {
+    if (modeMachine === this.g1Mode) return
+    this.g1Mode = modeMachine
+    this.channels.set(WIRE.g1, g1Channel(modeMachine))
+    this.o.events.channels(this.list())
+    if (!g1TypeKnown(modeMachine)) this.o.events.note(`This page does not know the robot type in the G1 frame (mode_machine ${modeMachine}), so its joints are listed as motor_0 to motor_34.`)
+  }
+
+  /** Something new is shown: hand on the newest G1 frame if nobody has seen it. The other topics cannot be read again. */
+  refresh(): void {
+    const last = this.g1Last
+    if (!last || last.handedOn || !this.wanted.has(G1_CHANNEL.topic)) return
+    last.handedOn = true
+    this.o.events.records([{ ...last.record, payload: last.record.payload.slice() }])
   }
 
   // --- what the page wants to see -------------------------------------------------------------------------------------------
@@ -369,6 +407,7 @@ export class BridgeV2Source implements TopicSource {
 
   unwant(topic: string): void {
     this.wanted.delete(topic)
+    if (topic === G1_CHANNEL.topic && this.g1Last) this.g1Last.handedOn = false
     this.dropSubscription(topic)
   }
 
@@ -381,7 +420,7 @@ export class BridgeV2Source implements TopicSource {
     if (this.welcomed) this.send(unsubscribeMessage([sub]))
   }
 
-  /** Subscribes every wanted topic that the bridge lists and that is not subscribed yet. */
+  /** Subscribes every wanted topic that the bridge lists and that is not subscribed yet. The G1 frame comes without being asked for. */
   private subscribeWanted(): void {
     if (!this.welcomed) return
     const byTopic = new Map<string, ChannelInfo>()
@@ -389,7 +428,7 @@ export class BridgeV2Source implements TopicSource {
     const entries = []
     for (const [topic, maxHz] of this.wanted) {
       const c = byTopic.get(topic)
-      if (!c || this.subByTopic.has(topic) || this.active.size >= WIRE.subscriptions) continue
+      if (!c || c.id === WIRE.g1 || this.subByTopic.has(topic) || this.active.size >= WIRE.subscriptions) continue
       const id = this.nextId++
       this.active.set(id, { topic, channelId: c.id, maxHz })
       this.subByTopic.set(topic, id)
@@ -400,6 +439,9 @@ export class BridgeV2Source implements TopicSource {
 
   /** The subscription ids of the topics being received, for the worker to map messages to topics. */
   subscriptions(): { id: number; topic: string; channelId: number; maxHz: number }[] {
-    return [...this.active].map(([id, a]) => ({ id, ...a }))
+    const list = [...this.active].map(([id, a]) => ({ id, ...a }))
+    const g1Hz = this.wanted.get(G1_CHANNEL.topic)
+    if (g1Hz !== undefined && this.g1Mode !== null) list.push({ id: WIRE.g1, topic: G1_CHANNEL.topic, channelId: WIRE.g1, maxHz: g1Hz })
+    return list
   }
 }
