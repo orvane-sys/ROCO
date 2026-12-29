@@ -1762,14 +1762,22 @@ async def _test_sockets(check):
 
     readers: dict = {}
 
+    async def until(cond, seconds=2.0):
+        """Waits for the very thing that is checked, but not so long that a hub which is late with it passes."""
+        end = time.monotonic() + seconds
+        while not cond() and time.monotonic() < end:
+            await asyncio.sleep(0.01)
+        return cond()
+
     def key(mbit, rcvbuf):
         return f"{mbit} Mbit/s, {rcvbuf // 1024} kB"
     cases = [(m, b, ("cloud" if m == 50 else "image", "joints")) for m in (1, 5, 30, 50) for b in (16 * 1024, 256 * 1024)]
     tasks = [asyncio.ensure_future(client(*c)) for c in cases]
     stats = asyncio.ensure_future(hub.run_stats())
-    events, most_text = [], 0
+    events, most_text = {}, 0                     # events: number -> when it was sent
     image, cloud, joints = _payload(1, IMAGE), _payload(2, RECORD_BYTES), _payload(3, 1200)
     try:
+        await until(lambda: len(readers) == 8 and all(r.of("welcome") for r in readers.values()), 10)
         t0 = time.monotonic()
         for k in itertools.count():
             now = time.monotonic() - t0
@@ -1781,29 +1789,33 @@ async def _test_sockets(check):
                 hub.push(ids["image"], ns, image, "a")
             if k % 50 == 0:
                 hub.push(ids["cloud"], ns, cloud, "a")
-                events.append(k)
+                events[k] = ns / 1e9
             hub.push_text("aux", json.dumps({"type": "aux", "n": k, "pad": "x" * 1000, "alertEvents": [k] if k % 50 == 0 else []}), keep=k % 50 == 0)
             most_text = max([most_text, *(st.must_bytes for st in hub.clients.values())])
             await asyncio.sleep(max(0, t0 + (k + 1) * 0.02 - time.monotonic()))
         end = time.monotonic()
+        # What was sent last is still in the buffers of a slow link: 4 s of data and more at 1 Mbit/s.
+        await until(lambda: all(r.closed or any(m["n"] == max(events) for m in r.of("aux")) for r in readers.values()), 30)
         for name, r in sorted(readers.items(), key=lambda x: float(x[0].split()[0])):
             # A part is a WebSocket message of its own, so the page sees that the connection lives. The first image goes into the empty
             # buffers of the sockets before there is anything to send in between, so at the start small topics wait for those buffers once.
             silent = _gap(r.frames, r.start, end)
             first, gap = _gap(r.times(2), r.start, r.start + 5), _gap(r.times(2), r.start + 5, end)
-            got = [m["n"] for m in r.of("aux") if m["alertEvents"]]
-            big = len(r.times(1))
+            came = [(t, m["n"]) for t, m in r.text if m["type"] == "aux" and m["alertEvents"]]
+            # the buffers hold up everything alike, so an event is late when joints that were sent long after it came before it
+            late = max((ns - events[n] for t, n in came for at, sub, ns, _, _ in r.got if sub == 2 and at < t), default=99)
+            big, small = sum(t <= end for t in r.times(1)), sum(t <= end for t in r.times(2))
             check(r.closed is None and not r.wrong and silent < 3 and gap < 3 and big >= 1 - name.startswith("1 "),
-                  f"{name}: connected, {big} large messages, {len(r.times(2)) / (end - r.start):.0f} joints/s (at most {gap:.2f} s apart, {first:.2f} s at the start), never over {silent:.2f} s without a frame")
-            check(got == events[events.index(got[0]):][:len(got)] and len(events) - len(got) <= 4, f"{name}: alert events in order, none left out ({len(got)} of {len(events)})")
+                  f"{name}: connected, {big} large messages, {small / (end - r.start):.0f} joints/s (at most {gap:.2f} s apart, {first:.2f} s at the start), never over {silent:.2f} s without a frame")
+            check([n for _, n in came] == list(events) and len(events) >= 10, f"{name}: alert events in order, none left out ({len(came)} of {len(events)})")
+            check(late < 1, f"{name}: and none of them waits behind the joints (at most {late:.2f} s)")
         check(len(readers) == 8 and most_text < 20_000, f"the text that waits does not grow ({most_text} bytes)")
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         for r in readers.values():
             r.sock.close()
-        await asyncio.sleep(0.3)
-        check(not hub.clients and not hub._subs and not server.clients, "clients that go leave nothing behind, also in the middle of a large message")
+        check(await until(lambda: not hub.clients and not hub._subs and not server.clients), "clients that go leave nothing behind, also in the middle of a large message")
 
         # a page that subscribes and unsubscribes without a pause, to a topic with 1000 latched samples, beside one that reads
         static = hub.set_channels([{"topic": "/static", "type": "t", "qos": {"durability": "transient_local"}}])[0]
@@ -1811,6 +1823,7 @@ async def _test_sockets(check):
             hub.push(static, time.time_ns(), bytes(150), i)
         readers.clear()
         quiet = asyncio.ensure_future(client(100, 256 * 1024, ("joints",)))
+        there = await until(lambda: any(r.of("welcome") for r in readers.values()), 10)
         _, w = await asyncio.open_connection("127.0.0.1", port)
         w.write(b"GET / HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n")
         both = b""
@@ -1825,19 +1838,19 @@ async def _test_sockets(check):
             t = time.monotonic()
             await asyncio.sleep(0.01)
             waits.append(time.monotonic() - t)
-        gap = _gap(next(iter(readers.values())).times(1), t0 + 0.5, t0 + 2)
+        gap = _gap(next(iter(readers.values())).times(1), t0 + 0.5, t0 + 2) if there else 99
         check(gap < 0.5, f"beside a page that subscribes and unsubscribes without a pause another one goes on (at most {gap * 1000:.0f} ms apart; the loop was away for {max(waits) * 1000:.0f} ms)")
         quiet.cancel()
         w.transport.abort()
         for r in readers.values():
             r.sock.close()
         hub.drop_channels([static])
-        await asyncio.sleep(0.2)
+        await until(lambda: not hub.clients)
 
         # reconnects, and one that never reads
         before = server.dropped_slow
         tasks = [asyncio.ensure_future(client(0, 16 * 1024, ("image", "joints")))]
-        await asyncio.sleep(0.2)
+        await until(lambda: hub._subs, 10)
         t0, seen = time.monotonic(), 0
         while server.dropped_slow == before and time.monotonic() - t0 < 14:
             again = asyncio.ensure_future(client(100, 256 * 1024, ("joints",)))
@@ -1855,8 +1868,7 @@ async def _test_sockets(check):
         check(seen >= 15, f"while another one connected, got its topic and went {seen} times")
         for t in tasks:
             t.cancel()
-        await asyncio.sleep(0.3)
-        check(not hub.clients and not hub._subs, "and nothing is left of them")
+        check(await until(lambda: not hub.clients and not hub._subs), "and nothing is left of them")
     finally:
         stats.cancel()
         for t in tasks:

@@ -2243,6 +2243,13 @@ async def _ws_server_checks() -> List[Tuple[bool, str]]:
             n = struct.unpack("!Q", await r.readexactly(8))[0]
         return b1 & 0x0F, await r.readexactly(n)
 
+    async def until(cond, seconds=2.0):
+        """Waits for the very thing that is checked, but not so long that a server which is late with it passes."""
+        end = time.monotonic() + seconds
+        while not cond() and time.monotonic() < end:
+            await asyncio.sleep(0.01)
+        return cond()
+
     server = BuiltinWebSocketServer("127.0.0.1", 0, lambda payload: None, on_connect=lambda: ["greeting"])
     await server.start()
     port = server.server.sockets[0].getsockname()[1]
@@ -2277,7 +2284,7 @@ async def _ws_server_checks() -> List[Tuple[bool, str]]:
                 late_first = await asyncio.wait_for(read_frame(lr), 2.0)
                 lw.close()
             await asyncio.sleep(0.01)
-        await asyncio.sleep(0.2)
+        await until(lambda: sum(op == 0x2 for _, op, _ in got) >= sent)
         frames = [t for t, op, _ in got if op == 0x2]
         gap = max(b - a for a, b in zip([t0] + frames, frames)) if frames else float("inf")
         out.append((len(frames) == sent and gap < 0.15,
@@ -2299,14 +2306,13 @@ async def _ws_server_checks() -> List[Tuple[bool, str]]:
         out.append((late_first == (0x1, b"greeting"), "a client joining while frames stream gets the greeting before them"))
 
         fw.write(bytes([0x89, 0x83, 1, 2, 3, 4]) + bytes(b ^ m for b, m in zip(b"abc", (1, 2, 3))))
-        await asyncio.sleep(0.2)
-        out.append(((0xA, b"abc") in [(op, p) for _, op, p in got], "a ping is answered with a pong carrying its payload"))
+        out.append((await until(lambda: (0xA, b"abc") in [(op, p) for _, op, p in got]), "a ping is answered with a pong carrying its payload"))
 
         n0 = len(got)
         await server.broadcast(payload)
         time.sleep(MAX_CLIENT_LAG_S + 0.5)   # the bridge itself stalls before the writers get a turn
         await server.broadcast(payload)
-        await asyncio.sleep(0.2)
+        await until(lambda: len(got) - n0 >= 2)
         out.append((server.dropped_slow == 1 and len(server.clients) == 1 and len(got) - n0 == 2,
                     "a stall of the bridge itself does not disconnect a client that reads"))
 
@@ -2702,6 +2708,15 @@ def run_self_test() -> bool:
             time.sleep(0.05)
         return cond()
 
+    looks: list = []                              # what each LogTailer saw, by its thread: does somebody write the log?
+    look = log_open_for_writing
+
+    def noted_look(path, pid_hint=None):
+        answer = look(path, pid_hint)
+        looks.append((threading.current_thread(), answer[0]))
+        return answer
+    globals()["log_open_for_writing"] = noted_look
+
     def writer(path, lines):
         """Stands in for g1_ctrl run with --log: appends the lines and keeps the log open until killed."""
         code = "import sys,time; f=open(sys.argv[1],'a'); f.write(sys.argv[2]); f.flush(); print('ok',flush=True); time.sleep(60)"
@@ -2730,7 +2745,7 @@ def run_self_test() -> bool:
                             "[2026-11-03 14:00:05.000] [info] FSM: Change state from Passive to FixStand"])
             check(wait_for(lambda: mon.fsm_state == "FixStand"), "a run started with --log after the bridge shows its state")
             check(log_open_for_writing(lp)[0] is True, "g1_ctrl holding the log open counts as writing")
-            time.sleep(1.2)       # the tailer sees the writer before it stops
+            check(wait_for(lambda: (lt, True) in looks), "the log reader notices that g1_ctrl writes the log")
             w.kill()
             w.wait()
             check(wait_for(lambda: mon.fsm_state is None) and "closed its log" in mon.fsm_events[-1]["text"],
@@ -2748,11 +2763,13 @@ def run_self_test() -> bool:
         mon = Monitor(L, "sim")
         lt = LogTailer(lp, mon, poll_s=0.02)
         lt.start()
-        time.sleep(0.2)
+        wait_for(lambda: any(t is lt for t, _ in looks))
+        time.sleep(0.2)                           # it has looked, and found no log
         with open(lp, "w") as f:
             f.write(old[0] + "\n")
         check(wait_for(lambda: mon.fsm_state == "Passive"), "a log that appears after the bridge started is read from its start")
         lt.stop_event.set()
+    globals()["log_open_for_writing"] = look
     mon = Monitor(L, "replay")
     mon.segment["n"] = 10
     mon.on_log_line(1.0, "info", "Config: /x/config_hw.yaml")
