@@ -314,7 +314,7 @@ export function stateFromLayout(layout: Layout): Wanted {
 
 /** The few calls applying a layout makes on the store. */
 export interface LayoutTarget {
-  /** The state now (not a snapshot up to 50 ms old). */
+  /** The state now (not a snapshot up to NOTIFY_EVERY_MS old). */
   liveState(): { shown: LayoutShown[]; plotted: { topic: string; path: string }[] }
   show(topic: string, maxHz?: number): void
   hide(topic: string): void

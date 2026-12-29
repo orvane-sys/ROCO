@@ -191,7 +191,7 @@ export class LiveDecoder {
           if (!p) this.pts.set(f.key, (p = { t: [], v: [] }))
           p.t.push(t)
           p.v.push(v)
-          // a result is sent every 50 ms, so this only happens when one is overdue; keep the newest
+          // a result is sent every 8 ms, so this only happens when one is overdue; keep the newest
           if (p.t.length > RING_CAPACITY) {
             p.t.splice(0, p.t.length - RING_CAPACITY)
             p.v.splice(0, p.v.length - RING_CAPACITY)

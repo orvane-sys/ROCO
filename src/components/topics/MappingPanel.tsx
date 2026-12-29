@@ -120,7 +120,7 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
       base: kinds.filter((c) => c.kind === 'base').map((c) => c.topic),
     }
   }, [snap.channels])
-  // read again only after a change (`version`) or for another model: the surface renders every 50 ms while data flows
+  // read again only after a change (`version`) or for another model: the surface renders up to 30 times a second while data flows
   const { mapping: saved, broken } = useMemo(() => {
     const s = storage()
     return s ? loadMapping(s, model, joints) : { mapping: null, broken: false }

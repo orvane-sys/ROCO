@@ -50,7 +50,7 @@ export function LayoutMenu({ robotKey, robotLabel, capture, apply, onBuiltIn }: 
   const headingId = useId()
 
   const store = storage()
-  // read again only after a save, an import or a delete (`version`) or for another robot: the surface renders every 50 ms while data flows
+  // read again only after a save, an import or a delete (`version`) or for another robot: the surface renders up to 30 times a second while data flows
   const { layouts, broken } = useMemo(() => {
     const s = storage()
     return s ? loadLayouts(s, robotKey) : { layouts: [] as Layout[], broken: false }

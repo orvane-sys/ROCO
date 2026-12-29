@@ -995,7 +995,7 @@ const partsOf = (page) => {
     importFile: (name, text) => box.locator('input[type=file][accept*=json]').setInputFiles({ name, mimeType: 'application/json', buffer: Buffer.from(text) }),
     loaded: async () => {
       const ok = await page.waitForFunction(() => /Loading/.test(document.querySelector('#topics')?.textContent ?? '') === false && !!document.querySelector('#topics canvas'), null, { timeout: 30000 }).then(() => true, () => false)
-      await sleep(700) // the pose reaches the view in two steps of 50 ms, and the light settles
+      await sleep(700) // the pose reaches the view in two short steps, and the light settles
       return ok
     },
   }
@@ -1592,7 +1592,7 @@ export async function topicsPlaybackReadingCases({ browser, url, check }) {
     await p.row.waitFor({ timeout: 15000 })
     check(await p.slider.isDisabled(), 'reading: the slider is off while the file is read')
     check(/Reading the file, \d+ %\. Jumping is available when that is done\./.test(await p.row.innerText()), 'reading: the row says why')
-    // the row can be there one update (50 ms) before the sentence
+    // the row can be there one update (33 ms) before the sentence
     check(await p.until(async () => /no-index\.mcap: reading the file; \d+ topics so far\./.test(await page.locator('#topics').innerText())), 'reading: the status line says so too')
     await page.getByRole('button', { name: `Show ${PLAY.fast}`, exact: true }).click()
     await p.btn('Play').click()

@@ -1,7 +1,7 @@
 // The workbench's page-side state for topics: what the source lists, what is shown, the newest message of each shown topic, the
 // plotted fields' rings, and the notes. It owns one source (a bridge or a recording) and one decoding worker and joins them, with a bound at the
 // seam: messages wait in PendingRecords (bounded) until the worker has taken the last ones, so nothing queues up while it is busy.
-// `subscribe` and `getSnapshot` are made for React's useSyncExternalStore; listeners are told at most 20 times a second.
+// `subscribe` and `getSnapshot` are made for React's useSyncExternalStore; listeners are told at most 30 times a second.
 import { partText, whyNotLoaded, workerFailure } from '../utils/loadPart.ts'
 import type { TopicReply, TopicRequest } from '../workers/topicWorker'
 import { BridgeV2Source, type BridgeV2Options } from './bridgeV2.ts'
@@ -79,7 +79,7 @@ export interface TopicSnapshot {
   g1: { tick: number } | null
 }
 
-export const NOTIFY_EVERY_MS = 50
+export const NOTIFY_EVERY_MS = 33
 const MAX_NOTES = 8
 
 /** A source as the store uses it. */

@@ -180,7 +180,7 @@ async function close(): Promise<void> {
 
 const live = new LiveDecoder()
 /** Results go to the page at most this often, whatever the message rate. */
-const RESULT_EVERY_MS = 50
+const RESULT_EVERY_MS = 8
 let resultTimer: ReturnType<typeof setTimeout> | null = null
 /** The page's count of resets, as it was in the newest message from it. */
 let epoch = 0

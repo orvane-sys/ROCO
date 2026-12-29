@@ -94,7 +94,7 @@ With a bridge there are also a bandwidth and an age column, and **Show a topic b
 
 ## Messages
 
-The inspector shows the newest message as a tree, updated at most 10 times a second. In a recording that is the newest message
+The inspector shows the newest message as a tree, updated at most 30 times a second. In a recording that is the newest message
 before the current position.
 
 - Lists with more than 32 items are folded to a count, a range and the first 8.

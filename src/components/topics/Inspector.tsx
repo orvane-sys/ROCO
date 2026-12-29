@@ -6,7 +6,7 @@ import type { LatestMessage } from '../../topics/topicStore'
 import { useThrottled } from './useThrottled'
 
 /** The tree is drawn at most this often, whatever the rate of the topic. */
-export const INSPECT_EVERY_MS = 100
+export const INSPECT_EVERY_MS = 33
 /** Rows drawn at most; a message with more says so. */
 const MAX_ROWS = 400
 
@@ -88,7 +88,7 @@ const small = 'inline-flex items-center gap-1 rounded-md border border-line-bold
 
 /**
  * The newest message of one topic as a tree. Lists over 32 items arrive folded (count, range, first 8). A number can be plotted, any
- * value can be copied, and the command that shows the topic in a ROS 2 terminal can be copied. It updates 10 times a second at most.
+ * value can be copied, and the command that shows the topic in a ROS 2 terminal can be copied. It updates 30 times a second at most.
  */
 export function Inspector({ topic, message, plotted, onPlot, recording }: InspectorProps) {
   const [open, setOpen] = useState<ReadonlySet<string>>(new Set())
