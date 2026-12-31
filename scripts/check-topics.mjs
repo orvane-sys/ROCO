@@ -3,6 +3,7 @@
 // nests too deep, an encoding ROCO does not read). Bundles the sources with rolldown in memory, like check-timeline.mjs.
 //
 //   node scripts/check-topics.mjs
+import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { rolldown } from 'rolldown'
 
@@ -52,6 +53,33 @@ check(same(roundTrip(JOINT, jointMsg), jointMsg), 'a JointState with 29 joints d
 check(same(roundTrip(IMU, imuMsg), imuMsg), 'an Imu decodes back equal')
 check(same(roundTrip(ODOM, odomMsg), odomMsg), 'an Odometry (nested, with two 36-number covariances) decodes back equal')
 check(same(roundTrip(CUSTOM, customMsg), customMsg), 'a custom nested message with a 64-bit integer decodes back equal, the integer exactly')
+
+// --- messages of real ROS 2 programs, as the bridge sent them (scripts/check_ros2.py --save) ---------------------------------
+// `values` is what ROS itself reads in the same bytes; the rest is what tools/ros2-test-pub/pub.py puts in
+const reads = (m, bytes) => {
+  try {
+    return T.makeDecoder(chan(1, m.topic, m.type, m.schema))(bytes)
+  } catch {
+    return null
+  }
+}
+for (const distro of ['humble', 'jazzy', 'lyrical']) {
+  const { messages } = JSON.parse(readFileSync(new URL(`scripts/fixtures/ros2/${distro}.json`, root), 'utf8'))
+  const got = {}
+  for (const m of messages) {
+    const bytes = Uint8Array.from(Buffer.from(m.cdr, 'base64'))
+    got[m.topic] = reads(m, bytes)
+    check(got[m.topic] !== null && same(got[m.topic], m.values), `${distro}: ${m.topic} (${m.type}) decodes to the values ROS itself reads`)
+    // one byte too many after the 4 of the encapsulation
+    const shifted = Uint8Array.from([...bytes.subarray(0, 4), 0, ...bytes.subarray(4)])
+    check(!same(reads(m, shifted), m.values), `${distro}: ${m.topic} shifted by one byte does not decode to them`)
+  }
+  const { '/joint_states': joints, '/tf': tf, '/robot_description': robot, '/imu': imu } = got
+  check(messages.length === 4 && joints?.name.join() === 'shoulder,wrist' && Number.isInteger(joints.position[0]) && Math.abs(joints.position[1] - joints.position[0] - 0.01) < 1e-9 &&
+    joints.header.stamp.sec > 1.7e9 && ['base_link', 'lidar', 'odom'].includes(tf?.transforms[0].child_frame_id) && tf.transforms[0].transform.rotation.w === 1 &&
+    robot?.data.startsWith('<robot name="roco_test">') && imu?.header.frame_id === 'imu' && imu.orientation.w === 1 && Number.isInteger(imu.angular_velocity.x),
+    `${distro}: the four messages have the values the test robot sent`)
+}
 
 // --- folding and the plottable numbers -----------------------------------------------------------------------------------
 const odom = roundTrip(ODOM, odomMsg)

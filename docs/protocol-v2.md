@@ -83,7 +83,11 @@ Silence alone never removes a topic, because a topic sent once, such as a robot 
 Subscriptions to it are kept and resume when it comes back.
 - **Native path:** the bridge follows the DDS discovery data. A reader's matched status would not do, because a topic nobody reads
   has no reader.
-- **rclpy path:** Humble's rclpy has no matched event, so the bridge polls the ROS graph (`Node.count_publishers`) once a second.
+- **rclpy path:** the bridge asks the ROS graph once a second for the topics and the publishers of each
+  (`Node.get_publishers_info_by_topic`), so a new topic can take a second longer to appear.
+  When ROS cannot describe the publishers of a new topic, because one of them has a name that is not text, `publishers` is a guess (2) and
+  the topic is read as best effort, latched and not. When a program has such a name, too, ROS gives no list at all: the topics listed so far go on, and
+  new ones appear only after that program has stopped. The bridge says so in the terminal.
 
 **`subscribe`** (page → bridge):
 
@@ -262,7 +266,9 @@ yet, and the cap stays provisional until they are.
 **Measured cost at the caps.**
 - S1, native cyclonedds 0.10.2 bridge, 2000 messages/s: 15% of one core with no clients, 28% with two. Latency from
   stamp to client was p50 0.2 ms and p99 about 0.4 ms.
-- The rclpy `raw=True` path cost 107–114% of a core for the same load; that is rclpy itself, about 0.5 ms per message.
+- The rclpy path costs 18–20% of a core for the same load with one client, on Humble with Cyclone DDS and with Fast DDS (measured
+  2026-12-31). S1 had measured 107–114%; most of that was rclpy's executor, so the bridge waits for and takes the messages itself. Looking at a graph
+  of 3000 topics once a second adds about 13%.
 - Page worker decode: about 17–18 µs per JointState and 4 µs per Imu. 4000 JointState messages/s is therefore about 7%
   of the worker.
 - The scratch page's memory grew about 70 MB in 30 s, so the real page must bound its buffers.
@@ -301,13 +307,17 @@ The close codes stay as they are today; for example, 1009 is still sent for an i
 The bridge cannot write even if asked:
 - **v1 and the native DDS path:** they keep `install_no_publisher_guard` ([roco_dds_bridge.py](../scripts/roco_dds_bridge.py)),
   which makes every way of creating a DDS writer raise.
-- **The rclpy path (proposed):**
+- **The rclpy path** (`rclpy_read_only_guard` and `read_only_node` in [roco_ros2.py](../scripts/roco_ros2.py)):
   - Its node is created with `enable_rosout=False` and `start_parameter_services=False`. Both are keyword arguments of
-    rclpy's `Node` on Humble (`rclpy/node.py` lines 124–125). So the node has no `/rosout` writer and serves no
-    parameter services.
-  - Humble's `Node` still creates a `/parameter_events` publisher, whatever the options say. ROCO's node class hands out a stub in its
-    place, which sends nothing. After that, a guard makes `create_publisher`, `create_client`, `create_service` and action clients raise.
-  - Its self-test checks that each one raises, and counts 0 publishers and 0 services of the node in the ROS graph.
+    rclpy's `Node`. So the node has no `/rosout` writer and serves no parameter services. The type description service of
+    Jazzy and later is switched off by its parameter.
+  - `Node` still creates a `/parameter_events` publisher, whatever the options say. ROCO's node class hands out a stub in its
+    place, which sends nothing.
+  - Before any node exists, a guard makes the parts of rclpy that every publisher, service, client and action is built on raise.
+  - `scripts/check_ros2.py` tries nine ways of creating one, and counts 0 publishers and 0 services of the node in the ROS graph, on Humble,
+    Jazzy and Lyrical. Without the guard and the stub the same check counts them.
+  - The RMW itself writes one thing that ROCO cannot switch off: `ros_discovery_info`, which tells other ROS programs that the node exists and what it
+    reads. Every ROS node has it.
 
 DDS discovery's built-in endpoints still exist, as they do in v1. They carry discovery data only, never samples.
 
@@ -315,7 +325,7 @@ DDS discovery's built-in endpoints still exist, as they do in v1. They carry dis
 
 | Proposal | What it does | Stage |
 |---|---|---|
-| `roco ros2 [--domain N] [--topics GLOB ...] [--path native\|rclpy] [--model-dir DIR ...] [--port P] [--web-port P] [--open]` | Read-only ROS 2 monitor over protocol v2. **Default `native`** (decided 2026-11-14): cyclonedds 0.10.x reads ROS 2 topics as `rt/<name>`, which cost 15–28% in S1. It falls back to `rclpy` (107–114%) where the RMW does not speak DDS on the network: rmw_zenoh, shared-memory-only Fast DDS, or a discovery server. | 1.4 |
+| `roco ros2 [--domain N] [--topics GLOB ...] [--path native\|rclpy] [--model-dir DIR ...] [--port P] [--web-port P] [--open]` | Read-only ROS 2 monitor over protocol v2. **Default `native`** (decided 2026-11-14): cyclonedds 0.10.x reads ROS 2 topics as `rt/<name>`, which cost 15–28% in S1. It uses `rclpy` (18–20%) where cyclonedds 0.10.x is not installed (Jazzy and Lyrical have none for their Python), and where DDS alone does not show the topics: rmw_zenoh, a Fast DDS profile file, a discovery server, or ROS security. | 1.4 |
 | `roco doctor [--json]` | Prints checks and changes nothing. See the list below. | 1.4 |
 | `--model-dir DIR` on `sim`, `robot`, `replay` and `ros2` | A root for `fetchAsset` (section 5). | 1.4 |
 | `roco record --format mcap\|csv` | New recordings in MCAP (D14), with CSV still available. v1 CSV recordings still play. | 1.5 |

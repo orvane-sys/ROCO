@@ -39,12 +39,13 @@ scripts/roco --self-test
 python3 tools/sim-drive/mujoco_roco_bridge.py --self-test
 python3 scripts/roco_record.py --self-test
 python3 scripts/roco_ros2.py --self-test
-python3 scripts/check_ros2.py                  # needs ROS 2 and cyclonedds-python; about a minute, not in CI
+python3 scripts/check_ros2.py                  # needs ROS 2, and cyclonedds-python for the native path; about a minute
+bash scripts/check_ros2_container.sh jazzy     # the same in a container (or humble, lyrical); needs docker, about two minutes
 python3 scripts/regress.py                     # real bridge processes, about 2 minutes; --live adds DDS cases (domain 42)
 python3 scripts/check_wheel.py                 # needs `pip install build`: builds the wheel, tries it in a clean environment
 ```
 
-CI runs the same commands, without `check_ros2.py`, on every push and pull request, and checks that a full clone stays under 40 MB.
+CI runs the same commands, with `check_ros2.py` in the three containers, on every push and pull request, and checks that a full clone stays under 40 MB.
 
 `npm run lint` is oxlint plus the colour, contrast, alert, profile, procedure, timeline, preference, demo, mesh and licence
 checks. `check:layout` and `check:a11y` drive Chrome on the built page: no layout jumps at any width, axe in three themes,
@@ -53,7 +54,10 @@ robots that are not in the repository; [docs/import-formats.md](docs/import-form
 to fetch them.
 
 `check_ros2.py` runs the ROS 2 bridge against real ROS 2 programs with Cyclone DDS and Fast DDS, on the loopback interface and DDS
-domains 60 to 68. It starts and stops everything itself.
+domains 60 to 78. It starts and stops everything itself. Without cyclonedds-python it checks the rclpy path only, and says so.
+`check_ros2_container.sh` gives the container ROCO's files and no folder of your computer, and cuts its network before the checks start. In Lyrical
+it also runs them with Zenoh. `scripts/fixtures/ros2` holds four messages of each distribution, which `check-topics.mjs` decodes as the
+page does; `SAVE=DIR bash scripts/check_ros2_container.sh jazzy` writes such a file anew.
 
 ### Regression tests
 

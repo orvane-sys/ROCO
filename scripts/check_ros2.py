@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 """
-Checks `roco ros2` against real ROS 2 programs. It needs a ROS 2 install in /opt/ros and cyclonedds-python, and is not in the wheel.
+Checks `roco ros2` against real ROS 2 programs. It needs a ROS 2 install in /opt/ros, and is not in the wheel. Without cyclonedds-python 0.10.x
+(Jazzy and Lyrical have none) only the rclpy path is checked, and it says so. scripts/check_ros2_container.sh runs it in a container.
 
-    python3 scripts/check_ros2.py [native] [defs] [guard] [qos] [bursts] [pages]        all of them by default, about a minute
+    python3 scripts/check_ros2.py [native] [rclpy] [defs] [choose] [guard] [qos] [bursts] [pages]      all of them by default, about two minutes
 
-Everything stays on the loopback interface, on DDS domains 60 to 68 (--domain moves them; below 50 is refused). The parts run side by side, each
-in a process group of its own that is ended after PART_S seconds, so a fault prints FAIL and never hangs.
+Everything stays on the loopback interface, on DDS domains 60 to 78 (--domain moves them; below 50 is refused). The parts run side by side, --jobs
+at a time, each in a process group of its own that is ended after PART_S seconds, so a fault prints FAIL and never hangs.
 
     native   both RMWs: the topic list against `ros2 topic list`, bytes against a raw ROS subscriber, readers only for shown topics, slow pages,
              a publisher that stops, dies and comes back
-    defs     every installed message has a definition, a missing package is named, and a ROS with another Cyclone DDS is refused
-    guard    no writer can be created, and the check notices one when the guard is taken away
-    qos      publishers that offer different things, a publisher that sends type information, a topic that changes its type
-    bursts   30 frames sent at once, 300 static publishers and one that is not latched beside them, a reading thread that fails
+    rclpy    the same on the rclpy path, also with rmw_zenoh where that is installed, and the definitions against those in scripts/fixtures/ros2 (--save DIR writes such a file)
+    defs     the bridge's self-test with this Python, every installed message has a definition, and a missing package is named
+    choose   the Cyclone DDS that is found against dpkg, a ROS with another one is refused, and each other reason not to start is said in a sentence
+    guard    no writer can be created, and the check notices one when the guard is taken away (both paths)
+    qos      publishers that offer different things, a publisher that sends type information, a topic that changes its type, broken names (both paths)
+    bursts   30 frames sent at once, 300 static publishers and one that is not latched beside them, a reading thread that fails (both paths)
     pages    64 topics of one type, pages that just close, --token and --topics
+    installed   `roco ros2` as pipx installed it: --roco PROGRAM names it, else this part is not run
 """
 import argparse
+import base64
 import contextlib
 import glob
 import hashlib
@@ -33,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 from collections import defaultdict
 from typing import Callable, Dict, List
 
@@ -44,9 +50,12 @@ from roco_v2 import first_name  # noqa: E402
 
 BRIDGE = os.path.join(HERE, "roco_ros2.py")
 PUB = os.path.join(os.path.dirname(HERE), "tools", "ros2-test-pub", "pub.py")
-PARTS = {"native": ("native cyclone", "native fast"), "defs": ("defs",), "guard": ("guard",), "qos": ("qos cyclone", "qos fast"),
-         "bursts": ("bursts cyclone", "bursts fast"), "pages": ("pages",)}
-RMW = {"cyclone": "rmw_cyclonedds_cpp", "fast": "rmw_fastrtps_cpp"}
+FIXTURES = os.path.join(HERE, "fixtures", "ros2")
+PARTS = {"native": ("native cyclone", "native fast"), "rclpy": ("rclpy cyclone", "rclpy fast", "rclpy zenoh"), "defs": ("defs",), "choose": ("choose",),
+         "guard": ("guard", "guard rclpy"), "qos": ("qos cyclone", "qos fast", "qos rclpy cyclone", "qos rclpy fast"),
+         "bursts": ("bursts cyclone", "bursts fast", "bursts rclpy cyclone", "bursts rclpy fast"), "pages": ("pages",), "installed": ("installed",)}
+HAVE_CYCLONE = roco_ros2.is_010(roco_ros2.cyclonedds_python())     # for the native path, and for test programs that ROS itself cannot be
+RMW = {"cyclone": "rmw_cyclonedds_cpp", "fast": "rmw_fastrtps_cpp", "zenoh": "rmw_zenoh_cpp"}
 PART_S = 170.0
 GONE_S = 30.0               # a killed publisher is seen to be gone after its DDS lease: about 10 s with Cyclone, 20 s with Fast DDS
 TF, JOINTS = "tf2_msgs/msg/TFMessage", "sensor_msgs/msg/JointState"
@@ -64,15 +73,16 @@ def ros_env(domain: int, rmw: str, folder: str) -> dict:
     clean["PATH"] = "/usr/local/bin:/usr/bin:/bin"
     out = subprocess.run(["bash", "-c", 'source "$0" && env -0', distros[0]], env=clean, capture_output=True, check=True, timeout=60).stdout
     env = dict(item.split("=", 1) for item in out.decode().split("\0") if "=" in item)
-    env.update(ROS_DOMAIN_ID=str(domain), ROS_LOCALHOST_ONLY="1", RMW_IMPLEMENTATION=rmw, ROS_LOG_DIR=folder, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
+    # Lyrical no longer reads ROS_LOCALHOST_ONLY, and Humble does not know the other one yet
+    env.update(ROS_DOMAIN_ID=str(domain), ROS_LOCALHOST_ONLY="1", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST", RMW_IMPLEMENTATION=rmw, ROS_LOG_DIR=folder, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
     return env
 
 
 class Part:
     """What one part shares: its domain, temporary folder, environment, programs and results."""
 
-    def __init__(self, domain: int, rmw: str, folder: str):
-        self.domain, self.folder = domain, folder
+    def __init__(self, domain: int, rmw: str, folder: str, path: str = "native", save: str = None, roco: str = None):
+        self.domain, self.folder, self.path, self.save, self.roco = domain, folder, path, save, roco
         self.env = ros_env(domain, rmw, folder)
         self.failed = 0
         self.programs: List[subprocess.Popen] = []
@@ -92,8 +102,17 @@ class Part:
     def publisher(self, name: str, *args: str) -> subprocess.Popen:
         return self.start(name, sys.executable, PUB, "--name", name, "--seconds", str(PART_S), *args)
 
+    def observer(self):
+        return Observer(self.domain) if self.path == "native" else Graph(self.domain)
+
+    def tool(self, *args: str) -> List[str]:
+        """This file as a test program on this part's domain."""
+        return [sys.executable, os.path.abspath(__file__), "--domain", str(self.domain), *args]
+
     def bridge(self, *args: str, env=None, program=(BRIDGE,), name="bridge"):
         port = free_port()
+        if self.path == "rclpy":
+            args = ("--path", "rclpy", *args)
         p = self.start(name, sys.executable, *program, "--port", str(port), *args, env=env)
         if not until(lambda: "dashboard:" in self.text(name) or p.poll() is not None, 20) or p.poll() is not None:
             raise RuntimeError("the bridge did not start:\n" + self.text(name))
@@ -157,6 +176,9 @@ class Observer:
     def readers(self, topic: str = None) -> list:
         return [s for s in self._now(1) if topic is None or s.topic_name == "rt" + topic]
 
+    def services(self, who) -> list:
+        return []                                               # a service has writers, and those are counted
+
     def participants(self) -> int:
         return len(self._now(2))
 
@@ -164,6 +186,41 @@ class Observer:
         """All that ever joined."""
         self._now(2)
         return len(self._ever[2])
+
+
+class Graph:
+    """The same through ROS's own graph, with whatever RMW there is. A program is known by the name of its node."""
+
+    def __init__(self, domain: int):
+        import rclpy
+        import rclpy.node
+        self._ros = rclpy.context.Context()
+        rclpy.init(context=self._ros, domain_id=domain, signal_handler_options=rclpy.signals.SignalHandlerOptions.NO)
+        self._node = rclpy.node.Node("observer", context=self._ros, enable_rosout=False, start_parameter_services=False)
+        self._ever: set = set()
+
+    def _ends(self, ask, topics) -> list:
+        return [types.SimpleNamespace(topic_name="rt" + t, participant_key=(i.node_namespace, i.node_name)) for t in topics for i in ask(t) if i.node_name != "observer"]
+
+    def _topics(self) -> list:
+        return [t for t, _ in self._node.get_topic_names_and_types() if roco_ros2.is_ros_name(t)]
+
+    def writers(self) -> list:
+        return self._ends(self._node.get_publishers_info_by_topic, self._topics())
+
+    def readers(self, topic: str = None) -> list:
+        # ROS hears of a reader a moment before it hears whose it is
+        return [r for r in self._ends(self._node.get_subscriptions_info_by_topic, [topic] if topic else self._topics()) if r.participant_key[0].startswith("/")]
+
+    def services(self, who) -> list:
+        """Its services, and those it calls."""
+        namespace, name = who
+        return [s for ask in (self._node.get_service_names_and_types_by_node, self._node.get_client_names_and_types_by_node) for s, _ in ask(name, namespace)]
+
+    def joined(self) -> int:
+        """All nodes but this one that were ever seen here."""
+        self._ever.update(n for n in self._node.get_node_names_and_namespaces() if n[0] != "observer")
+        return len(self._ever)
 
 
 class SlowSocket:
@@ -294,7 +351,7 @@ def joint_number(p: bytes) -> float:
 
 
 # ==============================================================================
-# native
+# native, rclpy
 # ==============================================================================
 def ros2_topics(part: Part) -> Dict[str, tuple]:
     """topic: (type, publishers), as ROS itself lists them. No daemon, because that would go on running."""
@@ -303,21 +360,32 @@ def ros2_topics(part: Part) -> Dict[str, tuple]:
     return {m[0]: (m[1], int(m[2])) for m in re.findall(r"^ \* (\S+) \[(\S+)\] (\d+) publishers?$", published, re.M)}
 
 
-def native(part: Part):
-    see = Observer(part.domain)
+def whole(part: Part):
+    """native and rclpy: everything a page gets from a robot with eight topics."""
+    if part.env["RMW_IMPLEMENTATION"] == RMW["zenoh"]:      # its programs find each other through a router
+        part.start("router", *glob.glob("/opt/ros/*/lib/rmw_zenoh_cpp/rmw_zenohd")[:1])
+        until(lambda: "Started Zenoh router" in part.text("router"), 20)
+    see = part.observer()
     # 1000 kept: what a busy computer lets a publisher forget is not what is checked here
     robot = ("--depth", "1000", "--frames", "odom:base_link,base_link:lidar", "--static-publishers", "12", "--image", "320x240", "--image-rate", "5",
              "--topics", "joint_states,tf,tf_static,robot_description,imu,image_raw,points")
     static = {f"static_{i}".encode() for i in range(12)}
     a = part.publisher("robot", *robot)
     part.publisher("other", "--topics", "tf", "--frames", "map:odom", "--depth", "1000")
-    talker = part.start("talker", *glob.glob("/opt/ros/*/lib/demo_nodes_cpp/talker")[:1])
-    bridge, port = part.bridge()
+    if part.path == "native":
+        chatter, talker = "/chatter", part.start("talker", *glob.glob("/opt/ros/*/lib/demo_nodes_cpp/talker")[:1])
+    else:                           # the containers have no demo nodes
+        chatter, talker = "/talk/robot_description", part.publisher("talker", "--namespace", "talk", "--topics", "robot_description")
+    # --domain decides, whatever the variable says. This is no domain, so a bridge that asks the variable does not start
+    logs = os.path.join(part.folder, "ros-logs")
+    os.mkdir(logs)
+    bridge, port = part.bridge("--domain", str(part.domain), env=dict(part.env, ROS_DOMAIN_ID="none", ROS_LOG_DIR=logs))
     page = Page(port)
-    part.check(page.hello["protocols"] == [2] and page.hello["source"] == "ros2" and page.hello["path"] == "native" and page.hello["domain"] == part.domain
-               and page.hello["readOnly"] is True, "the hello says ROS 2, native path, read-only")
+    part.check(page.hello["protocols"] == [2] and page.hello["source"] == "ros2" and page.hello["path"] == part.path and page.hello["domain"] == part.domain
+               and page.hello["readOnly"] is True and page.hello["rmw"] == part.env["RMW_IMPLEMENTATION"] and page.hello["distro"] == part.env["ROS_DISTRO"],
+               f"the hello says ROS 2 {page.hello['distro']}, {page.hello['rmw']}, {page.hello['path']} path, read-only")
     mine = ("/joint_states", "/tf", "/tf_static", "/robot_description", "/imu", "/image_raw", "/points")
-    everything = (*mine, "/chatter")
+    everything = (*mine, chatter)
     until(lambda: all(t in page.channels for t in everything) and page.channels["/tf"]["publishers"] == 2 and page.channels["/tf_static"]["publishers"] == 12, 30)
 
     wrong: object = "ros2 topic list gave nothing"
@@ -337,8 +405,14 @@ def native(part: Part):
     part.check(until(lambda: see.readers("/joint_states") and page.got[1], 10), "a topic that a page shows has a reader, and its data comes")
     roco = see.readers("/joint_states")[0].participant_key
     part.check([r.topic_name for r in see.readers() if r.participant_key == roco] == ["rt/joint_states"], "ROCO reads that topic and no other")
-    part.check(until(lambda: len(see.writers()) >= 20, 10) and not [w.topic_name for w in see.writers() if w.participant_key == roco],
+    part.check(until(lambda: len(see.writers()) >= 20, 10) and not [w.topic_name for w in see.writers() if w.participant_key == roco] and not see.services(roco),
                f"ROCO has 0 publishers and 0 services ({len(see.writers())} writers of others)")
+    if part.path == "rclpy" and HAVE_CYCLONE:       # below ROS
+        dds = Observer(part.domain)
+        until(lambda: len(dds.readers("/joint_states")) == 1, 10)
+        node = {r.participant_key for r in dds.readers("/joint_states")}
+        part.check(len(node) == 1 and until(lambda: {w.topic_name for w in dds.writers() if w.participant_key in node} == {"ros_discovery_info"}, 5),
+                   "and on the network nothing but the RMW's own ros_discovery_info, which says that the node is there")
     page.hide(1)
     part.check(until(lambda: not see.readers("/joint_states"), 10), "the reader is closed when no page shows the topic any more")
 
@@ -386,6 +460,9 @@ def native(part: Part):
     times = [[ns for ns, _ in list(page.got[sid])] for sid in (2, 8)]
     part.check(all(t == sorted(t) and start - 2 * 10**9 < t[0] and t[-1] <= time.time_ns() for t in times), "receive times are this computer's, and never go back")
 
+    if part.path == "rclpy":
+        fixtures(part, page, {"/joint_states": 2, "/tf": 3, "/robot_description": 5, "/imu": 8})
+
     # a page that reads slowly, beside images that need more than its link: 2 Mbit/s, with three sizes of the socket buffer
     slow = [Page(port, rcvbuf=size, rate=250_000) for size in (128 * 1024, 512 * 1024, 1024 * 1024)]
     for p in slow:
@@ -398,10 +475,10 @@ def native(part: Part):
         p.close()
 
     # publishers that go
-    chatter = page.channels["/chatter"]["id"]
+    talked = page.channels[chatter]["id"]
     t0 = time.monotonic()
     part.stop(talker)
-    part.check(until(lambda: chatter in page.gone, GONE_S), f"a publisher that stops: its topic goes after {time.monotonic() - t0:.1f} s")
+    part.check(until(lambda: talked in page.gone, GONE_S), f"a publisher that stops: its topic goes after {time.monotonic() - t0:.1f} s")
     ids = {t: page.channels[t]["id"] for t in mine}
     page.gone.clear()
     a.kill()
@@ -417,13 +494,68 @@ def native(part: Part):
     part.check(part.stop(bridge) == 0 and "Traceback" not in part.text("bridge"), f"Ctrl-C ends the bridge cleanly, beside a page that shows seven topics ({time.monotonic() - t0:.1f} s)")
     page.close()
     part.check(until(lambda: not [r for r in see.readers() if r.participant_key == roco], 3), "and it leaves the network at once, not after its lease")
+    part.check(not os.listdir(logs), f"it leaves no log file of ROS behind {os.listdir(logs) or ''}")
+
+
+def installed(part: Part):
+    """The wheel, in an environment of its own: its launcher starts its bridge with ROS's rclpy."""
+    part.publisher("robot", "--topics", "joint_states,tf,tf_static,robot_description,imu,image_raw")
+    port, web = free_port(), free_port()
+    p = part.start("roco", part.roco, "ros2", "--port", str(port), "--web-port", str(web))
+    until(lambda: "[roco] open" in part.text("roco") or p.poll() is not None, 30)
+    if not part.check(p.poll() is None, "`roco ros2` starts"):
+        return
+    page = Page(port)
+    topics = ("/joint_states", "/tf", "/tf_static", "/robot_description", "/imu", "/image_raw")
+    part.check(until(lambda: set(topics) <= set(page.channels), 20) and all(page.channels[t]["schema"] for t in topics), f"it lists the topics with their definitions ({page.hello['path']} path)")
+    for sid, topic in enumerate(topics, 1):
+        page.show(sid, topic)
+    part.check(until(lambda: all(page.got[sid] for sid in range(1, len(topics) + 1)), 15) and not page.errors, "and the data of each comes")
+    c = http.client.HTTPConnection("127.0.0.1", web, timeout=10)
+    c.request("GET", "/", headers={"Host": "localhost"})
+    part.check(c.getresponse().status == 200, "it serves the page, too")
+    c.close()
+    page.close()
+    part.check(part.stop(p) == 0 and "Traceback" not in part.text("roco"), "Ctrl-C ends it cleanly")
+
+
+def fixtures(part: Part, page: Page, topics: Dict[str, int]):
+    """Four known messages as the page got them, with their definitions, and with their values as ROS itself reads them. The files in FIXTURES
+    were written this way; check-topics.mjs decodes them as the page does and compares the values."""
+    import importlib
+    from rclpy.serialization import deserialize_message
+    from rosidl_runtime_py.convert import message_to_ordereddict
+
+    distro, out = part.env["ROS_DISTRO"], []
+    for topic, sid in topics.items():
+        c, raw = page.channels[topic], page.got[sid][-1][1]
+        pkg, _, name = c["type"].split("/")
+        out.append({"topic": topic, "type": c["type"], "schema": c["schema"], "cdr": base64.b64encode(raw).decode(),
+                    "values": message_to_ordereddict(deserialize_message(raw, getattr(importlib.import_module(pkg + ".msg"), name)))})
+    if part.save:
+        with open(os.path.join(part.save, distro + ".json"), "w") as f:
+            json.dump({"distro": distro, "messages": out}, f, indent=1)
+            f.write("\n")
+    kept = os.path.join(FIXTURES, distro + ".json")
+    if not part.check(os.path.isfile(kept), f"there is a file of {distro}'s messages for check-topics.mjs"):
+        return
+    with open(kept) as f:
+        was = {m["topic"]: m for m in json.load(f)["messages"]}
+
+    def bare(schema: str) -> List[str]:             # a new patch version may change a comment
+        return [line for line in (" ".join(line.split("#")[0].split()) for line in schema.splitlines()) if line]
+    part.check(all(m["topic"] in was and m["type"] == was[m["topic"]]["type"] and bare(m["schema"]) == bare(was[m["topic"]]["schema"]) for m in out),
+               "and its definitions are still the ones installed here")
 
 
 # ==============================================================================
 # defs
 # ==============================================================================
 def defs(part: Part):
-    see = Observer(part.domain)
+    r = subprocess.run([sys.executable, BRIDGE, "--self-test"], env=part.env, capture_output=True, text=True, timeout=60)
+    part.check(r.returncode == 0, f"the bridge's own self-test passes with Python {sys.version.split()[0]}")
+    if r.returncode:
+        print(r.stdout[-3000:], r.stderr[-2000:])
     definitions = roco_ros2.Definitions(part.env)
     types = sorted({f"{path.split('/')[-3]}/msg/{path.split('/')[-1][:-4]}" for prefix in definitions.prefixes for path in glob.glob(f"{prefix}/share/*/msg/*.msg")})
     failed = [(t, definitions.get(t)[1]) for t in types if not definitions.get(t)[0]]
@@ -445,10 +577,17 @@ def defs(part: Part):
     page.close()
     part.stop(bridge)
 
-    version, folder = roco_ros2.ros_cyclone_version(part.env)
-    part.check(roco_ros2.is_010(version), f"the installed Cyclone DDS is accepted ({version})")
-    part.finish()
-    until(lambda: see.participants() == 1, 15)              # only the observer itself is left
+
+# ==============================================================================
+# choose
+# ==============================================================================
+def choose(part: Part):
+    see = Observer(part.domain) if HAVE_CYCLONE else part.observer()
+    distro, cyclone = part.env["ROS_DISTRO"], dict(part.env, RMW_IMPLEMENTATION=RMW["cyclone"])
+    version = roco_ros2.ros_cyclone_version(part.env)[0]
+    r = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", f"ros-{distro}-cyclonedds"], capture_output=True, text=True)
+    part.check(version is not None and r.returncode == 0 and re.split("[-+]", r.stdout)[0] == version,
+               f"the Cyclone DDS that ROCO finds is the installed one ({version}; dpkg: {r.stdout or r.stderr.strip()})")
 
     def lib(name: str) -> str:
         path = os.path.join(part.folder, name)
@@ -457,15 +596,46 @@ def defs(part: Part):
             pass
         return path
 
-    def refused(what: str, env: dict, args: tuple, expect: str):
-        r = subprocess.run([sys.executable, BRIDGE, "--port", str(free_port()), *args], env=env, capture_output=True, text=True, timeout=30)
-        part.check(r.returncode == 2 and expect in r.stderr and "dashboard" not in r.stdout and not until(lambda: see.joined() > before, 0.5),   # nothing comes
-                   f"a Cyclone DDS {what}: stops before it joins the network")
+    def refused(what: str, env: dict, args: tuple, expect: str, program=(BRIDGE,)):
+        try:
+            r = subprocess.run([sys.executable, *program, "--port", str(free_port()), *args], env=env, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            part.check(False, f"{what}: it started, and should not have")
+            return
+        part.check(r.returncode == 2 and expect in r.stderr and "dashboard" not in r.stdout and "Traceback" not in r.stderr
+                   and not until(lambda: see.joined() > before, 0.5),                                                               # nothing comes
+                   f"{what}: stops before it joins the network" + ("" if expect in r.stderr else f" ({r.returncode}: {(r.stderr or r.stdout)[-300:]})"))
     plain, new, before = lib("libddsc.so"), lib("libddsc.so.11.0.1"), see.joined()
     for what, path, args, expect in (("without a number", plain, (), "does not say its version"), ("of version 11", new, (), "11.0.1"), ("that is not there", "", (), "no Cyclone DDS library"),
-                                     ("without a number, --path native", plain, ("--path", "native"), "does not say its version"),
-                                     ("without a number, --path rclpy", plain, ("--path", "rclpy"), "does not have yet")):
-        refused(what, dict(part.env, LD_LIBRARY_PATH=path), args, expect)
+                                     ("without a number, --path native", plain, ("--path", "native"), "does not say its version"), ("of version 11, --path native", new, ("--path", "native"), "11.0.1")):
+        refused("a Cyclone DDS " + what, dict(cyclone, LD_LIBRARY_PATH=path), args, expect)
+    first_new = dict(cyclone, LD_LIBRARY_PATH=os.pathsep.join([new, part.env["LD_LIBRARY_PATH"]]))
+    # ROS may load Cyclone though nobody asked for it, when it is the only RMW there is
+    unasked = "import sys; sys.path.insert(0, sys.argv.pop(1)); import roco_ros2 as r; r.choose_path = lambda *a: ('rclpy', 'planned'); sys.exit(r.main())"
+    refused("a Cyclone DDS of version 11 that ROS loads unasked", first_new, (), "not 0.10", ("-c", unasked, HERE))
+    refused("an RMW that is not installed", dict(part.env, RMW_IMPLEMENTATION="rmw_nowhere_cpp"), ("--path", "rclpy"), "rmw_nowhere_cpp")
+    bare = {k: v for k, v in part.env.items() if k in ("HOME", "PATH", "ROS_DOMAIN_ID", "ROS_LOCALHOST_ONLY", "ROS_AUTOMATIC_DISCOVERY_RANGE", "PYTHONDONTWRITEBYTECODE")}
+    refused("a terminal without ROS 2", bare, ("--path", "rclpy"), "Source it")
+    old = os.path.join(part.folder, "lib", "python3.1", "site-packages")
+    os.makedirs(os.path.join(old, "rclpy"))
+    with open(os.path.join(old, "rclpy", "__init__.py"), "w") as f:
+        f.write("raise ImportError('planned')\n")
+    refused("a ROS 2 of another Python", dict(part.env, PYTHONPATH=old), ("--path", "rclpy"), "needs Python 3.1,")
+    if distro == "humble":                                  # the newer RMWs take it
+        refused("the loopback interface chosen twice", dict(cyclone, CYCLONEDDS_URI="<CycloneDDS><Domain><General><Interfaces><NetworkInterface name='lo'/></Interfaces></General></Domain></CycloneDDS>"),
+                ("--path", "rclpy"), "unset one of them")
+
+    part.publisher("robot", "--topics", "joint_states")
+    bridge, port = part.bridge("--path", "rclpy", env=first_new)
+    page = Page(port)
+    part.check(until(lambda: "/joint_states" in page.channels, 20) and page.hello["path"] == "rclpy", "a Cyclone DDS of version 11 and --path rclpy: it starts, and lists the topics")
+    page.close()
+    part.stop(bridge)
+    part.finish()
+    if not HAVE_CYCLONE:
+        return
+    until(lambda: see.participants() == 1, 15)              # only the observer itself is left
+    before = see.joined()
 
     # a cyclonedds-python that says 0.10.2, and that was built here with another Cyclone DDS
     import cyclonedds
@@ -479,8 +649,8 @@ def defs(part: Part):
     shutil.copy(glob.glob(os.path.join(own, "cyclonedds*.libs", "libddsc*"))[0], os.path.join(home, "lib", "libddsc.so.11.0.1"))
     os.symlink("libddsc.so.11.0.1", os.path.join(home, "lib", "libddsc.so"))
     env = dict(part.env, CYCLONEDDS_HOME=home, PYTHONPATH=os.pathsep.join([own, part.env.get("PYTHONPATH", "")]), RMW_IMPLEMENTATION=RMW["fast"])
-    refused("that cyclonedds-python itself loads", env, (), "cyclonedds-python loads the Cyclone DDS in")
-    part.bridge()
+    refused("another Cyclone DDS that cyclonedds-python itself loads", env, (), "cyclonedds-python loads the Cyclone DDS in")
+    part.bridge(name="native")
     part.check(until(lambda: see.joined() == before + 1, 10), "a bridge that does join is noticed by the same count")
 
 
@@ -553,11 +723,13 @@ def pages(part: Part):
     page.close()
 
 
-def guard_child(domain: int, guard: str) -> None:
+def guard_child(domain: int, guard: str, path: str) -> None:
     """ROCO's own source, which then tries to publish. Afterwards it opens a reader, so the observer knows that the attempt is over."""
+    out = type("Out", (), {"put": lambda self, size, *event: None, "full": False})()
+    if path == "rclpy":
+        return guard_child_rclpy(domain, guard, out)
     if guard == "off":
         roco_ros2.read_only_guard = lambda: None
-    out = type("Out", (), {"put": lambda self, size, *event: None, "full": False})()
     source = roco_ros2.NativeSource(domain, lambda t: True, roco_ros2.Definitions({}), dict(os.environ), out)
     from cyclonedds.pub import DataWriter, Publisher
     from cyclonedds.topic import Topic
@@ -576,22 +748,58 @@ def guard_child(domain: int, guard: str) -> None:
     time.sleep(PART_S)
 
 
+def guard_child_rclpy(domain: int, guard: str, out) -> None:
+    from rclpy.action import ActionClient
+    from rclpy.impl.implementation_singleton import rclpy_implementation
+    from rclpy.node import Node
+    from rclpy.qos import QoSProfile
+    from std_msgs.msg import Empty
+    from std_srvs.srv import Trigger
+    from tf2_msgs.action import LookupTransform
+    if guard == "off":              # an ordinary node, as any other program makes it
+        roco_ros2.rclpy_read_only_guard = lambda: None
+        roco_ros2.read_only_node = lambda rclpy, name, context: Node(name, context=context)
+    source = roco_ros2.RclpySource(domain, lambda t: True, roco_ros2.Definitions(os.environ), os.environ, out)
+    node, keep, raised = source._node, [], 0
+    clock = [node.get_clock().handle] if "Clock" in (rclpy_implementation.LifecycleStateMachine.__init__.__doc__ or "") else []     # Lyrical wants one
+    makes = (lambda: node.create_publisher(Empty, "/forbidden", 1), lambda: node.create_service(Trigger, "/forbidden_service", print), lambda: node.create_client(Trigger, "/forbidden_client"),
+             lambda: Node.create_publisher(node, Empty, "/forbidden", 1), lambda: Node.create_service(node, Trigger, "/forbidden_service", print), lambda: ActionClient(node, LookupTransform, "/forbidden_action"),
+             lambda: rclpy_implementation.Publisher(node.handle, Empty, "/forbidden", QoSProfile(depth=1).get_c_qos_profile()), lambda: Node("roco_second", context=source._ros),
+             lambda: rclpy_implementation.LifecycleStateMachine(node.handle, *clock, True))
+    for make in makes:
+        try:
+            keep.append(make())
+        except RuntimeError as e:
+            raised += "read-only" in str(e)
+    print(f"raised {raised} of {len(makes)}", flush=True)
+    source.table.seen(1, roco_ros2.Publication("/sentinel", "std_msgs/msg/Empty", True, False))
+    source.table.changes()
+    source.want(["/sentinel"])
+    source.start()
+    time.sleep(PART_S)
+
+
 def guard(part: Part):
-    see = Observer(part.domain)
+    see = part.observer()
+    kinds = 3 if part.path == "native" else 9
     for state in ("on", "off"):
-        child = part.start("guard-" + state, sys.executable, os.path.abspath(__file__), "--guard-child", state, "--domain", str(part.domain))
+        child = part.start("guard-" + state, *part.tool("--guard-child", state, "--path", part.path))
         if not part.check(until(lambda: see.readers("/sentinel"), 20), f"guard {state}: the program has joined"):
             print(part.text("guard-" + state))
             continue
         who = see.readers("/sentinel")[0].participant_key
-        count = lambda: len([w for w in see.writers() if w.participant_key == who])  # noqa: E731
+        count = lambda: len([w for w in see.writers() if w.participant_key == who] + see.services(who))  # noqa: E731
         if state == "on":
-            part.check("raised 3 of 3" in part.text("guard-on"), "creating each kind of writer raises")
-            part.check(not until(count, 2.0), "and the network sees 0 publishers")       # nothing more comes
+            part.check(f"raised {kinds} of {kinds}" in part.text("guard-on"), f"creating a writer raises, in each of {kinds} ways")
+            part.check(not until(count, 2.0), "and the network sees 0 publishers and 0 services")       # nothing more comes
         else:
-            part.check(until(count, 10) and "raised 0 of 3" in part.text("guard-off"), "without the guard the same check sees a publisher, so it would fail")
+            part.check(until(count, 10) and f"raised 0 of {kinds}" in part.text("guard-off"), f"without the guard the same check sees {count()} of them, so it would fail")
+            if part.path == "rclpy":
+                part.check("rt/parameter_events" in [w.topic_name for w in see.writers() if w.participant_key == who], "one of them on /parameter_events, as every other node has it")
         part.stop(child, signal.SIGKILL)
         until(lambda: not see.readers("/sentinel"), GONE_S)
+    if part.path == "rclpy":
+        return
     crowd = ("import sys, time; from cyclonedds.domain import Domain, DomainParticipant; "
              "d = Domain(int(sys.argv[1]), sys.argv[2]); p = DomainParticipant(int(sys.argv[1])); time.sleep(120)")
     config = "<CycloneDDS><Domain><General><Interfaces><NetworkInterface address='127.0.0.1'/></Interfaces></General><Discovery>" \
@@ -607,8 +815,26 @@ def guard(part: Part):
 # ==============================================================================
 # qos
 # ==============================================================================
+def ros_publisher(domain: int, type_: str, topic: str):
+    """(context, publisher), from a node that has nothing else. It keeps 5000 messages."""
+    import importlib
+    import rclpy
+    from rclpy.qos import QoSProfile
+    rclpy.init(domain_id=domain)
+    node = rclpy.create_node("tool_" + os.urandom(4).hex(), enable_rosout=False, start_parameter_services=False)
+    pkg, _, name = type_.split("/")
+    return node, node.create_publisher(getattr(importlib.import_module(pkg + ".msg"), name), topic, QoSProfile(depth=5000))
+
+
 def typed_main(domain: int, kind: str) -> None:
-    """A publisher of /typed made with cyclonedds-python, which sends type information as Unitree's programs do (ROS's own do not)."""
+    """A publisher of /typed made with cyclonedds-python, which sends type information as Unitree's programs do (ROS's own do not).
+    Without cyclonedds-python: made with rclpy."""
+    if not HAVE_CYCLONE:
+        _node, pub = ros_publisher(domain, f"std_msgs/msg/{kind}", "/typed")
+        with contextlib.suppress(KeyboardInterrupt):
+            while True:
+                pub.publish(b"\0\1\0\0" + struct.pack("<f" if kind == "Float32" else "<i", 7))
+                time.sleep(0.02)
     from cyclonedds.domain import Domain, DomainParticipant
     from cyclonedds.idl import make_idl_struct, types
     from cyclonedds.pub import DataWriter
@@ -623,21 +849,49 @@ def typed_main(domain: int, kind: str) -> None:
             time.sleep(0.02)
 
 
+def broken_main(domain: int) -> None:
+    """Publishers whose topic or type name ROS does not allow. One is not even UTF-8: Python would not send that, so its bytes are changed
+    where Python keeps them for C. (This Cyclone itself refuses such a topic name.)"""
+    import ctypes
+    from cyclonedds.domain import Domain, DomainParticipant
+    from cyclonedds.pub import DataWriter
+    from cyclonedds.topic import Topic
+    as_utf8 = ctypes.pythonapi.PyUnicode_AsUTF8
+    as_utf8.restype, as_utf8.argtypes = ctypes.c_void_p, [ctypes.py_object]
+
+    def bad(text: str) -> str:
+        at = as_utf8(text)
+        ctypes.memset(at + ctypes.string_at(at).index(b"\xc3"), 0xff, 2)
+        return text
+    _domain = Domain(domain, roco_ros2.LOOPBACK_CONFIG)
+    dp, int32 = DomainParticipant(domain), "std_msgs::msg::dds_::Int32_"
+    writers = [DataWriter(dp, Topic(dp, topic, roco_ros2.placeholder(type_))) for topic, type_ in
+               (("rt/many/0", int32), ("rt//a", int32), ("rt/", int32), ("rt/9lives", int32), ("rt/" + "n" * 300, int32), ("rt/esc", "A\x1b[2J"), ("rt/type", bad("std\u00e9")), ("rt/late/joint_states", bad("sha\u00e9")))]
+    print("publishes", flush=True)
+    with contextlib.suppress(KeyboardInterrupt):
+        time.sleep(PART_S if writers and _domain else 0)
+
+
 FRAMES = 30
 
 
-def burst_main(domain: int, topic: str) -> None:
+def burst_main(domain: int, topic: str, path: str) -> None:
     """A /tf publisher that sends FRAMES frames as as many messages, all at once, 20 times a second. Its bytes are made before, so a burst
-    takes less than a millisecond. The x of each transform is the number of the burst."""
-    from cyclonedds._clayer import ddspy_write
-    from cyclonedds.domain import Domain, DomainParticipant
-    from cyclonedds.pub import DataWriter
-    from cyclonedds.qos import Policy, Qos
-    from cyclonedds.topic import Topic
-    _domain = Domain(domain, roco_ros2.LOOPBACK_CONFIG)
-    dp = DomainParticipant(domain)
-    writer = DataWriter(dp, Topic(dp, "rt" + topic, roco_ros2.placeholder("tf2_msgs::msg::dds_::TFMessage_")),
-                        qos=Qos(Policy.Reliability.Reliable(10**9), Policy.Durability.Volatile, Policy.History.KeepLast(5000)))
+    takes about a millisecond. The x of each transform is the number of the burst."""
+    if path == "rclpy":
+        _domain, pub = ros_publisher(domain, TF, topic)
+        write = pub.publish
+    else:
+        from cyclonedds._clayer import ddspy_write
+        from cyclonedds.domain import Domain, DomainParticipant
+        from cyclonedds.pub import DataWriter
+        from cyclonedds.qos import Policy, Qos
+        from cyclonedds.topic import Topic
+        _domain = Domain(domain, roco_ros2.LOOPBACK_CONFIG)
+        dp = DomainParticipant(domain)
+        writer = DataWriter(dp, Topic(dp, "rt" + topic, roco_ros2.placeholder("tf2_msgs::msg::dds_::TFMessage_")),
+                            qos=Qos(Policy.Reliability.Reliable(10**9), Policy.Durability.Volatile, Policy.History.KeepLast(5000)))
+        write = lambda data: ddspy_write(writer._ref, data)  # noqa: E731
 
     def message(i: int, n: int) -> bytes:
         child = f"burst_{i:02}".encode()
@@ -647,14 +901,14 @@ def burst_main(domain: int, topic: str) -> None:
         for n in range(10**9):
             burst = [message(i, n) for i in range(FRAMES)]
             for data in burst:
-                ddspy_write(writer._ref, data)
+                write(data)
             time.sleep(0.05 if _domain else 0)
 
 
 def bursts(part: Part):
     """Many senders on one topic, /tf_static with a publisher that is not latched, names this terminal cannot show, and a reading thread that fails."""
-    see = Observer(part.domain)
-    burst = [sys.executable, os.path.abspath(__file__), "--domain", str(part.domain), "--burst"]
+    see = part.observer()
+    burst = part.tool("--path", part.path, "--burst")
     static, moving = {f"static_{i}".encode() for i in range(300)}, {f"burst_{i:02}".encode() for i in range(FRAMES)}
     part.publisher("static", "--topics", "tf_static", "--static-publishers", "300")
     part.start("tf", *burst, "/tf")
@@ -664,18 +918,22 @@ def bursts(part: Part):
     page.show(1, "/tf_static")
     part.check(until(lambda: page.frames(1) == static, 10), f"300 static publishers that were there before the page: all arrive ({len(page.frames(1))})")
 
-    def numbers(sid: int) -> Dict[bytes, list]:
-        out = defaultdict(list)
-        for _, p in list(page.got[sid]):
-            out[first_name(TF, p)].append(struct.unpack_from("<d", p, len(p) - 56)[0])
-        return out
     page.show(2, "/tf", 1000)
     until(lambda: len(page.got[2]) >= 100 * FRAMES, 20)
-    got = numbers(2)
-    last = min((v[-1] for v in got.values()), default=0)             # the newest burst may still be on its way
-    first = max((v[0] for v in got.values()), default=0)
-    part.check(set(got) == moving and last - first >= 90 and all([n for n in v if first <= n <= last] == list(range(int(first), int(last) + 1)) for v in got.values()),
-               f"{FRAMES} frames sent at once, 20 times a second: none of {len(page.got[2])} is lost")
+
+    def uncounted() -> float:
+        """Messages missing between the first and the last of each frame, less those that the bridge says it left out for the page's rate. That
+        happens rightly: after a moment in which the bridge stood still, two bursts come at once. What it left out last shows with the next burst."""
+        s = page.stats.get(2, {})
+        n, got = s.get("forwarded", 0), defaultdict(list)
+        if not 90 * FRAMES <= n <= len(page.got[2]):
+            return math.nan
+        for _, p in page.got[2][:n]:
+            got[first_name(TF, p)].append(struct.unpack_from("<d", p, len(p) - 56)[0])
+        once = set(got) == moving and all(v == sorted(set(v)) for v in got.values())
+        return sum(v[-1] - v[0] + 1 - len(v) for v in got.values()) - s["droppedByRate"] if once else math.nan
+    part.check(until(lambda: uncounted() == 0, 10), f"{FRAMES} frames sent at once, 20 times a second: none of {len(page.got[2])} is missing that the bridge does not count "
+               f"({uncounted():.0f}; left out for the rate: {page.stats.get(2, {}).get('droppedByRate')})")
     few = Page(port)
     until(lambda: "/tf" in few.channels, 10)
     few.show(1, "/tf", 1)
@@ -719,8 +977,7 @@ def bursts(part: Part):
 
 
 def qos(part: Part):
-    see = Observer(part.domain)
-    typed = [sys.executable, os.path.abspath(__file__), "--domain", str(part.domain), "--typed"]
+    typed = part.tool("--typed")
     int32 = part.start("typed", *typed, "Int32")
     bridge, port = part.bridge(env=dict(part.env, PYTHONIOENCODING="ascii"))
     page = Page(port)
@@ -752,13 +1009,18 @@ def qos(part: Part):
     part.check(until(lambda: len(sent()) >= 40, 10) and len(set(sent())) == len(sent()), "and what the latched one sends comes once, though two readers hear it")
     part.stop(three)
 
-    info = [w for w in see.writers() if w.topic_name == "rt/typed"]
     page.show(2, "/typed")
-    part.check(len(info) == 1 and info[0].type_id is not None and until(lambda: page.got[2], 10) and page.got[2][0][1][4:8] == struct.pack("<i", 7),
-               "a publisher that sends type information is read")
-    odd = part.start("odd", *typed, "Int32\u6f22")
-    part.check(until(lambda: "two types" in part.text("bridge"), 15) and "\\u6f22" in part.text("bridge") and bridge.poll() is None,
-               "a second type, with a name that an ASCII terminal cannot show, does not stop the bridge")
+    if HAVE_CYCLONE:
+        see = Observer(part.domain)
+        until(lambda: [w for w in see.writers() if w.topic_name == "rt/typed"], 10)
+        info = [w for w in see.writers() if w.topic_name == "rt/typed"]
+        part.check(len(info) == 1 and info[0].type_id is not None, "/typed has a publisher that sends type information")
+    part.check(until(lambda: page.got[2], 10) and page.got[2][0][1][4:8] == struct.pack("<i", 7), "and is read")
+    odd = part.start("odd", *typed, "Int32\u6f22" if HAVE_CYCLONE else "Float32")
+    part.check(until(lambda: "two types" in part.text("bridge"), 15) and ("\\u6f22" in part.text("bridge") or not HAVE_CYCLONE) and bridge.poll() is None,
+               "a second type" + (", with a name that an ASCII terminal cannot show," if HAVE_CYCLONE else "") + " is said, and does not stop the bridge")
+    n = len(page.got[2])
+    part.check(page.channels["/typed"]["publishers"] == 1 and until(lambda: len(page.got[2]) >= n + 20, 10), "and the first type goes on")
     part.stop(odd)
     old = page.channels["/typed"]["id"]
     part.stop(int32)
@@ -766,6 +1028,16 @@ def qos(part: Part):
     part.start("typed", *typed, "Float32")
     part.check(until(lambda: page.channels.get("/typed", {}).get("type") == "std_msgs/msg/Float32", 15) and page.channels["/typed"]["id"] != old
                and until(lambda: page.got[2][-1][1][4:8] == struct.pack("<f", 7), 10), "the topic comes back with another type: a new id, and its data on the same subscription")
+    if HAVE_CYCLONE:
+        part.start("broken", *part.tool("--broken"))
+        part.check(until(lambda: "is left out" in part.text("bridge"), 20), "publishers with names that ROS does not allow, one of them not even text: said once")
+        part.publisher("late", "--namespace", "late", "--topics", "joint_states")
+        part.check(until(lambda: "/late/joint_states" in page.channels, 20) and fresh({b"one"}) and bridge.poll() is None and part.text("bridge").count("is left out") == 1,
+                   "and the other topics go on: a new one is listed, and the shown one has data")
+        page.show(3, "/late/joint_states")
+        part.check(until(lambda: len(page.got[3]) > 20, 15) and page.channels["/late/joint_states"]["type"] == "sensor_msgs/msg/JointState",
+                   "the new one is read, though one of the broken publishers is on it, too")
+        part.check(not [t for t in page.channels if not t.isascii() or "//" in t or t in ("/type", "/esc")], "none of them is in the list")
     part.check(not page.errors, f"no error on the page's side {page.errors or ''}")
     part.check(part.stop(bridge, signal.SIGTERM) == 0 and "Traceback" not in part.text("bridge"), "SIGTERM ends the bridge cleanly")
     page.close()
@@ -774,14 +1046,22 @@ def qos(part: Part):
 # ==============================================================================
 # Main
 # ==============================================================================
-def run_part(name: str, domain: int) -> int:
+def of_part(name: str) -> tuple:
+    """(kind, path, RMW)"""
+    kind, *rest = name.split()
+    path = "rclpy" if "rclpy" in (kind, *rest) or name in ("choose", "defs", "installed") and not HAVE_CYCLONE else "native"
+    return kind, path, RMW[rest[-1] if rest and rest[-1] in RMW else "cyclone" if path == "native" or kind == "choose" else "fast"]
+
+
+def run_part(name: str, domain: int, save: str, roco: str) -> int:
     # for all its programs: with some faults Cyclone takes all the memory there is, and the computer would go down with it
     resource.setrlimit(resource.RLIMIT_AS, (3 << 30, resource.getrlimit(resource.RLIMIT_AS)[1]))
-    kind, _, rmw = name.partition(" ")
+    kind, path, rmw = of_part(name)
     with tempfile.TemporaryDirectory(prefix="roco-ros2-") as folder:
-        part = Part(domain, RMW[rmw or "cyclone"], folder)
+        part = Part(domain, rmw, folder, path, save, roco)
         try:
-            {"native": native, "defs": defs, "guard": guard, "qos": qos, "bursts": bursts, "pages": pages}[kind](part)
+            {"native": whole, "rclpy": whole, "defs": defs, "choose": choose, "guard": guard, "qos": qos, "bursts": bursts, "pages": pages,
+             "installed": installed}[kind](part)
         except Exception as e:
             import traceback
             traceback.print_exc()
@@ -797,57 +1077,80 @@ def run_part(name: str, domain: int) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[1])
     ap.add_argument("parts", nargs="*", metavar="PART", help=f"{', '.join(PARTS)} (default: all)")
-    ap.add_argument("--domain", type=int, default=60, help="the first of 9 DDS domains (default 60)")
+    ap.add_argument("--domain", type=int, default=60, help="the first of 19 DDS domains (default 60)")
+    ap.add_argument("--jobs", type=int, default=9, help="parts that run at the same time (default 9)")
+    ap.add_argument("--save", metavar="DIR", help="the rclpy part with Fast DDS writes four messages there, as in scripts/fixtures/ros2")
+    ap.add_argument("--roco", metavar="PROGRAM", help="an installed `roco`, for the part `installed`")
     ap.add_argument("--part", help=argparse.SUPPRESS)
+    ap.add_argument("--path", choices=["native", "rclpy"], default="native", help=argparse.SUPPRESS)
     ap.add_argument("--reference", nargs="+", help=argparse.SUPPRESS)
     ap.add_argument("--guard-child", choices=["on", "off"], help=argparse.SUPPRESS)
     ap.add_argument("--typed", help=argparse.SUPPRESS)
     ap.add_argument("--many", type=int, help=argparse.SUPPRESS)
     ap.add_argument("--burst", help=argparse.SUPPRESS)
+    ap.add_argument("--broken", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
     if not 50 <= args.domain <= 200:
         ap.error("--domain must be from 50 to 200: a real robot may be on a lower one")
     if args.reference:
         return reference_main(args.reference[0], args.reference[1:]) or 0
     if args.guard_child:
-        return guard_child(args.domain, args.guard_child) or 0
+        return guard_child(args.domain, args.guard_child, args.path) or 0
     if args.typed:
         return typed_main(args.domain, args.typed) or 0
     if args.many:
         return many_main(args.domain, args.many) or 0
     if args.burst:
-        return burst_main(args.domain, args.burst) or 0
+        return burst_main(args.domain, args.burst, args.path) or 0
+    if args.broken:
+        return broken_main(args.domain) or 0
     if args.part:
-        return run_part(args.part, args.domain)
+        return run_part(args.part, args.domain, args.save, args.roco)
     if set(args.parts) - set(PARTS):
         ap.error(f"parts are {', '.join(PARTS)}")
 
     all_parts = [name for names in PARTS.values() for name in names]        # each keeps its own domain, also when it runs alone
     chosen = [name for kind in PARTS for name in PARTS[kind] if not args.parts or kind in args.parts]
+    for why, missing in (("cyclonedds-python 0.10.x is not installed here", [n for n in chosen if not HAVE_CYCLONE and of_part(n)[1] == "native"]),
+                         ("rmw_zenoh_cpp is not installed here", [n for n in chosen if "zenoh" in n and not glob.glob("/opt/ros/*/lib/rmw_zenoh_cpp/rmw_zenohd")]),
+                         ("--roco was not given", [n for n in chosen if n == "installed" and not args.roco])):
+        if missing:
+            print(f"check_ros2: NOT RUN, because {why}: {', '.join(missing)}", flush=True)
+            chosen = [n for n in chosen if n not in missing]
+        if missing and any(set(PARTS[kind]) <= set(missing) for kind in args.parts):
+            return 1                # it was asked for by name
     t0, failed = time.monotonic(), []
-    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", PYTHONUNBUFFERED="1")
-    env.pop("CYCLONEDDS_URI", None)
+    save = ["--save", os.path.abspath(args.save)] if args.save else []
     with tempfile.TemporaryDirectory(prefix="roco-ros2-") as folder:
-        running = {}
+        waiting, running = list(chosen), {}
         try:
-            for name in chosen:
-                with open(os.path.join(folder, name), "w") as out:
-                    running[name] = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--part", name, "--domain", str(args.domain + all_parts.index(name))],
-                                                     stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True, env=env)
-            for name, p in running.items():
-                try:
-                    code = p.wait(max(0.0, t0 + PART_S - time.monotonic()))
-                except subprocess.TimeoutExpired:
-                    code = f"not finished after {PART_S:.0f} s"
-                with open(os.path.join(folder, name)) as f:
-                    print(f"== {name}\n{f.read()}", end="")
-                if code != 0:
-                    failed.append(name)
-                    print(f"FAIL  {name} ({code})")
+            while waiting or running:
+                while waiting and len(running) < args.jobs:
+                    name = waiting.pop(0)
+                    domain = args.domain + all_parts.index(name)
+                    with open(os.path.join(folder, name), "w") as out:
+                        # with the environment of a sourced terminal, because a part may ask ROS itself
+                        running[name] = subprocess.Popen([sys.executable, os.path.abspath(__file__), "--part", name, "--domain", str(domain), *(save if name == "rclpy fast" else []),
+                                                          *(["--roco", args.roco] if args.roco else [])],
+                                                         stdout=out, stderr=out, stdin=subprocess.DEVNULL, start_new_session=True, env=ros_env(domain, of_part(name)[2], folder)), time.monotonic()
+                for name, (p, since) in list(running.items()):
+                    late = p.poll() is None and time.monotonic() > since + PART_S
+                    if p.poll() is None and not late:
+                        continue
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(p.pid, signal.SIGKILL)    # its programs, if any are left
+                    p.wait()
+                    del running[name]
+                    with open(os.path.join(folder, name)) as f:
+                        print(f"== {name} ({time.monotonic() - since:.0f} s)\n{f.read()}", end="", flush=True)
+                    if late or p.returncode != 0:
+                        failed.append(name)
+                        print(f"FAIL  {name} ({f'not finished after {PART_S:.0f} s' if late else p.returncode})")
+                time.sleep(0.1)
         finally:
-            for p in running.values():
+            for p, _ in running.values():
                 with contextlib.suppress(ProcessLookupError):
-                    os.killpg(p.pid, signal.SIGKILL)        # its programs, if any are left
+                    os.killpg(p.pid, signal.SIGKILL)
                 p.wait()
     print(f"check_ros2: {'FAILED: ' + ', '.join(failed) if failed else 'all passed'} ({time.monotonic() - t0:.0f} s)")
     return 1 if failed else 0

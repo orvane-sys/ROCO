@@ -176,11 +176,25 @@ jobs:
       - name: Hosted build opens no socket
         run: npm run check:topics-hosted
 
+  # `roco ros2` beside real ROS 2 programs, in a container of each distribution (the images are named by digest in the script)
+  ros2:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [humble, jazzy, lyrical]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: ROS 2 checks
+        run: bash scripts/check_ros2_container.sh ${{ matrix.distro }} --jobs 4
+
   # The ruleset on main asks for a check with exactly this name. A skipped job counts as passed there, so this one always runs and
   # fails unless every other job succeeded. A new job must be added to its needs (check-meta.mjs looks).
   checks:
     if: always()
-    needs: [main, layout, a11y, topics]
+    needs: [main, layout, a11y, topics, ros2]
     runs-on: ubuntu-22.04
     timeout-minutes: 5
     steps:

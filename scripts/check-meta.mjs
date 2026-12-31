@@ -200,6 +200,11 @@ const ciJobs = [...ci.split(/^jobs:\n/m)[1].matchAll(/^  ([\w-]+):\n/gm)].map((m
 const gate = /^  checks:\n    if: always\(\)\n    needs: \[([^\]]*)\]\n/m.exec(ci)?.[1].split(', ') ?? []
 check(ciJobs.length > 0 && ciJobs.join() === gate.join(), `ci.yml: the job "checks", which main requires, always runs and waits for every other job (${ciJobs.join(', ')})`)
 
+// the ROS 2 checks run in images that nobody can swap for others
+const boxes = [...read('scripts/check_ros2_container.sh').matchAll(/^  (\w+)\) image=(\S+)/gm)]
+check(boxes.map((m) => m[1]).join() === 'humble,jazzy,lyrical' && boxes.every((m) => /^ros@sha256:[0-9a-f]{64}$/.test(m[2])), 'check_ros2_container.sh names the image of each ROS 2 by its digest')
+check(/^ {8}distro: \[humble, jazzy, lyrical\]\n/m.test(ci) && /check_ros2_container\.sh \$\{\{ matrix\.distro \}\}/.test(ci), 'ci.yml runs them for all three')
+
 // CodeQL scans the page, the Python scripts and the workflows, and may only write its results
 const codeql = existsSync(join(root, '.github/workflows/codeql.yml')) ? read('.github/workflows/codeql.yml') : ''
 for (const lang of ['javascript-typescript', 'python', 'actions']) {
