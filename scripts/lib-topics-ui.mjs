@@ -161,11 +161,13 @@ export async function openMapping(browser, url, width, height, theme, { choose =
     chan(4, '/odom', 'nav_msgs/msg/Odometry', JOINT_SCHEMA),
   ], { source, limits: { ...hello.limits, ...limits } })
   const page = await openLive(browser, url, width, height, fake, theme)
-  const rig = { page, fake, model, names, count: 0 }
+  const rig = { page, fake, model, names }
   const subscribed = async (channel) => {
     for (let i = 0; i < 100 && !fake.clients.some((c) => !c.closed && [...c.subs.values()].some((s) => s.channel === channel)); i++) await sleep(30)
   }
-  const nextNs = () => BASE_NS + BigInt(rig.count++) * 50000000n
+  // the bridge's clock runs like a real one: with a fixed step per message, a pause between two messages would look like late data
+  const started = performance.now()
+  const nextNs = () => BASE_NS + BigInt(Math.round((performance.now() - started) * 1e6))
   rig.send = async (angles = {}, topic = JOINT_TOPIC, list = names) => {
     fake.publish(topic, T.encode(JOINT_SCHEMA, { header: HEADER_NOW, name: list, position: list.map((n) => angles[n] ?? 0), velocity: [], effort: [] }), nextNs())
     await sleep(60)
@@ -1122,8 +1124,8 @@ export async function topicsMappingCases({ browser, url, check }) {
       {
         await rig.send({ left_knee_joint: 0.1 })
         // the new value must be on the page first, or the text of the silence before it is read
-        check((await p.shows('left_knee_joint', '0.400 rad')) && !(await p.box.innerText()).includes('has sent nothing'), 'mapping: just after a message the topic is not called silent')
-        check(await p.sees('The topic has sent nothing for over 2 s. These are its last values, not the robot now.', 5000), 'mapping: two seconds without a message are said')
+        check((await p.shows('left_knee_joint', '0.400 rad')) && !(await p.box.innerText()).includes('Nothing has come'), 'mapping: just after a message the topic is not called silent')
+        check(await p.sees('Nothing has come from the topic for over 2 s. These are its last values, not the robot now.', 5000), 'mapping: two seconds without a message are said')
         const states = await p.box.locator('tbody tr').evaluateAll((trs) => [...new Set(trs.map((t) => t.lastElementChild.textContent))])
         check(states.join('|') === 'Last value', `mapping: the table then says "Last value" for every joint (${states.join('|')})`)
         check(await p.says(LAST), `mapping: and so does the 3D view, which does not call them the topic's values now (${await p.badge()})`)
@@ -1136,7 +1138,7 @@ export async function topicsMappingCases({ browser, url, check }) {
         check(alive && (await picture(p.view)).equals(held), `mapping: a message with the same values makes the view say "From topic" again, and nothing moves (${await p.badge()})`)
         check(knee[4] === 'Receiving', `mapping: the row of a knee that stands still then says "Receiving" (${knee})`)
         await rig.send({ left_knee_joint: 0.2 })
-        check((await p.shows('left_knee_joint', '0.300 rad')) && !(await p.box.innerText()).includes('has sent nothing') && (await p.row('left_knee_joint'))[4] === 'Receiving', 'mapping: a new message takes that back')
+        check((await p.shows('left_knee_joint', '0.300 rad')) && !(await p.box.innerText()).includes('Nothing has come') && (await p.row('left_knee_joint'))[4] === 'Receiving', 'mapping: a new message takes that back')
       }
 
       // the G1's own data (frames of the sample, on the page's own socket) does not mix with the topic's pose
@@ -1952,6 +1954,25 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       await page.waitForTimeout(300)
       return page
     },
+    ros2: (w, h, theme) => openRos2(w, h, theme),
+    // the same bridge hangs: the message about it, and a header that says so
+    'ros2, silent': async (w, h, theme) => {
+      const page = await openRos2(w, h, theme, (fake) => (fake.quiet = true))
+      await page.getByText('The ROS 2 bridge has sent nothing for over 3 s, so its topics are not live.', { exact: true }).waitFor({ timeout: 10000 })
+      return page
+    },
+  }
+  /** A ROS 2 bridge, whose page is the workbench alone: a topic with a note, one without a schema and one that is not measured. */
+  const openRos2 = async (w, h, theme, then) => {
+    const page = await newPage(browser, w, h, theme)
+    const channel = (id, topic, extra, more) => ({ id, topic, type: 'check/X', schema: F.T.FIXTURE_SCHEMA, rateHz: 20, ...more, extra: { publishers: 1, ...extra } })
+    const fake = new FakeV2Bridge({ ros2: { path: 'rclpy' }, channels: [channel(1, '/scan', { publishers: 2 }), channel(2, '/odd', { schemaError: 'No package my_robot_msgs on this computer.' }, { schema: '' }), channel(3, '/other', {})] })
+    await page.routeWebSocket(/^ws:\/\/bridge\.test:8765\//, (ws) => attachRoute(fake, ws))
+    await page.goto(url.replace('?demo=1', '?ws=' + encodeURIComponent(BRIDGE)))
+    await page.getByRole('button', { name: 'Show /scan', exact: true }).click({ timeout: PAGE_READY_MS })
+    await page.getByText(/^Its 2 publishers share one rate here/).waitFor({ timeout: 10000 })
+    then?.(fake)
+    return page
   }
   let runs = 0
   for (const theme of ['dark', 'light', 'contrast']) {
@@ -1983,7 +2004,7 @@ export async function topicsA11yCases({ browser, url, check, axeSource, tags, st
       }
     }
   }
-  check(runs === 72, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu, the joint mapping, a playing recording and a workbench that could not be loaded`)
+  check(runs === 90, `axe ran ${runs} times on the start screen, the topic list, the inspector with its plot, the layout menu, the joint mapping, a playing recording, a workbench that could not be loaded, and a ROS 2 bridge that speaks and one that is silent`)
 
   // the keyboard: Tab from the top of the surface; each stop has a name, is on screen, is not covered and shows a focus mark
   for (const [kind, make] of Object.entries(KINDS)) {

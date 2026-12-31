@@ -46,8 +46,11 @@ function KeyRow({ action, keys }: { action: string; keys: string[] }) {
   )
 }
 
-/** monitor: a read-only bridge session, where the only keys that matter are g1_ctrl's own. */
-export function ShortcutHelp({ onClose, monitor = false, onTour }: { onClose: () => void; monitor?: boolean; onTour?: () => void }) {
+/** What is there with a ROS 2 bridge too; every other action belongs to the G1 monitor. */
+const EVERYWHERE = new Set(['theme', 'text', '3d', 'display', 'settings', 'reconnect', 'help'])
+
+/** monitor: a read-only bridge session, where the only keys that matter are g1_ctrl's own. topicsOnly: a ROS 2 bridge, so nothing about the G1 and its controller. */
+export function ShortcutHelp({ onClose, monitor = false, topicsOnly = false, onTour }: { onClose: () => void; monitor?: boolean; topicsOnly?: boolean; onTour?: () => void }) {
   if (monitor) {
     return (
       <Dialog
@@ -58,7 +61,7 @@ export function ShortcutHelp({ onClose, monitor = false, onTour }: { onClose: ()
         <p className="mb-3 text-sm text-ink-soft">
           ROCO only watches the robot. Everything below is also in the command palette (Ctrl+K).
         </p>
-        {onTour && (
+        {onTour && !topicsOnly && (
           <button
             type="button"
             data-action="tour"
@@ -80,7 +83,7 @@ export function ShortcutHelp({ onClose, monitor = false, onTour }: { onClose: ()
             </tr>
           </thead>
           <tbody>
-            {ACTIONS.map((a) => (
+            {ACTIONS.filter((a) => !topicsOnly || EVERYWHERE.has(a.id)).map((a) => (
               <tr key={a.id} className="border-t border-line align-top">
                 <th scope="row" className="font-normal text-left text-ink py-1 pr-2">{a.label}</th>
                 <td className="text-ink-soft py-1 pr-2">{a.where}</td>
@@ -96,45 +99,57 @@ export function ShortcutHelp({ onClose, monitor = false, onTour }: { onClose: ()
           </tbody>
         </table>
 
-        <h3 className="mt-5 mb-2 text-sm font-semibold text-ink">g1_ctrl keys</h3>
-        <p className="mb-2 text-sm text-ink-soft">
-          To change what the robot does, type these in g1_ctrl's own terminal, or use the Unitree remote.
-        </p>
-        <ul className="flex flex-col gap-2 text-sm">
-          {G1_CTRL_KEYS.map((k) => (
-            <KeyRow
-              key={k.to}
-              action={`${k.from} → ${k.to}${k.note ? ` (${k.note})` : ''}`}
-              keys={k.remote ? [k.key, k.remote] : [k.key]}
-            />
-          ))}
-          <KeyRow action="Abort to Passive, from any state" keys={[G1_CTRL_ABORT.remote, G1_CTRL_ABORT.key]} />
-        </ul>
-        <p className="mt-3 text-xs text-ink-muted">{G1_CTRL_ABORT.text}</p>
+        {!topicsOnly && (
+          <>
+            <h3 className="mt-5 mb-2 text-sm font-semibold text-ink">g1_ctrl keys</h3>
+            <p className="mb-2 text-sm text-ink-soft">
+              To change what the robot does, type these in g1_ctrl's own terminal, or use the Unitree remote.
+            </p>
+            <ul className="flex flex-col gap-2 text-sm">
+              {G1_CTRL_KEYS.map((k) => (
+                <KeyRow
+                  key={k.to}
+                  action={`${k.from} → ${k.to}${k.note ? ` (${k.note})` : ''}`}
+                  keys={k.remote ? [k.key, k.remote] : [k.key]}
+                />
+              ))}
+              <KeyRow action="Abort to Passive, from any state" keys={[G1_CTRL_ABORT.remote, G1_CTRL_ABORT.key]} />
+            </ul>
+            <p className="mt-3 text-xs text-ink-muted">{G1_CTRL_ABORT.text}</p>
+          </>
+        )}
 
         <h3 className="mt-5 mb-2 text-sm font-semibold text-ink">Keys on this page</h3>
         <ul className="flex flex-col gap-2 text-sm">
-          <KeyRow action="Run, Analyze or Review workspace" keys={['1', '2', '3']} />
-          <KeyRow action="Command palette: workspaces, joints, settings" keys={['Ctrl', 'K']} />
-          <KeyRow action="Filter the joint table" keys={['/']} />
-          <KeyRow action="Acknowledge all active alerts" keys={['A']} />
-          <KeyRow action="Add a mark to the timeline, with an optional note" keys={['M']} />
-          <KeyRow action="Move the cursor on the timeline or a plot (focus it first); Shift moves ten times as far" keys={['←', '→']} />
-          <KeyRow action="On the timeline: jump the recording, or freeze the plots, at the cursor" keys={['Enter']} />
-          <KeyRow action="Play or pause a replay" keys={['K']} />
-          <KeyRow action="Resize columns (focus a divider first)" keys={['←', '→']} />
+          {!topicsOnly && <KeyRow action="Run, Analyze or Review workspace" keys={['1', '2', '3']} />}
+          <KeyRow action={topicsOnly ? 'Command palette: display, settings' : 'Command palette: workspaces, joints, settings'} keys={['Ctrl', 'K']} />
+          {!topicsOnly && (
+            <>
+              <KeyRow action="Filter the joint table" keys={['/']} />
+              <KeyRow action="Acknowledge all active alerts" keys={['A']} />
+              <KeyRow action="Add a mark to the timeline, with an optional note" keys={['M']} />
+              <KeyRow action="Move the cursor on the timeline or a plot (focus it first); Shift moves ten times as far" keys={['←', '→']} />
+              <KeyRow action="On the timeline: jump the recording, or freeze the plots, at the cursor" keys={['Enter']} />
+              <KeyRow action="Play or pause a replay" keys={['K']} />
+              <KeyRow action="Resize columns (focus a divider first)" keys={['←', '→']} />
+            </>
+          )}
           <KeyRow action="Show this help" keys={['?']} />
         </ul>
 
-        <h3 className="mt-5 mb-2 text-sm font-semibold text-ink">Words on this page</h3>
-        <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-sm">
-          {GLOSSARY.map(([term, meaning]) => (
-            <div key={term} className="contents">
-              <dt className="font-mono text-xs text-accent-ink pt-0.5">{term}</dt>
-              <dd className="text-ink-soft">{meaning}</dd>
-            </div>
-          ))}
-        </dl>
+        {!topicsOnly && (
+          <>
+            <h3 className="mt-5 mb-2 text-sm font-semibold text-ink">Words on this page</h3>
+            <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1.5 text-sm">
+              {GLOSSARY.map(([term, meaning]) => (
+                <div key={term} className="contents">
+                  <dt className="font-mono text-xs text-accent-ink pt-0.5">{term}</dt>
+                  <dd className="text-ink-soft">{meaning}</dd>
+                </div>
+              ))}
+            </dl>
+          </>
+        )}
       </Dialog>
     )
   }

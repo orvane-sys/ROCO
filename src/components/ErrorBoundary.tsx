@@ -51,7 +51,8 @@ export function PartNotLoaded({ text, inWorkbench = false }: PartNotLoadedProps)
     latest.current = inputs
   })
   const { notes } = reloadNow(inputs)
-  const robotLive = !poseAllowed({ status, source, sample: telemetryService.isSample() })
+  // a ROS 2 bridge sends no robot state and no alerts
+  const robotLive = !telemetryService.getMonitorState().topicsOnly && !poseAllowed({ status, source, sample: telemetryService.isSample() })
 
   const reload = async () => {
     if (step === 'asking') return

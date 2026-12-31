@@ -13,6 +13,7 @@ import { PAGE_READY_MS, REPORT_XACRO, drawCheaply, guardCsp, openImportReport, r
 import { headerSourceCases, headerSourceLiveCases, headerSourceSizeCases } from './lib-header-source.mjs'
 import { backToMonitorCases, decoderStoppedCases, missingPartCases, missingReaderCases, missingWorkbenchCases, reloadAddressCases, reloadAsksFirstCases, reloadSentenceCases } from './lib-missing-parts.mjs'
 import { playbackNoteCases, playbackRowCases, playbackRowStaysCases, smallMonitorCases, smallWorkbenchCases } from './lib-small-screen.mjs'
+import { ros2HelloCases, ros2NoWayCases, ros2OpensCases, ros2OtherBridgeCases, ros2SilentCases, ros2StaysCases, ros2TopicCases } from './lib-ros2-page.mjs'
 import { newBridge, openLive, openRecording, openStart, playable, topicsLayoutCases, topicsMappingCases, topicsPlaybackCases, topicsPlaybackPoseCases, topicsPlaybackPoseEndCases, topicsPlaybackReadingCases, topicsPlaybackSizeCases, topicsSavedLayoutCases } from './lib-topics-ui.mjs'
 
 const { url, browser, close } = await startBrowser('check-layout')
@@ -1507,6 +1508,16 @@ try {
   section('21.2b', () => playbackRowStaysCases({ browser, url, check }))
   section('21.2c', () => playbackNoteCases({ browser, url, check }))
   section('21.3', () => smallWorkbenchCases({ browser, url, check }))
+
+  // 22. A ROS 2 bridge, which has topics and no G1 state (scripts/lib-ros2-page.mjs): the workbench alone, no drive panel, no way to the G1 monitor,
+  // no false alarm and a true one for a bridge that is silent or gone, other bridges on the same page, and a hello from any other program.
+  section('22.1', () => ros2OpensCases({ browser, url, check }))
+  section('22.2', () => ros2SilentCases({ browser, url, check }))
+  section('22.3', () => ros2OtherBridgeCases({ browser, url, check }))
+  section('22.4', () => ros2StaysCases({ browser, url, check }))
+  section('22.5', () => ros2NoWayCases({ browser, url, check }))
+  section('22.6', () => ros2TopicCases({ browser, url, check }))
+  section('22.7', () => ros2HelloCases({ browser, url, check }))
 
   await runSections('check-layout', sections, check)
 } finally {

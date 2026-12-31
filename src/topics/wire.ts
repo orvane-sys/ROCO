@@ -218,6 +218,10 @@ export interface SubscriptionStats {
   id: number
   forwarded: number
   droppedByRate: number
+  /** Replaced by a newer one while the topic waited for its share of the byte cap. */
+  droppedByBytes: number
+  /** Replaced by a newer one while the link was busy. */
+  droppedByLag: number
   oversize: number
 }
 
@@ -259,6 +263,8 @@ function channelOf(v: unknown): ChannelInfo | null {
     encoding: text(v.encoding, 32),
   }
   if (typeof v.rateHz === 'number' && Number.isFinite(v.rateHz) && v.rateHz >= 0) info.rateHz = v.rateHz
+  if (isId(v.publishers)) info.publishers = v.publishers
+  if (typeof v.schemaError === 'string' && v.schemaError) info.schemaError = text(v.schemaError, 300)
   return info
 }
 
@@ -299,7 +305,7 @@ export function parseServerMessage(raw: string): ServerMessage | null {
       if (Array.isArray(m.channels)) for (const c of m.channels.slice(0, WIRE.channels)) if (isObject(c) && isId(c.id)) rates.set(c.id, count(c.rateHz))
       const subscriptions: SubscriptionStats[] = []
       if (Array.isArray(m.subscriptions))
-        for (const s of m.subscriptions.slice(0, WIRE.subscriptions + 1)) if (isObject(s) && isId(s.id)) subscriptions.push({ id: s.id, forwarded: count(s.forwarded), droppedByRate: count(s.droppedByRate), oversize: count(s.oversize) })
+        for (const s of m.subscriptions.slice(0, WIRE.subscriptions + 1)) if (isObject(s) && isId(s.id)) subscriptions.push({ id: s.id, forwarded: count(s.forwarded), droppedByRate: count(s.droppedByRate), droppedByBytes: count(s.droppedByBytes), droppedByLag: count(s.droppedByLag), oversize: count(s.oversize) })
       return { kind: 'stats', rates, subscriptions }
     }
     case 'error':

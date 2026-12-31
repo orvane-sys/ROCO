@@ -13,6 +13,7 @@ import {
   FlaskConical,
   Film,
   Loader2,
+  Network,
   PlugZap,
   Radio,
   Speech,
@@ -27,6 +28,7 @@ import type { RobotProfile } from '../config/robotRegistry'
 import type { AlertView } from '../utils/alertModel'
 import { alertTitle, formatDuration } from '../utils/monitorFormat'
 import { cn } from '../utils/cn'
+import { ros2Name } from '../utils/ros2Bridge'
 import { RocoMark, RocoWordmark } from './RocoLogo'
 
 interface StatusBarProps {
@@ -62,6 +64,13 @@ const chip = 'inline-flex items-center gap-2 rounded-lg border px-3 max-md:px-2 
 
 /** Where the data comes from. The four sources must never be mistaken for each other, so each has its own icon, word and colour. */
 function sourceChip(status: ConnectionStatus, monitor: MonitorState, isMonitor: boolean): { Icon: LucideIcon; word: string; detail: string; tone: Tone } {
+  if (monitor.topicsOnly) {
+    const detail = ros2Name(monitor.topicsOnly)
+    if (status === 'LIVE') return { Icon: Network, word: 'ROS 2', detail, tone: 'accent' }
+    const which = ['ROS 2', detail].filter(Boolean).join(' · ')
+    if (status === 'SAFETY_HALT') return { Icon: AlertOctagon, word: 'NO DATA', detail: which, tone: 'crit' }
+    return status === 'CONNECTING' ? { Icon: Loader2, word: 'CONNECTING', detail: which, tone: 'warn' } : { Icon: PlugZap, word: 'OFFLINE', detail: which, tone: 'crit' }
+  }
   if (status === 'CONNECTING') return { Icon: Loader2, word: 'CONNECTING', detail: '', tone: 'warn' }
   if (status === 'DISCONNECTED') return { Icon: PlugZap, word: 'OFFLINE', detail: 'no bridge', tone: 'crit' }
   if (status === 'SAFETY_HALT') return { Icon: AlertOctagon, word: 'HALT', detail: 'no data', tone: 'crit' }
@@ -126,7 +135,7 @@ export function StatusBar({
   onOpenRobotSettings,
 }: StatusBarProps) {
   const src = sourceChip(status, monitor, isMonitor)
-  const { fsm, aux, hello, replay } = monitor
+  const { fsm, aux, hello, replay, topicsOnly } = monitor
   const now = aux?.t ?? null
   const inState = fsm.since !== null && now !== null ? now - fsm.since : null
   const { counts, firstOut } = view
@@ -160,10 +169,10 @@ export function StatusBar({
       <div role="status" aria-live="polite" title={src.detail ? `${src.word} ${src.detail}` : undefined} className={cn(chip, TONE[src.tone], 'font-mono font-bold shrink-0', src.detail && 'min-w-0 basis-38 grow max-w-max')}>
         <SrcIcon className={cn('w-4 h-4 shrink-0', status === 'CONNECTING' && 'motion-safe:animate-spin')} aria-hidden="true" />
         <span className="shrink-0">{src.word}</span>
-        {src.detail && <span className="font-normal opacity-90 hidden @min-[62rem]:inline min-w-0 truncate">{src.detail}</span>}
+        {src.detail && <span className={cn('font-normal opacity-90 min-w-0 truncate', topicsOnly ? 'max-md:text-xs' : 'hidden @min-[62rem]:inline')}>{topicsOnly ? `· ${src.detail}` : src.detail}</span>}
       </div>
 
-      {isMonitor ? (
+      {topicsOnly ? null : isMonitor ? (
         <>
           {/* Frame round the two things to read first: the state and the abort status. */}
           <div role="group" aria-label="Robot state and alert status" className="flex items-center gap-2 rounded-xl border-2 border-accent p-1 min-w-0">

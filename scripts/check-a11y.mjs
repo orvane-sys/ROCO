@@ -9,7 +9,7 @@
 //   6. the import dialog's GitHub card, shared link and error (GitHub answered by fakes): axe in all three themes at 320, 768 and
 //      1600 px, nothing off the side at 320 px, and the keyboard reaches each of its controls
 //   7. the topic workbench: axe on the start screen, the live topic list, a recording's list, the inspector, the layout menu,
-//      the joint mapping and the message for a workbench that could not be loaded in all three themes at 320, 768 and 1600 px, the keyboard walk on each, and the topic-name box as a combobox
+//      the joint mapping, the message for a workbench that could not be loaded, and the page on a ROS 2 bridge that speaks or is silent in all three themes at 320, 768 and 1600 px, the keyboard walk on each, and the topic-name box as a combobox
 //   8. reduced motion, asked for by the system: nothing on the page animates
 //   9. a state is never told by colour alone
 // It needs a screen reader for the rest; docs/screen-reader-test.md is the script for that.

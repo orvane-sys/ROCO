@@ -83,10 +83,15 @@ export function g1Frame(tick, { mode = 5, k = 0, base } = {}) {
 export class FakeV2Bridge {
   /**
    * @param {{ protocols?: number[], channels?: object[], maxSubscriptions?: number, helloExtra?: object }} o
-   * `protocols` left out makes a v0.1.x bridge (its hello has no list); channels are `{id, topic, type, schema, ...}`.
+   * `protocols` left out makes a v0.1.x bridge (its hello has no list); channels are `{id, topic, type, schema, rateHz, ...}`: the rate is
+   * told as the real bridges do, in `stats` and only to a page that subscribed. `ros2: {...}` makes a ROS 2 bridge, with these fields in its hello.
    */
   constructor(o = {}) {
-    this.protocols = o.protocols
+    this.ros2 = o.ros2
+    this.protocols = o.ros2 ? [2] : o.protocols
+    /** The bridge hangs: its connections stay open and nothing comes from it. */
+    this.quiet = false
+    this.timer = null
     this.channels = new Map((o.channels ?? []).map((c) => [c.id, c]))
     this.maxSubscriptions = o.maxSubscriptions ?? 64
     /** More fields for the hello, so the page's own (v1) socket takes this for a real read-only bridge (the page ignores a hello without `limits`). */
@@ -102,21 +107,62 @@ export class FakeV2Bridge {
 
   /** The page connected: say hello. */
   attach(transport, url = '') {
-    const client = { transport, url, frames: [], subs: new Map(), closed: false, welcomed: false }
+    const client = { transport, url, frames: [], subs: new Map(), closed: false, welcomed: false, greeted: false, stats: null }
     this.clients.push(client)
     this.urls.push(url)
-    const hello = { type: 'hello', protocol: 1, readOnly: true, session: 'fake', ...this.helloExtra }
-    if (this.protocols) hello.protocols = this.protocols
-    this.text(client, hello)
+    if (!this.timer) {
+      this.timer = setInterval(() => this.everySecond(), 1000)
+      this.timer.unref()
+    }
+    this.greet(client)
     return client
   }
 
+  /** The hello is the first message of a connection, also of one that was opened while the bridge hung: such a bridge sends it when it goes on. */
+  greet(client) {
+    if (this.quiet) return
+    client.greeted = true
+    this.text(client, this.hello())
+  }
+
+  hello() {
+    if (this.ros2) return { type: 'hello', protocol: 2, protocols: [2], bridge: 'roco_ros2', readOnly: true, source: 'ros2', domain: 7, distro: 'humble', rmw: 'rmw_cyclonedds_cpp', path: 'native', session: { id: 'fake', startedAt: 1 }, ...this.ros2 }
+    const hello = { type: 'hello', protocol: 1, readOnly: true, session: 'fake', ...this.helloExtra }
+    if (this.protocols) hello.protocols = this.protocols
+    return hello
+  }
+
+  /** What the real bridges send every second: `stats` to every v2 client, and from a ROS 2 bridge an empty one to the others too. */
+  everySecond() {
+    for (const c of this.clients) {
+      if (c.closed) continue
+      if (!c.greeted) {
+        this.greet(c)
+        continue
+      }
+      if (!c.welcomed) {
+        if (this.ros2) this.text(c, { type: 'stats', channels: [], subscriptions: [] })
+        continue
+      }
+      if (c.stats) {
+        this.text(c, c.stats)
+        continue
+      }
+      const subs = [...c.subs].map(([id, s]) => ({ id, channel: this.channels.get(s.channel), sent: s.sent }))
+      this.text(c, {
+        type: 'stats',
+        channels: subs.filter((s) => s.channel).map((s) => ({ id: s.channel.id, rateHz: s.channel.rateHz ?? 0 })),
+        subscriptions: subs.map((s) => ({ id: s.id, forwarded: s.sent, droppedByRate: 0, droppedByBytes: 0, droppedByLag: 0, oversize: 0 })),
+      })
+    }
+  }
+
   text(client, obj) {
-    if (!client.closed) client.transport.send(JSON.stringify(obj))
+    if (!client.closed && !this.quiet) client.transport.send(JSON.stringify(obj))
   }
 
   binary(client, buf) {
-    if (!client.closed) client.transport.send(buf)
+    if (!client.closed && !this.quiet) client.transport.send(buf)
   }
 
   error(client, code, message = code) {
@@ -133,8 +179,10 @@ export class FakeV2Bridge {
     for (const c of this.v2clients(only)) this.text(c, { type: 'unadvertise', ids })
   }
 
+  /** Tells one client these `stats`, now and from now on every second. */
   stats(client, channels, subscriptions) {
-    this.text(client, { type: 'stats', channels, subscriptions })
+    client.stats = { type: 'stats', channels, subscriptions }
+    this.text(client, client.stats)
   }
 
   /** One batch to one client. `records` are `{sub, ns, payload}`. */
@@ -157,6 +205,7 @@ export class FakeV2Bridge {
       for (const [id, s] of c.subs) {
         if (s.channel === channel.id) {
           this.send(c, { sub: id, ns, payload })
+          s.sent++
           n++
         }
       }
@@ -182,6 +231,7 @@ export class FakeV2Bridge {
     }
     client.frames.push(frame)
     const m = frame.json
+    if (this.ros2 && !client.welcomed && m?.type !== 'hello') return // a ROS 2 bridge does not answer who has not said the v2 hello
     if (!m || typeof m !== 'object') return this.error(client, 'bad_request')
     if (m.type === 'hello') {
       if (this.refuse || m.protocol !== 2 || !this.protocols?.includes(2)) return this.error(client, 'unsupported_protocol')
@@ -195,7 +245,7 @@ export class FakeV2Bridge {
         else if (client.subs.has(s.id) || [...client.subs.values()].some((o) => o.channel === s.channel)) this.error(client, 'duplicate_subscription')
         else if (client.subs.size >= this.maxSubscriptions) this.error(client, 'too_many_subscriptions')
         else if (!(s.maxHz >= 0.1 && s.maxHz <= 1000)) this.error(client, 'rate_limit')
-        else client.subs.set(s.id, { channel: s.channel, maxHz: s.maxHz })
+        else client.subs.set(s.id, { channel: s.channel, maxHz: s.maxHz, sent: 0 })
       }
     } else if (m.type === 'unsubscribe') {
       for (const id of m.ids ?? []) client.subs.delete(id)
@@ -218,9 +268,9 @@ export class FakeV2Bridge {
   }
 }
 
-/** A channel as the bridge writes it in `advertise`. */
+/** A channel as the bridges write it in `advertise`: without a rate. */
 function wireChannel(c) {
-  return { id: c.id, topic: c.topic, type: c.type, encoding: 'cdr', schemaEncoding: 'ros2msg', schema: c.schema, rateHz: c.rateHz ?? 0, qos: { reliability: 'reliable', durability: 'volatile' }, ...c.extra }
+  return { id: c.id, topic: c.topic, type: c.type, encoding: 'cdr', schemaEncoding: 'ros2msg', schema: c.schema, qos: { reliability: 'reliable', durability: 'volatile' }, ...c.extra }
 }
 
 /** A stand-in WebSocket for Node checks. Messages cross a macrotask, as on a network. `createSocket` is for BridgeV2Source. */

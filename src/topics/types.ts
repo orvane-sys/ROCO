@@ -12,6 +12,10 @@ export interface ChannelInfo {
   /** For example `cdr`. */
   encoding: string
   rateHz?: number
+  /** How many publishers the topic has, when the source knows it. */
+  publishers?: number
+  /** Why the bridge has no schema for the type, for example a package that is not installed. */
+  schemaError?: string
 }
 
 /** A path into a decoded message: `pose.pose.position.x`, `position[3]`, `poses[].position.x`. */

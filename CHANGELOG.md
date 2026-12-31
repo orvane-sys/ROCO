@@ -24,6 +24,9 @@ them. [docs/workbench.md](docs/workbench.md) describes it. The G1 bridge offers 
   number, with direction, unit and offset for each joint.
 - Layouts and joint mappings, kept in the browser for each robot, with export and import as files.
 - While a recording is open in the workbench, a line above it says whose state and alerts the header shows.
+- With a bridge that serves topics only (ROS 2, in development), the page is the workbench alone: no drive panel, no G1 state and no false
+  alarm about it. It says when that bridge is silent or gone, how late the data comes on a slow link, how many messages were left out,
+  and which package is missing for a type.
 
 ### Fixed
 - A part of the page that cannot be loaded, as after an update of ROCO while the page was open, no longer leaves the page blank

@@ -6,6 +6,8 @@ interface TopicEntryProps {
   names: string[]
   /** What is shown, including names that have no publisher yet. */
   shown: ShownTopic[]
+  /** The bridge is there and has given its list. Without it no topic is listed, whatever its name. */
+  connected: boolean
   onShow: (topic: string) => void
   onHide: (topic: string) => void
 }
@@ -17,7 +19,7 @@ const REASONS = 'a typo in the name, a namespace (for example /robot1/…), a di
  * Type a topic name to show it. The box suggests the advertised names; a name that is not advertised is kept in a wanted list and
  * subscribed by itself when a publisher appears. It only asks to read: there is nothing here that publishes.
  */
-export function TopicEntry({ names, shown, onShow, onHide }: TopicEntryProps) {
+export function TopicEntry({ names, shown, connected, onShow, onHide }: TopicEntryProps) {
   const [value, setValue] = useState('')
   const [open, setOpen] = useState(false)
   const [active, setActive] = useState(-1)
@@ -117,15 +119,15 @@ export function TopicEntry({ names, shown, onShow, onHide }: TopicEntryProps) {
       <p id={hintId} className="text-xs text-ink-muted">A name the bridge does not list yet is kept and shown as soon as it appears. Nothing here publishes or commands the robot.</p>
 
       {waiting.length > 0 && (
-        <ul aria-label="Topics waiting for a publisher" className="flex flex-col gap-1.5">
+        <ul aria-label={connected ? 'Topics waiting for a publisher' : 'Topics waiting for the bridge'} className="flex flex-col gap-1.5">
           {waiting.map((s) => (
             <li key={s.topic} className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg border border-warn-line/60 bg-warn-soft/40 px-3 py-1.5 text-sm">
               <span className="font-mono text-ink break-all">{s.topic}</span>
-              <span className="text-warn-ink font-semibold">Waiting for a publisher</span>
+              <span className="text-warn-ink font-semibold">{connected ? 'Waiting for a publisher' : 'Waiting for the bridge'}</span>
               <button type="button" onClick={() => onHide(s.topic)} aria-label={`Stop waiting for ${s.topic}`} className="ml-auto rounded-md border border-line-bold bg-raised px-2 min-h-8 text-xs font-semibold text-ink hover:border-line-hot">
                 Stop waiting
               </button>
-              <p className="basis-full text-xs text-ink-soft">The bridge does not list it. Usual reasons: {REASONS}.</p>
+              <p className="basis-full text-xs text-ink-soft">{connected ? `The bridge does not list it. Usual reasons: ${REASONS}.` : 'No bridge lists topics to this page now. The topic is shown again when one does.'}</p>
             </li>
           ))}
         </ul>

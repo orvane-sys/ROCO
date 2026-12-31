@@ -86,11 +86,19 @@ Frame rate on that laptop, in a visible Chrome window drawn by its Intel graphic
 The table shows each topic's name, type and rate. Filter it by words in the name or type, by type, or to topics that have data.
 **Show** starts reading a topic, and up to 64 can be shown at once. The table draws the first 400 matches; filter to see others.
 
-- *Publishers* is always blank for now: neither source reports it.
+- *Publishers* is blank for a recording and for the G1 frame: neither says how many there are.
 - Each shown topic is read at up to 50 messages a second. A faster topic is thinned, in a recording too.
 
 With a bridge there are also a bandwidth and an age column, and **Show a topic by name**. A name nobody publishes yet stays as
 "Waiting for a publisher", with the usual reasons, and is shown when it appears.
+
+- A bridge measures the rate only of the topics you show. The others say "not measured until shown", and *Has data* keeps them.
+- When the bridge has no definition of a type, the row says which package is missing.
+- When a topic brings more than the bridge or the link lets through, the row counts the messages that were left out. The newest ones come.
+- On a link that is too slow, messages arrive late instead of not at all. From 1 s on the page says how late, the age includes it, and the
+  3D view says "Late values from topic …". The delay is measured against the quickest message since the connection began, because the
+  robot's clock and yours differ. A link that was slow from the beginning therefore looks quicker than it is.
+- A bridge that sends nothing at all for 3 s is reported as lost, and the page connects again by itself.
 
 ## Messages
 

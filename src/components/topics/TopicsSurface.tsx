@@ -7,8 +7,11 @@ import type { RecordingSource } from '../../topics/recordingSource'
 import { MAX_FIELDS } from '../../topics/fieldRing'
 import { isAngleField, type SeriesOptions } from '../../topics/series'
 import { applyLayout, layoutFromState, type Layout } from '../../topics/layouts'
+import { lateText } from '../../topics/dataDelay'
 import { modelKey } from '../../topics/mapping'
 import { HOSTED, telemetryService } from '../../services/telemetryStream'
+import { plural } from '../../utils/plural'
+import { shownAddress } from '../../utils/shownAddress'
 import type { ConnectionStatus } from '../../types/telemetry'
 import { collectDroppedFiles } from '../../utils/droppedFiles'
 import type { RobotProfile } from '../../config/robotRegistry'
@@ -44,7 +47,10 @@ interface TopicsSurfaceProps {
   quality: SceneQuality
   canPose: boolean
   onFilesDropped: (files: File[]) => void
-  onBack: () => void
+  /** The bridge reads ROS 2 topics through rclpy. */
+  rclpy: boolean
+  /** To the G1 monitor. Left out with a ROS 2 bridge, which has no G1 state to show there. */
+  onBack?: () => void
 }
 
 const fmtBytes = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${(n / 1024).toFixed(0)} kB`)
@@ -76,7 +82,7 @@ const noTransport = () => null
  * The topic workbench: the topics of a bridge that speaks protocol 2, or of a recording the user opens and plays. It is a separate surface
  * from the G1 monitor and loads only when it is opened. It reads; it has no way to publish or command anything.
  */
-export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanner, onRecordingOpen, initialFile, profile, status: feed, quality, canPose, onFilesDropped, onBack }: TopicsSurfaceProps) {
+export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanner, onRecordingOpen, initialFile, profile, status: feed, quality, canPose, onFilesDropped, rclpy, onBack }: TopicsSurfaceProps) {
   // one store (one second socket and one worker) per page address; the app keys this component by the address
   const store = useMemo(
     () =>
@@ -209,6 +215,7 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
   }
 
   const live = recording === null
+  const late = lateText(snap.delayMs)
   const notLoaded = rec.state.phase === 'failed' && rec.state.notLoaded ? rec.state.message : null
   // the reader and the decoder are the same file, so both can be missing: one message and one button for the two
   const needsReload = notLoaded ?? snap.decoderStopped
@@ -217,15 +224,15 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
   else if (recording && transport)
     status =
       recording.messageCount === null
-        ? `${recording.name}: reading the file; ${snap.channels.length} topics so far.`
-        : `${recording.name}: ${snap.channels.length} topics, ${recording.messageCount} messages over ${fmtSpan(transport.endNs - transport.startNs)} (${fmtBytes(recording.size)}).`
+        ? `${recording.name}: reading the file; ${plural(snap.channels.length, 'topic')} so far.`
+        : `${recording.name}: ${plural(snap.channels.length, 'topic')}, ${plural(recording.messageCount, 'message')} over ${fmtSpan(transport.endNs - transport.startNs)} (${fmtBytes(recording.size)}).`
   else if (rec.state.phase === 'opening') status = `Reading ${rec.state.name}… ${Math.round(rec.state.fraction * 100)} %`
   else if (rec.state.phase === 'failed') status = `${rec.state.name} could not be opened.${notLoaded ? '' : ` ${rec.state.message}`}`
   else if (sample) status = 'The sample recording is playing, so there is no bridge to ask for topics. Open a recording here, or leave the sample (Settings, Reconnect) to list a bridge\'s topics.'
   else if (snap.state === 'unsupported') status = snap.stateNote ?? 'This bridge does not list topics: it does not speak protocol 2.'
   else if (snap.state === 'reconnecting') status = `The bridge went away; trying again. ${snap.stateNote ?? ''}`.trim()
-  else if (snap.state === 'ready') status = `Connected to ${wsUrl}. ${snap.channels.length} topics listed.`
-  else status = `Connecting to ${wsUrl}…`
+  else if (snap.state === 'ready') status = `Connected to ${shownAddress(wsUrl)}. ${plural(snap.channels.length, 'topic')} listed.`
+  else status = `Connecting to ${shownAddress(wsUrl)}…`
 
   return (
     <>
@@ -255,18 +262,21 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
           <div className="flex flex-wrap items-center gap-3">
             <Layers className="w-6 h-6 text-accent" aria-hidden="true" />
             <h1 className="text-xl font-semibold text-ink">Topic workbench</h1>
-            <button
-              type="button"
-              onClick={onBack}
-              className="ml-auto inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
-            >
-              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-              G1 monitor
-            </button>
+            {onBack && (
+              <button
+                type="button"
+                onClick={onBack}
+                className="ml-auto inline-flex items-center gap-2 rounded-lg border border-line-bold bg-raised px-3 min-h-9 text-sm font-semibold text-ink hover:border-line-hot"
+              >
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+                G1 monitor
+              </button>
+            )}
           </div>
 
           <div className="rounded-xl border border-line bg-surface/80 p-3 flex flex-col gap-2">
             <p role="status" className="text-sm text-ink-soft break-words">{status}</p>
+            {late && <p role="status" className="text-sm text-warn-ink">The data reaches this page {late} late: the link or this computer cannot keep up. Stop a topic you do not need, first of all a large one.</p>}
             {needsReload && (
               <div className="p-3 rounded-lg bg-crit-soft/60 border border-crit-line/60 text-sm text-crit-ink">
                 <PartNotLoaded text={needsReload} inWorkbench />
@@ -306,7 +316,7 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
 
           {source && transport && <RecordingControls source={source} transport={transport} />}
           <LayoutMenu key={live ? 'bridge' : 'recording'} robotKey={robotKey} robotLabel={profile.name} capture={capture} apply={applySaved} onBuiltIn={onBack} />
-          {live && <TopicEntry names={names} shown={snap.shown} onShow={showTopic} onHide={(t) => store.hide(t)} />}
+          {live && <TopicEntry names={names} shown={snap.shown} connected={snap.state === 'ready'} onShow={showTopic} onHide={(t) => store.hide(t)} />}
           <FieldSearch channels={snap.channels} onPlot={plot} onInspect={inspect} />
           {note && <p role="status" className="text-sm text-warn-ink">{note}</p>}
           {snap.shown.length > 1 && (
@@ -359,6 +369,8 @@ export default function TopicsSurface({ sample, wsUrl, headerSource, sampleBanne
             channels={snap.channels}
             shown={snap.shown}
             live={live}
+            delayMs={snap.delayMs}
+            rclpy={rclpy}
             onShow={showTopic}
             onHide={(t) => active.hide(t)}
           />

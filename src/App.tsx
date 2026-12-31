@@ -184,6 +184,8 @@ export function App() {
     // Throttle React state updates to ~15 Hz (66 ms) to keep DOM diffing light, but always draw the last frame: after a replay
     // seek or pause nothing more arrives, so a frame dropped by the throttle would stay unshown (an old target beside a new angle).
     const unsubTelemetry = telemetryService.subscribeTelemetry((data) => {
+      // a robot model chosen while a ROS 2 bridge is watched: its resting pose is no robot state
+      if (telemetryService.getMonitorState().topicsOnly) return
       const wait = 66 - (performance.now() - lastRenderTime)
       if (wait <= 0) {
         window.clearTimeout(telemetryTimer)
@@ -220,6 +222,13 @@ export function App() {
     let lastMonitorRender = 0
     let monitorTimer: number | undefined
     const unsubMonitor = telemetryService.subscribeMonitor((m) => {
+      if (m.topicsOnly) {
+        // the robot that was watched before must not stay on the page, nor come back with the next bridge
+        window.clearTimeout(telemetryTimer)
+        telemetryTimer = undefined
+        pending = null
+        setTelemetry(null)
+      }
       const wait = 100 - (performance.now() - lastMonitorRender)
       window.clearTimeout(monitorTimer)
       const apply = () => {
@@ -286,18 +295,22 @@ export function App() {
 
   // Read-only bridge: no drive panel and no browser E-stop (it could not stop anything).
   const isMonitor = monitor.hello?.readOnly === true || telemetryService.isMonitorMode()
+  // a ROS 2 bridge has no G1 state: the workbench is all there is, and there is no way to the G1 monitor
+  const ros2 = monitor.topicsOnly ?? null
+  const isG1Monitor = isMonitor && !ros2
   const workspace: Workspace | null = isMonitor ? ui.workspace : null
   // posing the 3D view by hand is offered only while no live robot feed is on
   const canPose = poseAllowed({ status, source: monitor.hello?.source ?? null, sample: telemetryService.isSample() })
-  const showConnectScreen = !telemetry && !monitor.hello && (status === 'DISCONNECTED' || (status === 'CONNECTING' && sawDisconnect))
-  const showTopics = surface === 'topics'
+  const showConnectScreen = !ros2 && !telemetry && !monitor.hello && (status === 'DISCONNECTED' || (status === 'CONNECTING' && sawDisconnect))
+  const showTopics = surface === 'topics' || ros2 !== null
   // The drive page (TeleopControls, 50 Hz send loop) is mounted exactly when !isMonitor && !showConnectScreen. Opening the workbench would
   // unmount it with no stop sent, so the workbench is not offered then (header button and palette). Leaving it stays possible, and the
   // connect screen and every read-only session can open it. Read-only: ROCO never sends a command of its own to cover this.
   const canOpenWorkbench = isMonitor || showConnectScreen
   const [tourWasSeen] = useState(tourSeen)
   const tourDue = !tourWasSeen && !tourDismissed && !isImportOpen && isMonitor && monitor.hello !== null && !showConnectScreen && workspace === 'run'
-  const anyDialogOpen = isSettingsOpen || isHelpOpen || isImportOpen || isAppearanceOpen || isPaletteOpen || tourManual || tourDue
+  const tourOpen = !ros2 && (tourManual || tourDue)
+  const anyDialogOpen = isSettingsOpen || isHelpOpen || isImportOpen || isAppearanceOpen || isPaletteOpen || tourOpen
 
   const goToWorkspace = useCallback((w: Workspace, focus?: string) => {
     setSurface('g1')
@@ -413,6 +426,13 @@ export function App() {
       if (anyDialogOpen || e.repeat || e.ctrlKey || e.metaKey || e.altKey || isTypingTarget(document.activeElement)) return
       // Monitor only: in drive mode / would move the focus into the filter box, and the driving keys would type there.
       if (!isMonitor) return
+      if (ros2) {
+        if (e.key === '?') {
+          e.preventDefault()
+          setIsHelpOpen(true)
+        }
+        return
+      }
       if (e.key === '/') {
         e.preventDefault()
         goToWorkspace('analyze', 'joint-filter')
@@ -435,7 +455,7 @@ export function App() {
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [anyDialogOpen, isMonitor, goToWorkspace, toggleReplay, handleAcknowledgeAll])
+  }, [anyDialogOpen, isMonitor, ros2, goToWorkspace, toggleReplay, handleAcknowledgeAll])
 
   const handleSelectSlot = useCallback(
     (slot: number) => {
@@ -470,6 +490,11 @@ export function App() {
     setMcapFile(null)
     setSurface('g1')
   }, [])
+  // an open recording keeps the workbench on screen when another kind of bridge answers
+  const handleRecordingOpen = useCallback((open: boolean) => {
+    setWorkbenchRecording(open)
+    if (open) setSurface('topics')
+  }, [])
   const handleFilesDropped = useCallback((files: File[]) => {
     setIsSettingsOpen(false)
     setDroppedFiles(files)
@@ -478,7 +503,7 @@ export function App() {
 
   // Robot-side E-stop reported by a live bridge also counts as latched.
   const isEmergencyStopped = !isMonitor && (isEStopped || Boolean(telemetry?.emergencyStopped))
-  const isLinkLost = status === 'DISCONNECTED' && telemetry !== null
+  const isLinkLost = ros2 ? status === 'DISCONNECTED' || status === 'CONNECTING' : status === 'DISCONNECTED' && telemetry !== null
   const isWatchdogHalt = status === 'SAFETY_HALT' || isLinkLost
   const isSafetyHalt = isWatchdogHalt || isEmergencyStopped
 
@@ -487,12 +512,12 @@ export function App() {
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const list: PaletteCommand[] = []
-    if (isMonitor) {
+    if (isG1Monitor) {
       for (const w of WORKSPACES) list.push({ id: `ws-${w.id}`, group: 'Workspace', label: `${w.label}: ${w.hint}`, keywords: w.label, hint: w.key, run: () => goToWorkspace(w.id) })
       list.push({ id: 'alerts', group: 'Go to', label: 'Alerts', keywords: 'first-out critical warning', run: () => goToWorkspace('run', 'alerts') })
       list.push({ id: 'joint-filter', group: 'Go to', label: 'Filter the joint table', hint: '/', run: () => goToWorkspace('analyze', 'joint-filter') })
     }
-    for (const j of activeProfile.joints) {
+    for (const j of ros2 ? [] : activeProfile.joints) {
       list.push({
         id: `joint-${j.id}`,
         group: 'Joint',
@@ -504,13 +529,13 @@ export function App() {
         },
       })
     }
-    if (isMonitor) {
+    if (isG1Monitor) {
       list.push({ id: 'ack-all', group: 'Alerts', label: 'Acknowledge all active alerts', hint: 'A', keywords: 'seen ack', run: handleAcknowledgeAll })
       list.push({ id: 'unshelve', group: 'Alerts', label: 'Restore shelved warnings', keywords: 'shelve unshelve', run: () => unshelveAll() })
       if (soundSupported()) list.push({ id: 'sound', group: 'Alerts', label: ui.sound ? 'Alert sound: turn off' : 'Alert sound: turn on', keywords: 'sound audio beep tone critical', run: handleToggleSound })
       if (speechSupported()) list.push({ id: 'voice', group: 'Alerts', label: ui.speech ? 'Spoken alerts: turn off' : 'Spoken alerts: turn on', keywords: 'speech speak say voice', run: handleToggleSpeech })
     }
-    if (isMonitor) {
+    if (isG1Monitor) {
       list.push({ id: 'mark', group: 'Timeline', label: 'Add a mark here', hint: 'M', keywords: 'note flag bookmark', run: () => void addMarkNow() })
       list.push({ id: 'freeze', group: 'Plots', label: 'Freeze or resume the plots', keywords: 'pause hold unfreeze', run: () => (viewStore.get().frozen ? viewStore.unfreeze() : viewStore.freeze()) })
       for (const w of PLOT_WINDOWS) list.push({ id: `win-${w}`, group: 'Plots', label: `Plot window: ${w} s`, keywords: 'time span seconds', run: () => { setWindow(w); goToWorkspace('analyze') } })
@@ -523,13 +548,13 @@ export function App() {
     for (const n of TEXT_SCALES) list.push({ id: `text-${n}`, group: 'Text size', label: `${n}%`, keywords: 'font larger bigger', run: () => setTextScale(n) })
     for (const q of SCENE3D_PREFS) list.push({ id: `3d-${q.value}`, group: '3D view', label: q.label, keywords: 'quality performance fps off', run: () => setScene3d(q.value) })
     list.push({ id: 'reset-cols', group: 'Layout', label: 'Reset column widths', keywords: 'splitter resize', run: () => setSplit(layoutKey, null) })
-    if (surface === 'topics' || canOpenWorkbench) list.push({ id: 'topics', group: 'Open', label: surface === 'topics' ? 'G1 monitor' : 'Topic workbench', keywords: 'topics recording mcap ros fields plot', run: () => (surface === 'topics' ? handleLeaveWorkbench() : handleOpenWorkbench()) })
+    if (!ros2 && (surface === 'topics' || canOpenWorkbench)) list.push({ id: 'topics', group: 'Open', label: surface === 'topics' ? 'G1 monitor' : 'Topic workbench', keywords: 'topics recording mcap ros fields plot', run: () => (surface === 'topics' ? handleLeaveWorkbench() : handleOpenWorkbench()) })
     list.push({ id: 'display', group: 'Open', label: 'Display settings', run: () => setIsAppearanceOpen(true) })
     list.push({ id: 'settings', group: 'Open', label: 'Settings: connection, robot model, protocol', run: () => setIsSettingsOpen(true) })
     list.push({ id: 'help', group: 'Open', label: 'Help: every action, keys and words', keywords: 'keyboard shortcuts glossary', hint: '?', run: () => setIsHelpOpen(true) })
     list.push({ id: 'reconnect', group: 'Connection', label: 'Reconnect to the bridge', run: () => telemetryService.reconnect() })
     return list
-  }, [isMonitor, activeProfile, replay, layoutKey, surface, canOpenWorkbench, handleOpenWorkbench, handleLeaveWorkbench, ui.sound, ui.speech, goToWorkspace, toggleReplay, handleToggleSound, handleToggleSpeech, handleAcknowledgeAll])
+  }, [isMonitor, isG1Monitor, ros2, activeProfile, replay, layoutKey, surface, canOpenWorkbench, handleOpenWorkbench, handleLeaveWorkbench, ui.sound, ui.speech, goToWorkspace, toggleReplay, handleToggleSound, handleToggleSpeech, handleAcknowledgeAll])
 
   const twin = (
     <div
@@ -712,13 +737,13 @@ export function App() {
       <WorkspaceBar
         workspace={showTopics ? null : workspace}
         onWorkspace={goToWorkspace}
-        onOpenTopics={showTopics ? handleLeaveWorkbench : canOpenWorkbench ? handleOpenWorkbench : undefined}
+        onOpenTopics={ros2 ? undefined : showTopics ? handleLeaveWorkbench : canOpenWorkbench ? handleOpenWorkbench : undefined}
         topicsOpen={showTopics}
         onOpenPalette={() => setIsPaletteOpen(true)}
         onOpenHelp={handleOpenHelp}
         onOpenDisplay={() => setIsAppearanceOpen(true)}
         onOpenSettings={handleOpenSettings}
-        tools={
+        tools={ros2 ? undefined :
           <HeaderTools
             isMonitor={isMonitor}
             sound={ui.sound}
@@ -737,12 +762,16 @@ export function App() {
       {isSafetyHalt && (
         <div
           role="alert"
-          className="bg-crit-solid text-on-solid px-4 py-2 border-b border-crit flex items-center justify-between gap-3 text-sm font-semibold z-10 shadow-lg shadow-crit-soft/40"
+          className="bg-crit-solid text-on-solid px-4 py-2 border-b border-crit flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-sm font-semibold z-10 shadow-lg shadow-crit-soft/40"
         >
-          <div className="flex items-center gap-2">
+          <div className="flex min-w-0 flex-1 basis-56 items-center gap-2">
             <AlertTriangle className="w-5 h-5 shrink-0" aria-hidden="true" />
             <span>
-              {isEmergencyStopped
+              {ros2
+                ? isLinkLost
+                  ? 'Connection to the ROS 2 bridge lost, so its topics are not live. Retrying every 3 s.'
+                  : 'The ROS 2 bridge has sent nothing for over 3 s, so its topics are not live.'
+                : isEmergencyStopped
                 ? 'Emergency stop latched. Actuator drive is disabled.'
                 : isLinkLost
                 ? 'Connection to the bridge lost. The readings below are not live; retrying every 3 s.'
@@ -782,7 +811,7 @@ export function App() {
       {!(showTopics && workbenchRecording) && sampleBanner}
 
       {showTopics && (
-        <ErrorBoundary label="The topic workbench" onBack={handleLeaveWorkbench} mainId="topics" inWorkbench>
+        <ErrorBoundary label="The topic workbench" onBack={ros2 ? undefined : handleLeaveWorkbench} mainId="topics" inWorkbench>
           <Suspense
             fallback={
               <div role="status" className="flex-1 flex items-center justify-center text-sm text-ink-soft">
@@ -790,7 +819,7 @@ export function App() {
               </div>
             }
           >
-            <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} headerSource={headerSource(monitor, isMonitor)} sampleBanner={sampleBanner} onRecordingOpen={setWorkbenchRecording} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} onBack={handleLeaveWorkbench} />
+            <TopicsSurface key={wsUrl} sample={telemetryService.isSample()} wsUrl={wsUrl} headerSource={headerSource(monitor, isMonitor)} sampleBanner={sampleBanner} onRecordingOpen={handleRecordingOpen} initialFile={mcapFile} profile={activeProfile} status={status} quality={quality} canPose={canPose} onFilesDropped={handleFilesDropped} rclpy={ros2?.path === 'rclpy'} onBack={ros2 ? undefined : handleLeaveWorkbench} />
           </Suspense>
         </ErrorBoundary>
       )}
@@ -862,8 +891,8 @@ export function App() {
         </main>
       )}
 
-      {isHelpOpen && <ShortcutHelp onClose={handleCloseHelp} monitor={isMonitor} onTour={() => { setIsHelpOpen(false); setIsTourOpen(true) }} />}
-      {(tourManual || tourDue) && (
+      {isHelpOpen && <ShortcutHelp onClose={handleCloseHelp} monitor={isMonitor} topicsOnly={ros2 !== null} onTour={() => { setIsHelpOpen(false); setIsTourOpen(true) }} />}
+      {tourOpen && (
         <Tour
           onClose={() => {
             setIsTourOpen(false)
@@ -882,6 +911,7 @@ export function App() {
           onClose={() => setIsSettingsOpen(false)}
           onUpdateConfig={handleUpdateConfig}
           sample={monitor.hello?.demo !== undefined}
+          topicsOnly={ros2 !== null}
           onPlaySample={handlePlaySample}
           onReconnect={handleReconnect}
         />

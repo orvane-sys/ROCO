@@ -32,6 +32,7 @@ import {
   type SourceKind,
   type Unit,
 } from '../../topics/mapping'
+import { LATE_MS, lateText } from '../../topics/dataDelay'
 import { setTopicPose, stopTopicPose } from '../../topics/topicPose'
 import { downloadText, fileStamp } from '../../utils/download'
 import { loadPart } from '../../utils/loadPart'
@@ -143,7 +144,8 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
   // the sample that was still the newest after SILENT_MS
   const [stale, setStale] = useState<JointSample | null>(null)
   const silent = sample !== null && (inFile ? positionNs - sample.receiveNs > BigInt(SILENT_MS) * 1_000_000n : sample === stale)
-  const state = sample === null ? 'waiting' : silent ? 'silent' : 'live'
+  const late = snap.delayMs >= LATE_MS
+  const state = sample === null ? 'waiting' : silent ? 'silent' : late ? 'late' : 'live'
   const pose = useMemo(() => (inUse ? (sample ? poseFromSample(links, sample) : NO_VALUES) : null), [inUse, links, sample])
   useEffect(() => {
     if (pose && topic !== null) setTopicPose(profile.id, topic, pose, state)
@@ -324,7 +326,7 @@ export function MappingPanel({ store, snap, profile, status, quality, canPose, o
               </ErrorBoundary>
             </div>
           )}
-          <JointTable key={`${inFile ? 'file' : 'bridge'}|${topic}`} joints={joints} links={links} sample={sample} silent={silent} inFile={inFile} />
+          <JointTable key={`${inFile ? 'file' : 'bridge'}|${topic}`} joints={joints} links={links} sample={sample} silent={silent} delayMs={snap.delayMs} inFile={inFile} />
           <LinkEditor joints={joints} links={links} names={names} onChange={change} />
         </>
       )}
@@ -336,7 +338,7 @@ const cell = 'py-1 pr-3'
 const fmt = (v: number, slides: boolean | undefined) => (slides ? `${v.toFixed(4)} m` : `${v.toFixed(3)} rad`)
 
 /** Which joints move and why the others do not, and the order of the joints in the model against their order in the topic. */
-function JointTable({ joints, links, sample, silent, inFile }: { joints: readonly ModelJoint[]; links: readonly JointLink[]; sample: JointSample | null; silent: boolean; inFile: boolean }) {
+function JointTable({ joints, links, sample, silent, delayMs, inFile }: { joints: readonly ModelJoint[]; links: readonly JointLink[]; sample: JointSample | null; silent: boolean; delayMs: number; inFile: boolean }) {
   const shown = useThrottled(sample, TABLE_EVERY_MS)
   const names = shown?.names ?? NO_NAMES
   const coverage = useMemo(() => coverageOf(joints, links, shown), [joints, links, shown])
@@ -347,10 +349,10 @@ function JointTable({ joints, links, sample, silent, inFile }: { joints: readonl
         {!silent
           ? inFile && !shown
             ? 'The topic has no message in the seconds before this position.'
-            : coverageNote(coverage, shown)
+            : `${coverageNote(coverage, shown)}${shown && lateText(delayMs) ? ` These values are ${lateText(delayMs)} old, not the robot now.` : ''}`
           : inFile
             ? `The topic sent nothing for over ${SILENT_MS / 1000} s before this position. These are its last values.`
-            : `The topic has sent nothing for over ${SILENT_MS / 1000} s. These are its last values, not the robot now.`}
+            : `Nothing has come from the topic for over ${SILENT_MS / 1000} s. These are its last values, not the robot now.`}
       </p>
       {names.length > 0 && (
         <p className="break-words">

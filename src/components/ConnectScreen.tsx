@@ -4,6 +4,7 @@ import type { MonitorState } from '../types/monitor'
 import { HOSTED } from '../services/telemetryStream'
 import { ConnectionChecks } from './ConnectionChecks'
 import { connectionChecks } from '../utils/connectionChecks'
+import { shownAddress } from '../utils/shownAddress'
 import { StartScreen } from './StartScreen'
 
 interface ConnectScreenProps {
@@ -81,7 +82,7 @@ export function ConnectScreen({ monitor, wsUrl, connecting, sample, onRetry, onP
               <p role="status" className="text-sm text-ink-soft">{connecting ? 'Trying again…' : 'Retrying every 3 s.'}</p>
             ) : (
               <p role="status" className="text-sm text-ink-soft">
-                {connecting ? 'Trying' : 'Nothing answered at'} <span className="font-mono text-ink">{wsUrl}</span>
+                {connecting ? 'Trying' : 'Nothing answered at'} <span className="font-mono text-ink">{shownAddress(wsUrl)}</span>
                 {connecting ? '…' : '. Retrying every 3 s.'}
               </p>
             )}

@@ -134,6 +134,7 @@ export function sourceBadge(state: MonitorState): string | null {
  */
 export function headerSource(state: MonitorState, isMonitor: boolean): string {
   const h = state.hello
+  if (state.topicsOnly) return 'the ROS 2 bridge'
   if (!h || !isMonitor) return 'the bridge connection'
   if (h.demo) return 'the G1 sample recording'
   if (h.source === 'replay') return `the replay ${state.replay?.file ?? h.replay?.file ?? ''}`.trim()

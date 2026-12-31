@@ -232,9 +232,19 @@ export interface ReplayTimeline {
   states: { t: number; from: string | null; to: string; session: boolean }[]
 }
 
+/** A bridge that reads ROS 2 topics and has no G1 state: only the topic workbench has something to show. What its hello did not say is null. */
+export interface TopicsOnly {
+  domain: number | null
+  distro: string | null
+  rmw: string | null
+  path: 'native' | 'rclpy' | null
+}
+
 /** Everything the dashboard knows about a read-only bridge session. */
 export interface MonitorState {
   hello: BridgeHello | null
+  /** Set by the hello of a ROS 2 bridge; `hello` is null then. It stays while that bridge is away, until another kind of bridge answers or the address changes. */
+  topicsOnly?: TopicsOnly
   aux: AuxFrame | null
   fsm: {
     state: string | null

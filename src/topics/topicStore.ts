@@ -29,6 +29,8 @@ export interface ShownTopic {
   rateHz?: number
   forwarded: number
   droppedByRate: number
+  /** Left out by the bridge because the byte cap or the link had no room: a newer message took their place. */
+  droppedByLink: number
   oversize: number
   /** Dropped on this page because the worker had not taken the earlier ones. */
   droppedByPage: number
@@ -62,6 +64,8 @@ export interface TopicSnapshot {
   version: number
   state: SourceState
   stateNote: string | undefined
+  /** How old the data is when it reaches the page, ms. 0 for a recording. */
+  delayMs: number
   /** Sorted by topic name. */
   channels: ChannelInfo[]
   shown: ShownTopic[]
@@ -120,6 +124,7 @@ export class TopicStore {
   private snapshot: TopicSnapshot
   private state: SourceState = 'idle'
   private stateNote: string | undefined
+  private delayMs = 0
   private channels: ChannelInfo[] = []
   private shown = new Map<string, number>()
   private plotted = new Map<string, Set<string>>()
@@ -154,6 +159,7 @@ export class TopicStore {
       state: (s, note) => {
         this.state = s
         this.stateNote = note
+        this.delayMs = 0
         if (s === 'idle' || s === 'unsupported' || s === 'reconnecting') {
           this.stats.clear()
           this.traffic.clear()
@@ -182,6 +188,11 @@ export class TopicStore {
         this.rates = new Map(rates)
         this.stats.clear()
         for (const s of subs.values()) this.stats.set(s.topic, s)
+        this.changed()
+      },
+      delay: (ms) => {
+        if (ms === this.delayMs) return
+        this.delayMs = ms
         this.changed()
       },
       note: (text) => this.note(text),
@@ -242,6 +253,7 @@ export class TopicStore {
         rateHz: id === undefined ? undefined : this.rates.get(id),
         forwarded: s?.forwarded ?? 0,
         droppedByRate: s?.droppedByRate ?? 0,
+        droppedByLink: (s?.droppedByBytes ?? 0) + (s?.droppedByLag ?? 0),
         oversize: s?.oversize ?? 0,
         droppedByPage: sub ? (this.pending.droppedByPage.get(sub.id) ?? 0) : 0,
         decodeErrors: this.errorCount.get(topic) ?? 0,
@@ -253,6 +265,7 @@ export class TopicStore {
       version: ++this.version,
       state: this.state,
       stateNote: this.stateNote,
+      delayMs: this.delayMs,
       channels: this.channels,
       shown,
       plotted: [...this.plotted].flatMap(([topic, paths]) => [...paths].map((path) => ({ topic, path, key: `${topic}|${path}` }))),

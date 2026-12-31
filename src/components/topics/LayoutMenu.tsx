@@ -13,8 +13,8 @@ interface LayoutMenuProps {
   capture: (name: string) => Layout
   /** Makes the workbench show a layout. Returns a sentence about what could not be done, or ''. */
   apply: (layout: Layout) => string
-  /** Back to the G1 monitor (the built-in layout). */
-  onBuiltIn: () => void
+  /** Back to the G1 monitor (the built-in layout). Left out when the bridge has no G1 state to show there. */
+  onBuiltIn?: () => void
 }
 
 function storage(): LayoutStorage | null {
@@ -60,7 +60,7 @@ export function LayoutMenu({ robotKey, robotLabel, capture, apply, onBuiltIn }: 
 
   const doApply = () => {
     if (selected === BUILT_IN) {
-      onBuiltIn()
+      onBuiltIn?.()
       return
     }
     // read again now: another tab may have deleted it since the list was made
@@ -162,13 +162,13 @@ export function LayoutMenu({ robotKey, robotLabel, capture, apply, onBuiltIn }: 
         <label className="flex min-w-0 max-w-full items-center gap-2 text-sm text-ink-soft">
           Layout
           <select ref={list} value={selected} onChange={(ev) => setSelected(ev.target.value)} className={field}>
-            <option value={BUILT_IN}>G1 monitor (built in)</option>
+            <option value={BUILT_IN}>{onBuiltIn ? 'G1 monitor (built in)' : layouts.length ? 'Choose a layout' : 'None saved'}</option>
             {layouts.map((l) => (
               <option key={l.name} value={l.name}>{l.name}</option>
             ))}
           </select>
         </label>
-        <button type="button" onClick={doApply} className={button}>Apply</button>
+        <button type="button" onClick={doApply} disabled={selected === BUILT_IN && !onBuiltIn} className={button}>Apply</button>
         <button type="button" onClick={doExport} disabled={!current} className={button}>
           <Download className="w-4 h-4" aria-hidden="true" />
           Export

@@ -247,6 +247,8 @@ only the newest record of each sender stays in it. Nothing is replaced during th
 loses nothing. Of the `stats`, `replay` and `aux` texts only the newest waits, but an `aux` with `alertEvents` is never replaced,
 because each alert event is sent once.
 
+**The page's rule for a lost connection:** nothing at all for 3 s, `stats` included. The workbench then connects again, and so does the header's connection to a ROS 2 bridge. A page that was itself
+held up (busy, or the computer slept) starts the 3 s anew, because messages may wait unread.
 **Every frame is a sign of life, a part of a large message too.** A page that decides whether the connection is lost has to count
 all of them.
 

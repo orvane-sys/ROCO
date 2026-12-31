@@ -27,6 +27,8 @@ export interface SourceEvents {
   g1Frame?(frame: Uint8Array): void
   records(records: SourceRecord[]): void
   stats(rates: Map<number, number>, subscriptions: Map<number, SubscriptionStats & { topic: string }>): void
+  /** How old the data is when it reaches the page, in ms, about once a second (dataDelay.ts). */
+  delay?(ms: number): void
   /** A plain-words line for the user. Never a pop-up. */
   note(text: string): void
 }

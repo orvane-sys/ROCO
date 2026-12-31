@@ -22,6 +22,11 @@ const STATUS_LABEL: Record<ConnectionStatus, string> = {
   CONNECTING: 'Connecting…',
   DISCONNECTED: 'Disconnected',
 }
+const ROS2_STATUS_LABEL: Record<ConnectionStatus, string> = {
+  ...STATUS_LABEL,
+  LIVE: 'Live ROS 2 bridge',
+  SAFETY_HALT: 'ROS 2 bridge, silent',
+}
 
 interface SettingsDialogProps {
   profile: RobotProfile
@@ -34,12 +39,14 @@ interface SettingsDialogProps {
   onUpdateConfig: (config: { wsUrl: string }) => void
   /** The sample recording is playing. */
   sample: boolean
+  /** The bridge is a ROS 2 one: topics and no G1 state. */
+  topicsOnly: boolean
   onPlaySample: () => void
   onReconnect: () => void
 }
 
 /** Mounted only while open, so the input always starts from the saved address. */
-export function SettingsDialog({ profile, onSelectProfile, onImport, status, wsUrl, onClose, onUpdateConfig, sample, onPlaySample, onReconnect }: SettingsDialogProps) {
+export function SettingsDialog({ profile, onSelectProfile, onImport, status, wsUrl, onClose, onUpdateConfig, sample, topicsOnly, onPlaySample, onReconnect }: SettingsDialogProps) {
   const inputId = useId()
   const robotId = useId()
   const errorId = useId()
@@ -131,7 +138,9 @@ export function SettingsDialog({ profile, onSelectProfile, onImport, status, wsU
             </p>
           ) : (
             <p className="text-xs text-ink-muted mt-1.5">
-              Binary WebSocket stream (2092B LowState_ ArrayBuffer). Trips safety halt if packets cease &gt;250ms.
+              {topicsOnly
+                ? 'Topics of a ROS 2 bridge. When nothing comes for over 3 s, the page says so and connects again.'
+                : 'Binary WebSocket stream (2092B LowState_ ArrayBuffer). Trips safety halt if packets cease >250ms.'}
             </p>
           )}
         </div>
@@ -180,7 +189,7 @@ export function SettingsDialog({ profile, onSelectProfile, onImport, status, wsU
 
         <div className="bg-sunken/60 p-3 rounded-lg border border-line flex items-center justify-between text-sm">
           <span className="text-ink-soft">Current mode</span>
-          <span className="text-accent-ink font-semibold">{sample ? 'Sample recording, not a robot' : (STATUS_LABEL[status] ?? status)}</span>
+          <span className="text-accent-ink font-semibold">{sample ? 'Sample recording, not a robot' : ((topicsOnly ? ROS2_STATUS_LABEL : STATUS_LABEL)[status] ?? status)}</span>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 pt-1">

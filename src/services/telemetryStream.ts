@@ -31,6 +31,8 @@ import type {
 } from '../types/monitor'
 import { PLOT_SLOTS, PlotRing } from './plotRing'
 import { matchMotorSlots } from '../utils/motorMatch'
+import { topicsOnlyOf } from '../utils/ros2Bridge'
+import { BridgeSilence } from '../topics/silence'
 import { alertHistoryStore, alertScopeKey } from './alertHistoryStore'
 import { auxNeedsDraw, reduceAux, reduceFsm, reduceHello } from './monitorReducer'
 import { RecordedBridgeSocket } from './recordedBridge'
@@ -118,6 +120,8 @@ export class TelemetryStreamService {
 
   private lastPacketTimestamp: number = 0
   private lastBinaryTimestamp: number = 0
+  /** For a ROS 2 bridge, in place of the robot watchdog. */
+  private silence = new BridgeSilence(0)
   private watchdogTimer: ReturnType<typeof setInterval> | null = null
   private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -184,6 +188,7 @@ export class TelemetryStreamService {
     const urlChanged = newConfig.wsUrl && newConfig.wsUrl !== this.config.wsUrl
     this.config = { ...this.config, ...newConfig }
     if (urlChanged) {
+      this.forgetTopicsOnly()
       this.reconnect()
     }
   }
@@ -247,12 +252,12 @@ export class TelemetryStreamService {
   }
 
   /**
-   * Read-only session: the bridge said so in its hello, or the page was opened with ?monitor=1.
+   * Read-only session: the bridge said so in its hello, it is a ROS 2 bridge, or the page was opened with ?monitor=1.
    * Nothing but replay controls is ever sent, and the browser E-stop is not offered (it could not stop
    * anything: the real abort is in g1_ctrl).
    */
   public isMonitorMode(): boolean {
-    return this.monitorFromUrl || this.monitor.hello?.readOnly === true
+    return this.monitorFromUrl || this.monitor.hello?.readOnly === true || this.monitor.topicsOnly !== undefined
   }
 
   public getMonitorState(): MonitorState {
@@ -331,6 +336,29 @@ export class TelemetryStreamService {
     if (!a) return
     alertHistoryStore.add(a.scope, a.session, p.events)
     if (p.carry) alertHistoryStore.setCarry(a.scope, a.session, p.carry)
+  }
+
+  /** The first message of a connection: a ROS 2 bridge's hello turns the page into the workbench alone, anything else ends that. */
+  private meetBridge(data: unknown): void {
+    let hello: unknown = null
+    if (typeof data === 'string') {
+      try {
+        hello = JSON.parse(data)
+      } catch {
+        // not a hello
+      }
+    }
+    const topicsOnly = hello && typeof hello === 'object' && 'type' in hello && hello.type === 'hello' ? topicsOnlyOf(hello as Record<string, unknown>) : null
+    if (!topicsOnly) return this.forgetTopicsOnly()
+    // nothing of a robot that was watched before may stay
+    this.latestSnapshot = null
+    this.setNotice(null)
+    this.setMonitor({ topicsOnly })
+    if (this.isEmergencyStopped) this.setEmergencyStop(false)
+  }
+
+  private forgetTopicsOnly(): void {
+    if (this.monitor.topicsOnly) this.setMonitor({ topicsOnly: undefined })
   }
 
   private handleHello(hello: BridgeHello): void {
@@ -522,9 +550,12 @@ export class TelemetryStreamService {
 
   public connect(): void {
     this.cleanup()
-    this.setStatus('CONNECTING')
+    // a ROS 2 bridge that went silent stays silent on the page until a new connection brings something
+    const silent = this.monitor.topicsOnly !== undefined && this.status === 'SAFETY_HALT'
+    if (!silent) this.setStatus('CONNECTING')
     // a new bridge introduces itself again (or is not a read-only bridge at all)
-    if (this.monitor.hello || this.monitor.aux || this.monitor.replay) this.setMonitor(emptyMonitorState())
+    // (that the last one was a ROS 2 bridge is kept until this one speaks, so the page does not turn into a drive page in between)
+    if (this.monitor.hello || this.monitor.aux || this.monitor.replay) this.setMonitor({ ...emptyMonitorState(), topicsOnly: this.monitor.topicsOnly })
     this.plotRing.clear()
     this.lastBinaryTimestamp = 0
     this.heardFromBridge = false
@@ -536,7 +567,7 @@ export class TelemetryStreamService {
       // The sample comes over the network and may take a while; it reports its own failure.
       if (!this.sample) {
         this.connectTimeoutTimer = setTimeout(() => {
-          if (this.status === 'CONNECTING' && (!this.socket || this.socket.readyState !== WebSocket.OPEN)) {
+          if ((this.status === 'CONNECTING' || silent) && (!this.socket || this.socket.readyState !== WebSocket.OPEN)) {
             this.connectFailed()
           }
         }, this.config.connectTimeoutMs)
@@ -547,15 +578,24 @@ export class TelemetryStreamService {
           clearTimeout(this.connectTimeoutTimer)
           this.connectTimeoutTimer = null
         }
-        this.setStatus('LIVE')
+        if (!silent) this.setStatus('LIVE')
         this.lastPacketTimestamp = performance.now()
+        this.silence = new BridgeSilence(this.lastPacketTimestamp)
         // A recording has no link to lose, and a hidden tab's slow timers must not look like one.
         if (!this.sample) this.startWatchdog()
       }
 
       this.socket.onmessage = (event: MessageEvent) => {
+        const first = !this.heardFromBridge
         this.heardFromBridge = true
         this.lastPacketTimestamp = performance.now()
+        this.silence.heard(this.lastPacketTimestamp)
+        // what kind of bridge this is, its first message says: a ROS 2 bridge has no other message for this socket than a sign of life
+        if (first) this.meetBridge(event.data)
+        if (this.monitor.topicsOnly) {
+          if (this.status === 'SAFETY_HALT') this.setStatus('LIVE')
+          return
+        }
         const isBinary = event.data instanceof ArrayBuffer
         if (isBinary) this.lastBinaryTimestamp = this.lastPacketTimestamp
 
@@ -622,6 +662,8 @@ export class TelemetryStreamService {
             case 'timeline':
               if (Array.isArray(data.states)) this.setMonitor({ timeline: data as unknown as ReplayTimeline })
               return
+            case 'stats':
+              return // protocol v2, for the workbench
             case 'switch_profile':
               if (
                 typeof data.profileId === 'string' &&
@@ -682,6 +724,14 @@ export class TelemetryStreamService {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer)
     this.watchdogTimer = setInterval(() => {
       if (this.status !== 'LIVE' && this.status !== 'SAFETY_HALT') return
+      if (this.monitor.topicsOnly) {
+        if (this.silence.silent(performance.now())) {
+          this.setStatus('SAFETY_HALT')
+          // the bridge may be well and only this connection dead (the robot restarted, the Wi-Fi changed), which a socket does not notice
+          this.connect()
+        }
+        return
+      }
       const monitor = this.isMonitorMode()
       const replay = this.monitor.replay
       // A paused, seeking or finished replay sends no robot state on purpose.
@@ -921,6 +971,7 @@ export class TelemetryStreamService {
 
   public playSample(): void {
     this.sample = true
+    this.forgetTopicsOnly()
     this.cleanup()
     this.connect()
   }

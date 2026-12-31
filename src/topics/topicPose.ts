@@ -1,8 +1,8 @@
 // The pose a topic gives the 3D model, through the mapping the user chose. Only the view changes: nothing here reaches a bridge or a
 // robot. Posing by hand (utils/manualPose.ts) wins over it. The render loop reads it once a frame and applies it only when it changed.
 
-/** live: the values are new. silent: the topic stopped sending, these are its last ones. waiting: it has sent nothing yet. */
-export type TopicState = 'live' | 'silent' | 'waiting'
+/** live: the values are new. late: they come, but old, over a link that is too slow. silent: the topic stopped sending, these are its last ones. waiting: it has sent nothing yet. */
+export type TopicState = 'live' | 'late' | 'silent' | 'waiting'
 
 export interface TopicPose {
   profileId: string
@@ -49,7 +49,7 @@ export function getTopicPose(): TopicPose | null {
 export function topicPoseNote(profileId: string): string {
   if (pose?.profileId !== profileId) return ''
   if (pose.state === 'waiting') return `Waiting for topic ${pose.topic}`
-  return `${pose.state === 'silent' ? 'Last values from topic' : 'From topic'} ${pose.topic}`
+  return `${pose.state === 'silent' ? 'Last values from topic' : pose.state === 'late' ? 'Late values from topic' : 'From topic'} ${pose.topic}`
 }
 
 export function subscribeTopicPose(listener: () => void): () => void {

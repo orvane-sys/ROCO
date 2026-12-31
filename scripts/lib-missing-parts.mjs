@@ -629,7 +629,7 @@ export async function decoderStoppedCases({ browser, url, check }) {
       ok(await rig.reload(), 'the button reloads the page')
       await rig.live()
       await rig.openWorkbench()
-      ok(await rig.sees(/^Connected to .* 1 topics listed\.$/), 'with the file back, the workbench lists the topics after the reload')
+      ok(await rig.sees(/^Connected to .* 1 topic listed\.$/), 'with the file back, the workbench lists the topics after the reload')
       ok((await rig.reloads().count()) === 0, 'and has no message')
     })
     await on(browser, url, check, `${kind}, server down`, {}, async (rig, ok) => {

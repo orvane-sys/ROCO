@@ -1959,6 +1959,309 @@ const steady = (hz, seconds, ch = 1, over = {}) => Array.from({ length: Math.rou
   check(r.joints.names.join() === 'a' && r.latest.length === 2 && r.points[0].t.join() === '1' && r.errors.length === 0 && r.decoded === 2, 'decoder reset: only what came after it is sent, and what is shown stays shown')
 }
 
+// --- 6s. a ROS 2 bridge, a bridge that goes silent, and data that comes late -----------------------------------------------------
+// 6s.1 the hello of a ROS 2 bridge. It may come from any program, so every field is checked
+{
+  const real = new FakeV2Bridge({ ros2: {} }).hello()
+  const t = T.topicsOnlyOf(real)
+  check(JSON.stringify(t) === '{"domain":7,"distro":"humble","rmw":"rmw_cyclonedds_cpp","path":"native"}', `ROS 2 hello: what it says is read (${JSON.stringify(t)})`)
+  check(T.ros2Name(t) === 'Humble · domain 7', `ROS 2 hello: its name (${T.ros2Name(t)})`)
+  for (const source of ['robot', 'sim', 'replay', 'ROS2', 'ros2 ', undefined, null, 2, ['ros2'], { ros2: 1 }]) check(T.topicsOnlyOf({ ...real, source }) === null, `ROS 2 hello: source ${JSON.stringify(source)} is no ROS 2 bridge`)
+  check(T.topicsOnlyOf({ ...real, readOnly: false }) !== null, 'ROS 2 hello: readOnly false changes nothing, such a bridge never takes commands')
+  const empty = '{"domain":null,"distro":null,"rmw":null,"path":null}'
+  check(JSON.stringify(T.topicsOnlyOf({ source: 'ros2' })) === empty && T.ros2Name(T.topicsOnlyOf({ source: 'ros2' })) === '', 'ROS 2 hello: with no other field it is still one, without a name')
+  const long = 'x'.repeat(1e6)
+  for (const bad of [{ domain: '7', distro: 7, rmw: {}, path: 'other' }, { domain: -1, distro: '', rmw: [], path: null }, { domain: 233, distro: long, rmw: long, path: long }, { domain: 1.5, distro: '<b>x</b>', rmw: 'a b', path: ['native'] }, { domain: NaN, distro: 'a\u202eb', rmw: 'a\n', path: 1 }]) {
+    const got = JSON.stringify(T.topicsOnlyOf({ ...real, ...bad }))
+    check(got === empty, `ROS 2 hello: fields that are not what the protocol says are left out (${got.slice(0, 120)})`)
+  }
+  check(T.topicsOnlyOf({ ...real, domain: 0 }).domain === 0 && T.topicsOnlyOf({ ...real, domain: 232 }).domain === 232, 'ROS 2 hello: domain 0 and domain 232 are kept')
+}
+
+// 6s.2 how a silence is told
+{
+  const s = new T.BridgeSilence(0)
+  const looks = (from, to) => {
+    let any = false
+    for (let t = from; t <= to; t += 500) any = s.silent(t) || any
+    return any
+  }
+  check(!looks(500, 3000), 'silence: 3 s after the start nothing is said yet')
+  check(s.silent(3500), 'silence: after more than 3 s without a frame it is silent')
+  s.heard(3600)
+  check(!looks(4000, 6500), 'silence: a frame ends it')
+  check(s.silent(7000), 'silence: and it can come again')
+  const busy = new T.BridgeSilence(0)
+  busy.silent(500)
+  check(!busy.silent(60_000), 'silence: a page that was held up for a minute does not blame the bridge')
+  check(!busy.silent(60_500) && !busy.silent(63_000 - 1000) && !busy.silent(63_000), 'silence: it gives the bridge 3 s from then on')
+  check(busy.silent(63_500), 'silence: and then says it')
+}
+
+// 6s.3 how late the data is. `run` plays messages of a topic: [when the bridge got it (its clock), when it is here (the page's clock)], both ms
+{
+  const at = (ms) => BigInt(Math.round(ms * 1000)) * 1000n
+  /** One message every 50 ms for `seconds`, each `way(s)` ms under way, the bridge's clock `offset(s)` ms off; read every second. */
+  const run = (d, from, seconds, way, offset, sinceMs = 0) => {
+    const list = []
+    for (let i = 0; i < seconds * 20; i++) {
+      const sent = from + i * 50
+      list.push([sent + way((sent - from) / 1000), sent + offset((sent - from) / 1000)])
+    }
+    list.sort((a, b) => a[0] - b[0])
+    const reads = []
+    let next = 0
+    for (let t = from + 1000; t <= from + seconds * 1000; t += 1000) {
+      while (next < list.length && list[next][0] <= t) d.came(1, at(list[next][1]), list[next++][0], sinceMs)
+      reads.push(d.read(t))
+    }
+    return reads
+  }
+  const DAY = 86_400_000
+  for (const [name, off] of [['an hour ahead', 3.6e6], ['20 days behind', -20 * DAY], ['set to 2026', 1.79e12]]) {
+    const reads = run(new T.DataDelay(), 2 * DAY * 11, 20, () => 5, () => off)
+    check(Math.max(...reads) < 100, `delay: none on a quick link when the bridge's clock is ${name} (${Math.max(...reads).toFixed(0)} ms)`)
+  }
+  // a link that carries 8 of 10: the messages wait longer and longer
+  const slow = run(new T.DataDelay(), 1000, 30, (s) => 5 + s * 200, () => 5e8)
+  check(slow[29] > 3500 && slow[29] < 6500, `delay: a link that is too slow shows, after 30 s ${slow[29].toFixed(0)} ms`)
+  check(slow.every((v, i) => i === 0 || v >= slow[i - 1] - 1), 'delay: and it grows as the messages wait longer')
+  const d = new T.DataDelay()
+  run(d, 1000, 30, (s) => Math.min(6000, 5 + s * 300), () => 5e8)
+  const after = run(d, 37_000, 5, () => 5, () => 5e8)
+  check(after[1] < 100, `delay: gone within 2 s when the link is quick again (${after.map((x) => x.toFixed(0))})`)
+  const crowded = run(new T.DataDelay(), 1000, 40, (s) => (s < 10 ? 4000 : s < 25 ? 5 : 5 + Math.min(5000, (s - 25) * 900)), () => 5e8)
+  check(crowded[39] > 4000, `delay: a connection that begins on a crowded link learns the quick way later (${crowded[39].toFixed(0)} ms)`)
+  // the bridge's clock is set while the data comes
+  for (const [name, step] of [['forward by an hour', 3.6e6], ['back by an hour', -3.6e6], ['back by 5 s', -5000], ['forward by 5 s', 5000]]) {
+    const reads = run(new T.DataDelay(), 1000, 30, () => 5, (s) => 5e8 + (s >= 10 ? step : 0))
+    check(Math.max(...reads) < 1000, `delay: none is made up when the bridge's clock is set ${name} (${Math.max(...reads).toFixed(0)} ms)`)
+  }
+  // back by less than the time it is noticed after would be: the messages come every 50 ms, so 1.1 s is seen
+  const little = run(new T.DataDelay(), 1000, 30, () => 5, (s) => 5e8 - (s >= 10 ? 1100 : 0))
+  check(Math.max(...little) < 1000, `delay: nor when it is set back by 1.1 s (${Math.max(...little).toFixed(0)} ms)`)
+  // a link that keeps the order and carries only `speed` times what comes. It stands still for 2.5 s; what waited then is truly late, also in the first look after it
+  const stall = (speed, phase) => {
+    const link = new T.DataDelay()
+    let free = 0
+    const list = Array.from({ length: 1500 }, (_, i) => {
+      const sent = 1000 + phase + i * 20
+      const stood = sent >= 6000 && free < 8500 ? 8500 : 0
+      free = Math.max(sent, free, stood) + 20 / speed
+      return [free, sent]
+    })
+    let next = 0
+    let hidden = 0
+    let said = 0
+    let truth = [0, 0]
+    for (let t = 2000; t <= 30_000; t += 1000) {
+      let best = Infinity
+      for (; next < list.length && list[next][0] <= t; next++) {
+        best = Math.min(best, list[next][0] - list[next][1])
+        link.came(1, at(list[next][1] + 5e8), list[next][0], 0)
+      }
+      const v = link.read(t)
+      if (best < Infinity) truth = [truth[1], best]
+      if (Math.min(...truth) <= 1500) continue
+      if (v < 1000) hidden++
+      else said++
+    }
+    return { hidden, said }
+  }
+  for (const speed of [1, 1.1]) {
+    const all = Array.from({ length: 20 }, (_, i) => stall(speed, i))
+    check(all.every((x) => x.hidden === 0 && x.said > 0), `delay: after a stall of 2.5 s on a link with ${speed} times the speed it needs, late data is always said to be late (${all.reduce((n, x) => n + x.hidden, 0)} looks hid it, ${Math.min(...all.map((x) => x.said))} or more said it)`)
+  }
+  // the bridge lets the topics take turns: messages of two topics that waited 0.9 s for their turn come after newer ones of a third, and that is no clock set back
+  const turns = new T.DataDelay()
+  const inTurn = []
+  for (let i = 0; i < 600; i++) {
+    const here = 1000 + i * 50
+    const waits = 5 + Math.min(5000, i * 25)
+    turns.came(1, at(here - waits + 5e8), here, 0)
+    if (i % 10 === 0) for (const sub of [2, 3]) turns.came(sub, at(here - waits - 900 + 5e8), here + 1, 0)
+    if (i % 20 === 19) inTurn.push(turns.read(here + 2))
+  }
+  check(Math.min(...inTurn.slice(-5)) > 4000, `delay: topics that wait for their turn do not hide it (${inTurn.slice(-5).map((x) => x.toFixed(0))} ms)`)
+  // three senders on one topic: the bridge keeps the newest of each, so every 3 s one comes that is 2 s older than the message before it
+  const senders = new T.DataDelay()
+  const mixed = []
+  for (let i = 0; i < 1200; i++) {
+    const here = 1000 + i * 50
+    const waits = 5 + Math.min(3000, i * 15)
+    senders.came(1, at(here - waits - (i % 60 === 59 ? 2000 : 0) + 5e8), here, 0)
+    if (i % 20 === 19) mixed.push(senders.read(here + 1))
+  }
+  check(Math.min(...mixed.slice(-40)) > 2500 && Math.max(...mixed) < 3500, `delay: nor does a slow sender of the same topic (${Math.min(...mixed.slice(-40)).toFixed(0)} to ${Math.max(...mixed).toFixed(0)} ms)`)
+  // the clocks run at speeds 0.02 % apart
+  const drift = run(new T.DataDelay(), 1000, 3600, () => 5, (s) => 5e8 - s * 0.2)
+  check(Math.max(...drift) < 100, `delay: none after an hour of clocks that run apart (${Math.max(...drift).toFixed(0)} ms)`)
+  // one late burst: nothing for 2.8 s, then what waited comes within a second, so one look sees only late messages
+  const burst = run(new T.DataDelay(), 1000, 20, (s) => (s >= 10 ? Math.max(5, (12.8 + (s - 10) * 0.2 - s) * 1000) : 5), () => 5e8)
+  check(Math.max(...burst) < 1000, `delay: one late burst says nothing (${Math.max(...burst).toFixed(0)} ms)`)
+  // a kept (latched) message is old on purpose: two topics are shown after 8 quiet seconds, each with a message that is some seconds old
+  const kept = new T.DataDelay()
+  run(kept, 100_000, 5, () => 5, () => 5e8)
+  const keptReads = [[2, 109_000, 113_000], [3, 109_500, 114_000]].map(([sub, received, asked]) => {
+    kept.came(sub, at(5e8 + received), asked + 100, asked)
+    return kept.read(asked + 200)
+  })
+  check(Math.max(...keptReads) < 100, `delay: a message the bridge had kept from before the page asked is not late (${keptReads.map((x) => x.toFixed(0))} ms)`)
+  // one large message that is long under way: its first part tells the way
+  const big = new T.DataDelay()
+  for (let i = 0; i < 6; i++) {
+    const sent = 1000 + i * 2500
+    big.began(at(sent + 5e8), sent + 5)
+    big.came(1, at(sent + 5e8), sent + 2300, 0)
+    big.read(sent + 2400)
+  }
+  check(big.read(16_000) > 2000 && big.read(16_000) < 2600, `delay: a large message that takes 2.3 s to come is 2.3 s late (${big.read(16_000).toFixed(0)} ms)`)
+  // no message any more: after 10 s there is nothing to say
+  const gone = new T.DataDelay()
+  run(gone, 1000, 30, (s) => 5 + s * 200, () => 5e8)
+  const wasLate = gone.read(31_500) > 3000
+  check(wasLate && gone.read(45_000) === 0, `delay: forgotten 10 s after the last message (${wasLate}, ${gone.read(45_000)})`)
+  check(T.shownAddress('ws://r:8765/?a=1&token=s3cret&b=2') === 'ws://r:8765/?a=1&token=…&b=2' && T.shownAddress('ws://r:8765/?token=s3cret') === 'ws://r:8765/?token=…' && T.shownAddress('ws://r:8765') === 'ws://r:8765', 'an address is shown without its token')
+  check([0, 999, 1000, 2999, 3000, 7000, 59_999, 1e9].map(T.lateText).join('|') === '||over 1 s|over 2 s|over 3 s|over 5 s|over 30 s|over 60 s', 'delay: said in steps')
+}
+
+// 6s.4 what the bridges tell about a topic, and rates that come only with stats
+{
+  const adv = T.parseServerMessage(JSON.stringify({ type: 'advertise', channels: [{ ...chan(1, '/a'), publishers: 2 }, { ...chan(2, '/b', { schema: '' }), publishers: -1, schemaError: 'x'.repeat(2000) }, { ...chan(3, '/c'), publishers: '3', schemaError: 5 }] }))
+  const [a, b2, c] = adv.channels
+  check(a.publishers === 2 && a.schemaError === undefined && b2.publishers === undefined && b2.schemaError.length === 300 && c.publishers === undefined && c.schemaError === undefined, 'advertise: publishers and schemaError are read only as what the protocol says, and a long reason is cut')
+  const st = T.parseServerMessage('{"type":"stats","channels":[],"subscriptions":[{"id":1,"forwarded":10,"droppedByRate":2,"droppedByBytes":3,"droppedByLag":4},{"id":2,"droppedByBytes":"x"}]}')
+  check(st.subscriptions[0].droppedByBytes === 3 && st.subscriptions[0].droppedByLag === 4 && st.subscriptions[1].droppedByBytes === 0 && st.subscriptions[1].droppedByLag === 0, 'stats: what the bridge left out for the byte cap and for a busy link')
+}
+{
+  const { fake, store, snap, client } = rig({ protocols: undefined, ros2: {}, channels: [chan(1, '/a', { rateHz: 30, extra: { publishers: 1 } }), chan(2, '/b', { rateHz: 10, extra: { publishers: 1 } })] })
+  const rate = (topic) => snap().channels.find((c) => c.topic === topic)?.rateHz
+  store.open()
+  check(await until(() => snap().state === 'ready' && snap().channels.length === 2), 'ROS 2 bridge: the workbench gets its topics')
+  check(rate('/a') === undefined && rate('/b') === undefined, 'ROS 2 bridge: no rate is known before a topic is shown')
+  store.show('/a')
+  check(await until(() => rate('/a') === 30) && rate('/b') === undefined, 'ROS 2 bridge: the rate of the shown topic comes with the stats, and only that')
+  fake.advertise([chan(1, '/a', { rateHz: 30, extra: { publishers: 2 } })])
+  check(await until(() => snap().channels.find((c) => c.topic === '/a')?.publishers === 2) && rate('/a') === 30, 'ROS 2 bridge: another publisher changes the count, and the rate stays')
+  fake.stats(client(), [{ id: 1, rateHz: 30 }], [{ id: 1, forwarded: 9, droppedByRate: 0, droppedByBytes: 5, droppedByLag: 6, oversize: 0 }])
+  check(await until(() => snap().shown[0]?.droppedByLink === 11), 'ROS 2 bridge: messages left out for the byte cap and for a busy link are counted together')
+  fake.stats(client(), [], [])
+  check(await until(() => rate('/a') === undefined), 'ROS 2 bridge: a rate that is not in the stats any more is not shown any more')
+  client().stats = null
+  check(await until(() => rate('/a') === 30), 'ROS 2 bridge: and comes back with them')
+  store.hide('/a')
+  check(await until(() => rate('/a') === undefined && snap().channels.length === 2), 'ROS 2 bridge: a topic that is hidden has no rate any more, because nobody measures it')
+  check(fake.badFrames().length === 0, 'ROS 2 bridge: only the five message types were sent')
+  store.dispose()
+}
+
+// 6s.5 a connection that stays open and says nothing; at the same time one that has only parts of a large message, which is alive, and
+// one whose large messages take 1.5 s to come, which is late
+{
+  const hung = rig({ ros2: {} })
+  const parts = rig({ ros2: {}, channels: [chan(1, '/big', { type: 'check/Raw', schema: 'uint8[] data\n' })] })
+  const slow = rig({ ros2: {}, channels: [chan(1, '/big', { type: 'check/Raw', schema: 'uint8[] data\n' })] })
+  for (const r of [hung, parts, slow]) r.store.open()
+  for (const r of [parts, slow]) r.store.show('/big')
+  check(await until(() => hung.snap().state === 'ready' && [parts, slow].every((r) => r.client()?.subs.size === 1)), 'silence: the connections are ready')
+  clearInterval(parts.fake.timer) // no stats: only the parts come
+  hung.fake.quiet = true
+  const began = performance.now()
+  const big = T.encode('uint8[] data\n', { data: new Uint8Array(65536 * 30) })
+  const list = encodeParts({ sub: 1, ns: NS(1), payload: big })
+  let lostAfter = 0
+  let stayed = true
+  let onItsWay = []
+  while (performance.now() - began < 4400) {
+    const part = list.shift()
+    if (part) parts.fake.binary(parts.client(), part)
+    if (!onItsWay.length) onItsWay = encodeParts({ sub: 1, ns: NS((performance.now() + 5e8) / 1000), payload: big.subarray(0, 65536 * 10) })
+    slow.fake.binary(slow.client(), onItsWay.shift())
+    if (!lostAfter && hung.snap().state === 'reconnecting') lostAfter = performance.now() - began
+    stayed &&= parts.snap().state === 'ready'
+    await sleep(150)
+  }
+  check(lostAfter > 1900 && hung.fake.sockets[0].readyState === 3, `silence: a bridge that hangs is given up on, and its socket closed (${lostAfter.toFixed(0)} ms)`)
+  check(hung.snap().stateNote === 'Nothing came from it for over 3 s.', `silence: the page says why, also while it tries again (${hung.snap().stateNote})`)
+  check(stayed && parts.fake.clients.length === 1, 'silence: a bridge that sends a large message in parts, and nothing else for over 4 s, is not given up on')
+  check(slow.snap().delayMs > 1000 && slow.snap().delayMs < 2500, `late data: a large message that takes 1.5 s to come is late (${slow.snap().delayMs.toFixed(0)} ms)`)
+  slow.store.dispose()
+  hung.fake.quiet = false
+  check(await until(() => hung.snap().state === 'ready' && hung.snap().channels.length === 2, 6000), 'silence: when the bridge speaks again its topics are back')
+  check(hung.snap().stateNote === undefined, 'silence: and the reason is gone')
+  hung.store.dispose()
+  parts.store.dispose()
+}
+
+// 6s.6 late data end to end: messages stamped by a clock that is off, first on time, then waiting longer and longer
+{
+  const { fake, store, snap, client } = rig({ ros2: {} }, { backoff: [500] })
+  store.open()
+  store.show('/a')
+  check(await until(() => client()?.subs.size === 1), 'late data: subscribed')
+  const t0 = performance.now()
+  const send = (lateMs) => fake.publish('/a', X(1), NS((performance.now() - t0 - lateMs) / 1000 + 5e6))
+  for (let i = 0; i < 12; i++) {
+    send(0)
+    await sleep(100)
+  }
+  check(snap().delayMs < 1000, `late data: none while it comes on time (${snap().delayMs.toFixed(0)} ms)`)
+  let late = 0
+  const end = performance.now() + 9000
+  for (const from = performance.now(); performance.now() < end && snap().delayMs < 1500; await sleep(100)) {
+    late = performance.now() - from
+    send(late)
+  }
+  check(snap().delayMs >= 1500 && snap().delayMs < late + 500, `late data: the page knows how old it is (${snap().delayMs.toFixed(0)} ms of ${late.toFixed(0)})`)
+  fake.sockets[0].drop()
+  check(await until(() => snap().state === 'reconnecting') && snap().delayMs === 0, `late data: said no more once the connection is lost (${snap().state}, ${snap().delayMs.toFixed(0)} ms)`)
+  store.dispose()
+}
+
+// 6s.7 a new connection has a bridge with another clock; and a G1 frame that comes late counts like a topic
+{
+  const next = rig({ ros2: {} })
+  next.store.open()
+  next.store.show('/a')
+  check(await until(() => next.client()?.subs.size === 1), 'late data, another bridge: subscribed')
+  const send = (topic, behindMs) => next.fake.publish(topic, X(1), NS((performance.now() - behindMs) / 1000 + 5e6))
+  send('/a', 0)
+  // another topic takes the first subscription number of the next connection, so only a clock that was kept could tell them apart
+  next.store.hide('/a')
+  next.store.show('/b')
+  check(await until(() => next.client().subs.size === 1 && next.client().subs.has(2)), 'late data, another bridge: the other topic is shown')
+  send('/b', 0)
+  check(await until(() => next.snap().shown[0]?.topic === '/b' && next.snap().shown[0].bytes > 0), 'late data, another bridge: its message is here')
+  next.fake.sockets[0].drop()
+  check(await until(() => next.fake.clients.length === 2 && next.client().subs.has(1)), 'late data, another bridge: connected again')
+  const g1 = rig()
+  g1.store.open()
+  g1.store.show('G1 frame')
+  check(await until(() => g1.snap().state === 'ready'), 'late data, G1 frame: the bridge is ready')
+  const from = performance.now()
+  let most = 0
+  let g1Late = 0
+  let g1Tick = 0
+  while (performance.now() - from < 3500) {
+    send('/b', 1500)
+    // the frames wait longer and longer: each was read when the first one was
+    g1.fake.binary(g1.client(), encodeBatch([{ sub: 0, ns: NS(from / 1000 + 5e6 + g1Tick * 1e-6), payload: g1Frame(++g1Tick) }]))
+    for (const r of [next, g1]) r.fake.stats(r.client(), [], [])
+    await sleep(100)
+    most = Math.max(most, next.snap().delayMs)
+    g1Late = g1.snap().delayMs
+  }
+  check(next.snap().shown[0]?.topic === '/b' && most < 1000, `late data, another bridge: its clock is 1.5 s behind that of the one before, and nothing is late (${most.toFixed(0)} ms)`)
+  check(g1Late > 2000 && g1Late < 5000, `late data, G1 frame: said for it too (${g1Late.toFixed(0)} ms)`)
+  next.store.dispose()
+  g1.store.dispose()
+}
+{
+  const note = (state) => (T.setTopicPose('g1', '/js', new Map([['a', 1]]), state), T.topicPoseNote('g1'))
+  check(note('late') === 'Late values from topic /js' && note('live') === 'From topic /js', 'late data: the 3D view does not call late values the robot now')
+  T.stopTopicPose()
+}
+
 // --- 7. the read-only promise ------------------------------------------------------------------------------------------------
 {
   const all = fakes.flatMap((f) => f.allFrames())

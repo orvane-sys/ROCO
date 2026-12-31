@@ -1,4 +1,5 @@
 import type { MonitorState } from '../types/monitor'
+import { shownAddress } from './shownAddress'
 
 export interface ConnectionCheck {
   id: 'bridge' | 'lowstate' | 'ctrl'
@@ -25,7 +26,7 @@ export function connectionChecks(monitor: MonitorState, bridgeUrl: string): Conn
       id: 'bridge',
       label: 'Bridge',
       ok: hello !== null,
-      text: hello ? `Connected (${hello.bridge}, ${hello.source})` : `Nothing answers at ${bridgeUrl}. Start the bridge (see below).`,
+      text: hello ? `Connected (${hello.bridge}, ${hello.source})` : `Nothing answers at ${shownAddress(bridgeUrl)}. Start the bridge (see below).`,
     },
     {
       id: 'lowstate',
