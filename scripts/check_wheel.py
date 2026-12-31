@@ -19,7 +19,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PAGE = os.path.join(ROOT, "scripts", "roco_page")
 
 PROBE = """
-import os, roco_page, roco_launcher, roco_record, roco_v2
+import importlib.util, os, roco_page, roco_launcher, roco_record, roco_ros2, roco_v2
 page = os.path.dirname(roco_page.__file__)
 assert os.path.isfile(os.path.join(page, "index.html")), "the wheel has no page"
 assert os.path.isfile(os.path.join(page, "demo", "g1-sample.rocodemo.gz")), "the wheel has no sample recording"
@@ -29,6 +29,9 @@ for name in ("LICENSE", "THIRD-PARTY-LICENSES.md"):
 assert roco_launcher.find_dist() == page, "the launcher does not find the packed page"
 assert roco_record.LS_COLS[:2] == ["t", "unix_t"], "the wheel's recorder does not import"
 assert roco_v2.PART_BYTES == 65536, "the wheel's protocol v2 does not import"
+assert os.path.isfile(roco_launcher.ROS2_BRIDGE) and roco_ros2.__file__ == roco_launcher.ROS2_BRIDGE, "the wheel's launcher does not find its ROS 2 bridge"
+for name in ("pub", "check_ros2", "ros2_test_pub", "tools"):
+    assert importlib.util.find_spec(name) is None, f"the wheel has {name}, which publishes or is a test"
 print("the wheel has the page, the sample, the models and the licences, and the launcher finds them")
 """
 
@@ -75,6 +78,7 @@ def main() -> int:
         run(os.path.join(bindir, "python"), "-I", "-c", PROBE)
         run(os.path.join(bindir, "roco-dds-bridge"), "--help")
         run(os.path.join(bindir, "roco"), "--self-test")
+        run(os.path.join(bindir, "python"), "-I", "-c", "import roco_ros2, sys; sys.exit(not roco_ros2.run_self_test())")
     print("check_wheel: OK")
     return 0
 

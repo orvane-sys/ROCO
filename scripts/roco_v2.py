@@ -532,18 +532,20 @@ class Hub:
         """The ids of the listed topics that a page shows. The source reads these and no others."""
         return {c.id for c in (self.topics.get(t) for t in self._subs) if c is not None and c.live}
 
-    def push(self, cid: int, recv_ns: int, payload: bytes, sender: Hashable = None):
-        """One message of a topic. `sender` is any value that tells its senders apart, or None when that is not known."""
+    def push(self, cid: int, recv_ns: int, payload: bytes, sender: Hashable = None, latched: bool = True):
+        """One message of a topic. `sender` is any value that tells its senders apart, or None when that is not known. `latched` False: on
+        a transient_local topic, this one is from a publisher that is not latched."""
         c = self.topics.get(self._topic_of.get(cid, ""))
         if c is None or c.id != cid or not c.live:
             return
         c.count += 1
+        latched = c.transient and latched
         t = self._last_t = recv_ns / 1e9
         now = self.clock()
         if not c.marks:
             c.marks.append((now, c.count))
-        rec = Record(None, sender, recv_ns, payload, c.transient, now)
-        if c.transient and len(payload) <= RECORD_BYTES:
+        rec = Record(None, sender, recv_ns, payload, latched, now)
+        if latched and len(payload) <= RECORD_BYTES:
             c.latched.put(rec, c.publishers, last=True)
             while c.latched.bytes > LATCHED_BYTES:
                 c.latched.cut = True
@@ -554,7 +556,7 @@ class Hub:
         for st, sub in self._subs.get(c.topic, ()):
             if len(payload) > RECORD_BYTES:
                 sub.oversize += 1
-            elif c.transient or self._gate(sub, sender, c, t).passes(t):
+            elif latched or self._gate(sub, sender, c, t).passes(t):
                 self._offer(st, rec._replace(sub=sub), c)
             else:
                 sub.dropped_rate += 1
@@ -966,8 +968,8 @@ class _Sim:
                                        "qos": {"reliability": "reliable", "durability": "transient_local" if latched else "volatile"},
                                        "publishers": publishers}])[0]
 
-    def push(self, cid, size, tag=0, sender="a"):
-        self.hub.push(cid, round(self.now * 1e9), _payload(tag, size), sender)
+    def push(self, cid, size, tag=0, sender="a", latched=True):
+        self.hub.push(cid, round(self.now * 1e9), _payload(tag, size), sender, latched)
 
 
 @functools.lru_cache(maxsize=32)                # few, because some are large
@@ -1550,6 +1552,17 @@ def _test_channels(check):
     third.show(static, 1)
     sim.run(1)
     check(sorted(g[3] for g in third.got) == [*range(1, 12), 102], "a third client gets the newest of each, once")
+    fast = sim.client()
+    fast.show(static, 1, 5)
+    for i in range(100):
+        sim.at(sim.now + i / 100, lambda i=i: sim.push(static, 200, 1000 + i, (99, b"moving"), latched=False))
+    sim.run(2)
+    moving = [g[3] for g in fast.got if g[3] >= 1000]
+    after = sim.client()
+    after.show(static, 1)
+    sim.run(1)
+    check(4 <= len(moving) <= 7 and sorted(g[3] for g in after.got) == [*range(1, 12), 102],
+          f"a publisher on that topic that is not latched keeps to the page's 5 Hz ({len(moving)} in 1 s), and a later page gets the latched ones only")
     sim.hub.reader_closed(static)
     fourth = sim.client()
     fourth.show(static, 1)

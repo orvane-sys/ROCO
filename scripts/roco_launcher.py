@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""ROCO launcher: starts the read-only DDS bridge and serves the built page on this PC, then prints the address.
+"""ROCO launcher: starts a read-only bridge and serves the built page on this PC, then prints the address.
 
     scripts/roco sim                 simulator on this PC (unitree_mujoco and g1_ctrl on the loopback interface)
     scripts/roco robot enp2s0        the real robot, on the wired interface that reaches it
+    scripts/roco ros2                the topics of any ROS 2 robot, in a terminal where ROS 2 is sourced
     scripts/roco replay <path>       a g1_record folder or zip (optionally <zip>:<prefix>)
     scripts/roco demo                the sample recording that ships with the page: no robot, no simulator, no bridge
     scripts/roco record lo my_run    record rt/lowstate and rt/lowcmd to CSV files that replay plays (no page, no bridge)
@@ -29,6 +30,7 @@ sys.path.insert(0, HERE)            # as roco_record: python -I leaves the scrip
 import roco_common  # noqa: E402
 ROOT = os.path.dirname(HERE)
 BRIDGE = os.path.join(HERE, "roco_dds_bridge.py")
+ROS2_BRIDGE = os.path.join(HERE, "roco_ros2.py")
 LOOPBACK = "127.0.0.1"
 
 
@@ -59,14 +61,20 @@ def page_url(web_port: int, bridge_port: int, token=None) -> str:
 def bridge_command(args) -> list:
     # --page-port makes the bridge print the address of this page, not the dev server's
     # --exit-with-stdin: the bridge stops when this launcher is gone, even after a kill -9 (its stdin is our pipe)
-    cmd = [sys.executable, BRIDGE, "--port", str(args.port), "--page-port", str(args.web_port), "--exit-with-stdin"]
-    if args.mode == "replay":
+    script = ROS2_BRIDGE if args.mode == "ros2" else BRIDGE
+    cmd = [sys.executable, script, "--port", str(args.port), "--page-port", str(args.web_port), "--exit-with-stdin"]
+    if args.mode == "ros2":
+        if args.path:
+            cmd += ["--path", args.path]
+        if args.topics:
+            cmd += ["--topics", *args.topics]
+    elif args.mode == "replay":
         cmd += ["--replay", args.target]
     elif args.mode == "robot":
         cmd += ["--iface", args.target, "--source", "robot"]
     else:
         cmd += ["--iface", args.iface]
-    if args.deploy_dir:
+    if getattr(args, "deploy_dir", None):
         cmd += ["--deploy-dir", args.deploy_dir]
     if getattr(args, "ctrl_log", None):
         cmd += ["--ctrl-log", args.ctrl_log]
@@ -162,6 +170,9 @@ def parse(argv):
     sim.add_argument("--iface", default="lo", help="DDS interface (default lo)")
     robot = sub.add_parser("robot", help="the real robot")
     robot.add_argument("target", metavar="IFACE", help="wired interface that reaches the robot, e.g. enp2s0")
+    ros2 = sub.add_parser("ros2", help="the topics of any ROS 2 robot (read-only)")
+    ros2.add_argument("--topics", nargs="+", default=None, metavar="GLOB", help="list only these topics, e.g. /tf '/camera/*' (default: all)")
+    ros2.add_argument("--path", choices=["native", "rclpy"], default=None, help="how to read (default: native where it works)")
     replay = sub.add_parser("replay", help="a g1_record recording")
     replay.add_argument("target", metavar="PATH", help="folder or zip (optionally <zip>:<prefix>)")
     demo = sub.add_parser("demo", help="the sample recording, with no robot and no bridge")
@@ -173,10 +184,11 @@ def parse(argv):
     rec.add_argument("--domain", type=int, default=None, help="DDS domain id (default 0)")
     rec.add_argument("--prefix", default=None, help="file name prefix (default rec_<date>_<time>)")
     rec.add_argument("--duration", type=float, default=None, metavar="S", help="stop after S seconds (default: run until Ctrl+C)")
-    for p in (sim, robot, replay):
+    for p in (sim, robot, ros2, replay):
         p.add_argument("--port", type=int, default=8765, help="bridge WebSocket port (default 8765)")
         p.add_argument("--web-port", type=int, default=8780, help="port the page is served on (default 8780)")
         p.add_argument("--open", action="store_true", help="open the page in the default browser")
+    for p in (sim, robot, replay):
         p.add_argument("--deploy-dir", default=None, metavar="DIR",
                        help="g1_ctrl's deploy folder (default: $ROCO_DEPLOY_DIR, else ~/unitree_rl_mjlab/deploy_lock if it exists, "
                             "else ~/unitree_rl_mjlab/deploy)")
@@ -184,6 +196,7 @@ def parse(argv):
         p.add_argument("--ctrl-log", default=None, metavar="FILE",
                        help="g1_ctrl's log, for the controller state (default: robots/g1/log/log.txt in the deploy folder)")
         p.add_argument("--domain", type=int, default=None, help="DDS domain id (default 0)")
+    ros2.add_argument("--domain", type=int, default=None, help="DDS domain id (default: $ROS_DOMAIN_ID, else 0)")
     ap.add_argument("--self-test", action="store_true")
     return ap, ap.parse_args(argv)
 
@@ -302,6 +315,12 @@ def self_test() -> bool:
     _, a = parse(["robot", "enp2s0"])
     check("--domain" not in bridge_command(a) and "--domain" not in bridge_command(parse(["sim"])[1]),
           "and not otherwise (the bridge's default, 0)")
+    _, a = parse(["ros2"])
+    check(bridge_command(a)[1:] == [ROS2_BRIDGE, "--port", "8765", "--page-port", "8780", "--exit-with-stdin"], "ros2: its own bridge, and only what was given")
+    _, a = parse(["ros2", "--topics", "/tf", "/cam/*", "--domain", "50", "--path", "native", "--port", "9000"])
+    check(bridge_command(a)[1:] == [ROS2_BRIDGE, "--port", "9000", "--page-port", "8780", "--exit-with-stdin", "--path", "native", "--topics", "/tf", "/cam/*",
+                                    "--domain", "50"], "ros2: topics, path and domain are passed on")
+    check(os.path.isfile(ROS2_BRIDGE), "and its bridge is there")
     code = None
     try:   # replay reads a file, not DDS, so it has no --domain
         with contextlib.redirect_stderr(io.StringIO()):

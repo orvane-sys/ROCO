@@ -38,17 +38,22 @@ python3 scripts/roco_dds_bridge.py --self-test
 scripts/roco --self-test
 python3 tools/sim-drive/mujoco_roco_bridge.py --self-test
 python3 scripts/roco_record.py --self-test
+python3 scripts/roco_ros2.py --self-test
+python3 scripts/check_ros2.py                  # needs ROS 2 and cyclonedds-python; about a minute, not in CI
 python3 scripts/regress.py                     # real bridge processes, about 2 minutes; --live adds DDS cases (domain 42)
 python3 scripts/check_wheel.py                 # needs `pip install build`: builds the wheel, tries it in a clean environment
 ```
 
-CI runs the same commands on every push and pull request, and checks that a full clone stays under 40 MB.
+CI runs the same commands, without `check_ros2.py`, on every push and pull request, and checks that a full clone stays under 40 MB.
 
 `npm run lint` is oxlint plus the colour, contrast, alert, profile, procedure, timeline, preference, demo, mesh and licence
 checks. `check:layout` and `check:a11y` drive Chrome on the built page: no layout jumps at any width, axe in three themes,
 reflow at 200 % and 400 % zoom, and a keyboard walk. `check:import` compares the importers with reference tools on 12 public
 robots that are not in the repository; [docs/import-formats.md](docs/import-formats.md#how-the-importers-are-checked) says how
 to fetch them.
+
+`check_ros2.py` runs the ROS 2 bridge against real ROS 2 programs with Cyclone DDS and Fast DDS, on the loopback interface and DDS
+domains 60 to 68. It starts and stops everything itself.
 
 ### Regression tests
 

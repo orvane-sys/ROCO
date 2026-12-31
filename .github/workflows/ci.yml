@@ -83,6 +83,9 @@ jobs:
       - name: Launcher self-test
         run: python scripts/roco --self-test
 
+      - name: ROS 2 bridge self-test (needs no ROS)
+        run: python scripts/roco_ros2.py --self-test
+
       - name: Simulator bridge self-test
         run: python tools/sim-drive/mujoco_roco_bridge.py --self-test
 

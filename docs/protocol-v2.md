@@ -71,6 +71,7 @@ keep coming, but on a slow link only the newest `aux` and `replay` wait (section
 - `id` is the bridge's channel id, a u32 from 1 up. The same topic with the same type keeps its id for as long as the bridge runs,
   also when it goes and comes back. With another type it gets a new id: the bridge sends `unadvertise` for the old one, then
   `advertise`, and nothing of the old type after that. An id is never used for another topic.
+- `qos` says what the topic's publishers offer together: `reliable` when every one of them is, `transient_local` when at least one is.
 - `schema` is the full definition text, so the page can decode CDR without a type database. When the bridge has none, `schema` is
   empty and `schemaError` is a sentence that names the missing package. A definition over 256 KB, which the page refuses, is treated the same way.
 - `publishers` is the number of publishers. The channel is advertised again when it changes.

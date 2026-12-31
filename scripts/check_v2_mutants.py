@@ -19,7 +19,7 @@ END = "# Self-test\n"                             # only the hub is broken, neve
 
 MUTANTS = [
     # rates and senders
-    ("no rate gate", "elif c.transient or self._gate(sub, sender, c, t).passes(t):", "elif True:"),
+    ("no rate gate", "elif latched or self._gate(sub, sender, c, t).passes(t):", "elif True:"),
     ("the old rate rule: a full period since the last one", "if t < self.due - self.n * self.period:", "if t < self.due:"),
     ("the average is not kept", "self.due = max(self.due, t) + self.period", "self.due = t + self.period"),
     ("a gate that a clock set back closes for long", "if self.due - t > (self.n + 1.001) * self.period:", "if False:"),
@@ -61,8 +61,9 @@ MUTANTS = [
     ("the disconnect rule looks at the buffer size alone", "moved = (self.server.unsent(st.client), st.pulls)", "moved = (self.server.unsent(st.client), 0)"),
     ("a stuck client stays", "elif now - st.moved_at >= STUCK_S:", "elif False:"),
     # latched
-    ("no latched store", "        if c.transient and len(payload) <= RECORD_BYTES:", "        if False:"),
-    ("latched samples pass the rate gate", "elif c.transient or self._gate(", "elif self._gate("),
+    ("no latched store", "        if latched and len(payload) <= RECORD_BYTES:", "        if False:"),
+    ("latched samples pass the rate gate", "elif latched or self._gate(", "elif self._gate("),
+    ("every message on a latched topic counts as latched", "latched = c.transient and latched", "latched = c.transient"),
     ("latched samples are left out on a slow link", "if r.latched or n <= (", "if n <= ("),
     ("a latched topic keeps every size", "while c.latched.bytes > LATCHED_BYTES:", "while False:"),
     ("latched samples stay after the reader closed", "            c.latched.clear()\n            c.marks.clear()", "            c.marks.clear()"),

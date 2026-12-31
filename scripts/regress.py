@@ -229,7 +229,7 @@ def text_frame(obj: dict) -> bytes:
 
 
 class Ws:
-    def __init__(self, port: int, rcvbuf: Optional[int] = None, handshake_read: bool = True, first: bytes = b"", life: float = 60.0):
+    def __init__(self, port: int, rcvbuf: Optional[int] = None, handshake_read: bool = True, first: bytes = b"", life: float = 60.0, token: str = ""):
         """`first` goes out together with the handshake. After `life` seconds `frame` fails: the bridge sends something all the time, so a loop that
         waits for one message would never end when that one does not come. math.inf: the caller's loop has its own end."""
         self.life, self.end = life, time.monotonic() + life
@@ -239,7 +239,7 @@ class Ws:
         self.s.settimeout(5)
         self.s.connect(("127.0.0.1", port))
         key = base64.b64encode(os.urandom(16)).decode()
-        self.s.sendall(f"GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        self.s.sendall(f"GET /{'?token=' + token if token else ''} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                        f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n".encode() + first)
         self.buf = b""
         while b"\r\n\r\n" not in self.buf:
