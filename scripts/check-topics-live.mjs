@@ -680,7 +680,8 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
 
   // an unknown name waits, then subscribes by itself
   store.show('/later')
-  await sleep(60)
+  await until(() => snap().shown.some((s) => s.topic === '/later'))
+  await sleep(60) // nothing more comes: no subscribe
   check(client().subs.size === 1 && snap().shown.find((s) => s.topic === '/later')?.gone === true, 'a topic the bridge does not list yet is shown as waiting, with no subscribe')
   fake.advertise([chan(3, '/later')])
   check(await until(() => client().subs.size === 2), 'it is subscribed when it appears')
@@ -753,7 +754,7 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   check(await until(() => JSON.stringify(snap().latest.get('/a')?.value ?? '').includes('"x":12')), 'a record over 16 MB is dropped and the next one is kept')
   check(store.source.oversizeDropped === 1 && snap().notes.some((n) => /over 16 MB/.test(n)), 'the oversize record is counted and noted')
   fake.sendBatch(client(), [{ sub: 99, ns: NS(4), payload: X(1) }, { sub: 0, ns: NS(5), payload: new Uint8Array(10) }])
-  await sleep(120)
+  await until(() => snap().notes.some((n) => /G1 frame of a size/.test(n)))
   check(snap().state === 'ready' && snap().notes.some((n) => /G1 frame of a size/.test(n)), 'a record for an unknown subscription is ignored; a G1 record of the wrong size is noted')
   store.dispose()
 }
@@ -1012,12 +1013,23 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
   check(T.decodeG1Frame(new Uint8Array(inside.buffer, inside.byteOffset + 12, 2092)).tick === 17, 'G1 topic: a frame inside a larger buffer is read from its own place')
 
   // the rate: the bridge gives none for the G1 frame, so the page counts between two `stats`
+  // (these `stats` only, not the bridge's own of every second; the first ones end the count of the frames above)
+  clearInterval(fake.timer)
   fake.stats(client(), [], [])
   await sleep(60)
+  const countFrom = performance.now()
+  fake.stats(client(), [], [])
+  await sleep(60)
+  check(await until(() => snap().shown[0]?.rateHz === 0), `G1 topic: no frame between two stats is a rate of 0 (${snap().shown[0]?.rateHz})`)
+  const countFromLatest = performance.now()
   for (let i = 0; i < 10; i++) send(20 + i, {}, NS(5 + i / 10))
   await sleep(140)
+  const countTo = performance.now()
   fake.stats(client(), [], [])
-  check(await until(() => (snap().shown[0]?.rateHz ?? 0) > 0) && snap().shown[0].rateHz > 10 && snap().shown[0].rateHz < 60, `G1 topic: its rate is counted by the page (${snap().shown[0]?.rateHz})`)
+  await until(() => (snap().shown[0]?.rateHz ?? 0) > 0)
+  const g1Hz = snap().shown[0]?.rateHz
+  const [least, most] = [10_000 / (performance.now() - countFrom), 10_000 / (countTo - countFromLatest)]
+  check(g1Hz >= least && g1Hz <= most, `G1 topic: its rate is counted by the page (${g1Hz}, between ${least.toFixed(1)} and ${most.toFixed(1)})`)
 
   // another robot type: other joints, and the plots of the old ones go
   send(30, { mode: 4 }, NS(7))
@@ -1240,8 +1252,9 @@ const frameTypes = (c) => c.frames.map((f) => f.type)
     },
   })
   const rec = (channelId, s, payload) => ({ subscription: channelId, channelId, receiveNs: NS(s), payload: payload.slice() })
+  // everything here answers at once, so the snapshot is the newest one when the store has no other on its way
   const now = async () => {
-    await sleep(70)
+    await until(() => store.timer === null)
     return store.getSnapshot()
   }
   const points = (key) => [...(store.rings.peek(key)?.window(-1e9, 1e9).t ?? [])].join()
@@ -2163,7 +2176,8 @@ const steady = (hz, seconds, ch = 1, over = {}) => Array.from({ length: Math.rou
   const slow = rig({ ros2: {}, channels: [chan(1, '/big', { type: 'check/Raw', schema: 'uint8[] data\n' })] })
   for (const r of [hung, parts, slow]) r.store.open()
   for (const r of [parts, slow]) r.store.show('/big')
-  check(await until(() => hung.snap().state === 'ready' && [parts, slow].every((r) => r.client()?.subs.size === 1)), 'silence: the connections are ready')
+  // the page's own word, for each of them: a bridge can have its subscription before the page's snapshot says "ready"
+  check(await until(() => [hung, parts, slow].every((r) => r.snap().state === 'ready') && [parts, slow].every((r) => r.client()?.subs.size === 1)), 'silence: the connections are ready')
   clearInterval(parts.fake.timer) // no stats: only the parts come
   hung.fake.quiet = true
   const began = performance.now()
